@@ -39,7 +39,8 @@ before integration. Existing `master`/`main` branches retain their published
 history.
 
 Publish `pon/rebuild` and `wifi/custom-instructions` to the configured `origin`
-of ponwrt and the NPU firmware repository. The controller feed stays local.
+of all three repositories. The controller feed uses
+`https://github.com/Enceka/an7581-pon-drivers.git`.
 Private RAM images, calibration, connection records, and test output stay in
 workspace `build/`. PON test artifacts formerly under the host checkout are
 preserved in `build/pon-branch-artifacts-20261129/`.
