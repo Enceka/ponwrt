@@ -1,0 +1,644 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] netfilter: flowtable: add the /dev/nf_sqm snapshot and command device
+
+The SQM requests of ZWRT patch 425 (SQM_SNAP, SQM_CMD and SQM_MAC_SNAP),
+moved from the ZTE NPU control device into nf_flow_table so that the
+userspace policy tool can read the learner and send it commands on
+AN7581, which has no such vendor device.
+
+/dev/nf_sqm (mode 0600, CAP_NET_ADMIN) is registered when nf_flow_table
+loads and serves init_net. The UAPI keeps the ZWRT layouts and ioctl
+numbers under NF_SQM_CTL_* names in <linux/netfilter/nf_sqm_ctl.h>, and
+BUILD_BUG_ON() ties every record to its kernel counterpart. The
+handlers keep the ZWRT batch limits, pointer checks and NUL rejection,
+with one cleanup path each. The device is built only with
+CONFIG_NF_FLOW_TABLE_SQM.
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -788,6 +788,8 @@ static inline bool nf_flow_sqm_mark_is_f
+ int nf_flow_sqm_fill_snap(struct net *net, struct nf_sqm_snap_kreq *kreq);
+ int nf_flow_sqm_fill_mac_snap(struct net *net,
+ 			      struct nf_sqm_mac_snap_kreq *kreq);
++int nf_flow_sqm_ctl_init(void);
++void nf_flow_sqm_ctl_exit(void);
+ #ifdef CONFIG_NF_FLOW_TABLE_PROCFS
+ int nf_flow_sqm_seq_show(struct seq_file *seq, void *v);
+ int nf_flow_sqm_proc_write(struct file *file, char *buf, size_t size);
+@@ -797,6 +799,8 @@ struct nf_sqm_hw_accel_ops;
+ struct nf_sqm_snap_kreq;
+ struct nf_sqm_mac_snap_kreq;
+ static inline bool nf_flow_sqm_mark_is_fast(u32 mark) { return false; }
++static inline int nf_flow_sqm_ctl_init(void) { return 0; }
++static inline void nf_flow_sqm_ctl_exit(void) {}
+ static inline void nf_flow_sqm_set_hw_ops(const struct nf_sqm_hw_accel_ops *ops) {}
+ static inline int nf_flow_sqm_ctl_cmd(struct net *net, const char *buf, size_t size)
+ {
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -145,7 +145,8 @@ nf_flow_table-objs		:= nf_flow_table_cor
+ 				   nf_flow_table_offload.o nf_flow_table_xdp.o
+ nf_flow_table-$(CONFIG_NF_FLOW_TABLE_PROCFS) += nf_flow_table_procfs.o
+ nf_flow_table-$(CONFIG_NF_FLOW_TABLE_CLIENT_STATS) += nf_flow_table_clients.o
+-nf_flow_table-$(CONFIG_NF_FLOW_TABLE_SQM) += nf_flow_table_sqm.o
++nf_flow_table-$(CONFIG_NF_FLOW_TABLE_SQM) += nf_flow_table_sqm.o \
++					 nf_flow_table_sqm_ctl.o
+ ifeq ($(CONFIG_NF_FLOW_TABLE),m)
+ nf_flow_table-$(CONFIG_DEBUG_INFO_BTF_MODULES) += nf_flow_table_bpf.o
+ else ifeq ($(CONFIG_NF_FLOW_TABLE),y)
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -1188,8 +1188,14 @@ static int __init nf_flow_table_module_i
+ 	if (ret)
+ 		goto out_bpf;
+ 
++	ret = nf_flow_sqm_ctl_init();
++	if (ret)
++		goto out_sqm_ctl;
++
+ 	return 0;
+ 
++out_sqm_ctl:
++	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ out_bpf:
+ 	nf_flow_table_offload_exit();
+ out_offload:
+@@ -1199,6 +1205,7 @@ out_offload:
+ 
+ static void __exit nf_flow_table_module_exit(void)
+ {
++	nf_flow_sqm_ctl_exit();
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
+ 	nf_flow_table_offload_exit();
+--- /dev/null
++++ b/include/uapi/linux/netfilter/nf_sqm_ctl.h
+@@ -0,0 +1,235 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_NF_SQM_CTL_H
++#define _UAPI_LINUX_NF_SQM_CTL_H
++
++/*
++ * Binary snapshot and command channel of the flowtable SQM learner,
++ * served by /dev/nf_sqm. Layouts and ioctl numbers are those of the SQM
++ * requests of the ZWRT NPU control device; every record matches its
++ * kernel counterpart byte for byte.
++ */
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define NF_SQM_CTL_VERSION		2U
++
++#define NF_SQM_CTL_MAX_WL_BATCH		512U
++#define NF_SQM_CTL_MAX_APPHIT_BATCH	64U
++#define NF_SQM_CTL_MAX_FCAP_BATCH	1024U
++#define NF_SQM_CTL_MAX_CLIENT_BATCH	256U
++#define NF_SQM_CTL_MAX_PORT_BATCH	512U
++#define NF_SQM_CTL_MAX_MAC_BATCH	256U
++#define NF_SQM_CTL_MAC_TOP_APPS		24U
++#define NF_SQM_CTL_MAC_SLOTS_48		48U
++#define NF_SQM_CTL_MAX_MPOL_BATCH	64U
++#define NF_SQM_CTL_RULE_APPS_MAX	8U
++#define NF_SQM_CTL_MAX_AUDIT_BATCH	64U
++#define NF_SQM_CTL_MAX_CMD_BYTES	65536U
++
++struct nf_sqm_ctl_wl_entry {
++	__u8  family;
++	__u8  prefixlen;
++	__u16 pad;
++	__u8  addr[16];
++};
++
++struct nf_sqm_ctl_app_hit {
++	__u8  kind;		/* 0 = sni, 1 = sig, 2 = hw_dpi */
++	__u8  queue;		/* bit 7 = custom override, bits 0..2 = queue */
++	__u16 app_id;		/* OAF / HW-DPI app ID */
++	__u32 hits;
++	char  name[64];
++};
++
++struct nf_sqm_ctl_flow_cap_entry {
++	__u32 id;
++	__u32 flows;
++	__u32 ttl_s;
++	__u8  scope;		/* 0 = flow, 1 = group */
++	__u8  family;
++	__u8  proto;
++	__u8  has_peer;		/* bit0 = peer_ip, bit1 = any_lan, bit2 = has_mac */
++	__u16 lport;
++	__u16 pport;
++	__u8  cat_id;
++	__u8  pad0;
++	__u16 app_id;
++	__u8  mac[6];
++	__u16 pad1;
++	__u8  lan_addr[16];
++	__u8  peer_addr[16];
++	__u64 up_kbps;
++	__u64 down_kbps;
++};
++
++struct nf_sqm_ctl_client_entry {
++	__u8  family;
++	__u8  active;
++	__u8  reason;
++	__u8  pad;
++	__u16 fanout;
++	__u16 pad2;
++	__u32 bt_hits;
++	__u32 ttl_s;
++	__u8  addr[16];
++};
++
++struct nf_sqm_ctl_port_entry {
++	__u8  family;
++	__u8  source;
++	__u16 port;
++	__u32 hits;
++	__u32 ttl_s;
++	__u32 pad;
++	__u8  addr[16];
++};
++
++struct nf_sqm_ctl_qstat {
++	__s32 flows;
++	__u32 pad;
++	__u64 pkts;
++	__u64 bytes;
++};
++
++struct nf_sqm_ctl_snap_req {
++	__u32 version;
++	__u8  enabled;
++	__u8  sensitivity;
++	__u8  ds_bt_mode;
++	__u8  ds_bt_active;
++	__u8  trust_dscp;
++	__u8  wash_dscp_up;
++	__u8  wash_dscp_down;
++	__u8  hi_prio_level;
++	__u32 obs_pkts;
++	__u32 fanout_thresh;
++	__u32 port_ttl;
++	__u32 p2p_ttl;
++	__u32 udp_game_max_pps;
++	__u32 ack_demote_ratio;
++	__u32 domain_rules;
++	__u32 sig_rules;
++	__s32 active_probes;
++	__u32 whitelist_count;
++	__u32 learned_ports;
++	__u32 active_p2p_clients;
++	__u32 policy_gen;
++	__u32 flow_caps;
++	__u32 cap_buckets;
++	__u32 cap_buckets_max;
++	__u32 seddr_mb;
++	__u32 probes_max;
++	__u32 custom_rules;
++	__u64 ds_bt_rate_kbps;
++	__u64 ds_bulk_rate_kbps;
++	__u64 elephant_mb;
++	__u64 port_hw_hits;
++	char  wan_dev[16];
++	__u64 counters[16];
++	struct nf_sqm_ctl_qstat queues[8];
++
++	__u32 max_whitelist;
++	__u32 out_whitelist;
++	__u64 whitelist_ptr;
++
++	__u32 max_app_hits;
++	__u32 out_app_hits;
++	__u64 app_hits_ptr;
++
++	__u32 max_flow_caps;
++	__u32 out_flow_caps;
++	__u64 flow_caps_ptr;
++
++	__u32 max_clients;
++	__u32 out_clients;
++	__u64 clients_ptr;
++
++	__u32 max_ports;
++	__u32 out_ports;
++	__u64 ports_ptr;
++};
++
++struct nf_sqm_ctl_cmd_req {
++	__u32 version;
++	__u32 flags;
++	__u32 len;
++	__u32 reserved;
++	__u64 buf_ptr;
++};
++
++struct nf_sqm_ctl_mac_app {
++	__u8  cat_id;
++	__u8  queue;
++	__u16 app_id;
++	__u32 hits;
++	__u32 active_sec;
++	__u32 pad;
++	__u64 bytes;
++};
++
++struct nf_sqm_ctl_mac_rec {
++	__u8  mac[6];
++	__u8  policy_state;	/* 0=none, 1=block, 2=low, 3=vip, 4=queue */
++	__u8  is_p2p;		/* bit0=p2p, bit1=pcdn, bit2=quota_hit */
++	__u32 ipv4_be;
++	__u32 idle_sec;
++	__u64 rx_bytes;
++	__u64 tx_bytes;
++	__u64 rx_pkts;
++	__u64 tx_pkts;
++	__u64 slot_bytes[NF_SQM_CTL_MAC_SLOTS_48];
++	struct nf_sqm_ctl_mac_app apps[NF_SQM_CTL_MAC_TOP_APPS];
++};
++
++struct nf_sqm_ctl_mac_rule_rec {
++	__u8  mac[6];
++	__u8  action;		/* 1=block, 2=low, 3=vip, 4=queue */
++	__u8  days_mask;	/* bit 0=Sun .. bit 6=Sat (0x7f=daily) */
++	__u16 start_min;	/* 0..1440 */
++	__u16 end_min;		/* 0..1440 */
++	__u8  active_now;
++	__u8  flags;		/* 0x07=q, BIT(3)=QUIC_DROP, BIT(4)=GUARD_DOH, BIT(5)=QUOTA_HIT */
++	__u16 cat_mask;
++	__u16 app_ids[NF_SQM_CTL_RULE_APPS_MAX];
++	__u32 quota_min;
++	__u32 quota_mb;
++	__u32 used_sec;
++	__u32 used_mb;
++	__u64 up_kbps;
++	__u64 down_kbps;
++};
++
++struct nf_sqm_ctl_audit_rec {
++	__u32 age_sec;
++	__u8  mac[6];
++	__u8  event;
++	__u8  cat_id;
++	__u16 app_id;
++	__u16 action_val;
++	__u64 bytes_or_lim;
++};
++
++struct nf_sqm_ctl_mac_snap_req {
++	__u32 version;
++	__s32 tz_offset_min;
++	__u16 cur_slot;
++	__u16 cur_wday;
++	__u32 cur_min_of_day;
++	__u32 max_macs;
++	__u32 out_macs;
++	__u64 macs_ptr;
++	__u32 max_rules;
++	__u32 out_rules;
++	__u64 rules_ptr;
++	__u32 max_audits;
++	__u32 out_audits;
++	__u64 audits_ptr;
++};
++
++#define NF_SQM_CTL_IOC_MAGIC		'N'
++#define NF_SQM_CTL_IOC_SNAP		_IOWR(NF_SQM_CTL_IOC_MAGIC, 0x07, struct nf_sqm_ctl_snap_req)
++#define NF_SQM_CTL_IOC_CMD		_IOW(NF_SQM_CTL_IOC_MAGIC, 0x08, struct nf_sqm_ctl_cmd_req)
++#define NF_SQM_CTL_IOC_MAC_SNAP		_IOWR(NF_SQM_CTL_IOC_MAGIC, 0x09, struct nf_sqm_ctl_mac_snap_req)
++
++#endif /* _UAPI_LINUX_NF_SQM_CTL_H */
+--- /dev/null
++++ b/net/netfilter/nf_flow_table_sqm_ctl.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * /dev/nf_sqm: binary snapshot and command channel of the flowtable SQM
++ * learner in init_net. The handlers follow the SQM requests of the ZWRT
++ * NPU control device, so the userspace policy tool keeps its ABI.
++ */
++
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/minmax.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <net/net_namespace.h>
++#include <net/netfilter/nf_flow_table.h>
++#include <uapi/linux/netfilter/nf_sqm_ctl.h>
++
++static int nf_sqm_ctl_put(u64 uptr, const void *src, u32 count, size_t size)
++{
++	if (!count)
++		return 0;
++	if (copy_to_user(u64_to_user_ptr(uptr), src, (size_t)count * size))
++		return -EFAULT;
++	return 0;
++}
++
++static void *nf_sqm_ctl_alloc(u32 count, size_t size, int *err)
++{
++	void *p;
++
++	if (*err || !count)
++		return NULL;
++	p = kvcalloc(count, size, GFP_KERNEL);
++	if (!p)
++		*err = -ENOMEM;
++	return p;
++}
++
++static int nf_sqm_ctl_snap(void __user *uarg)
++{
++	struct nf_sqm_ctl_snap_req *sreq;
++	struct nf_sqm_snap_kreq *kreq;
++	int ret = 0;
++
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_wl_entry) !=
++		     sizeof(struct nf_sqm_wl_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_app_hit) !=
++		     sizeof(struct nf_sqm_app_hit_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_flow_cap_entry) !=
++		     sizeof(struct nf_sqm_flow_cap_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_client_entry) !=
++		     sizeof(struct nf_sqm_client_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_port_entry) !=
++		     sizeof(struct nf_sqm_port_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_qstat) !=
++		     sizeof(struct nf_sqm_qstat_rec));
++	BUILD_BUG_ON(sizeof(sreq->wan_dev) != sizeof(kreq->wan_dev));
++	BUILD_BUG_ON(sizeof(sreq->counters) != sizeof(kreq->counters));
++	BUILD_BUG_ON(sizeof(sreq->queues) != sizeof(kreq->queues));
++
++	sreq = kzalloc(sizeof(*sreq), GFP_KERNEL);
++	kreq = kzalloc(sizeof(*kreq), GFP_KERNEL);
++	if (!sreq || !kreq) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	if (copy_from_user(sreq, uarg, sizeof(*sreq))) {
++		ret = -EFAULT;
++		goto out;
++	}
++	if (sreq->version != NF_SQM_CTL_VERSION) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	kreq->max_whitelist = min_t(u32, sreq->max_whitelist,
++				    NF_SQM_CTL_MAX_WL_BATCH);
++	kreq->max_app_hits = min_t(u32, sreq->max_app_hits,
++				   NF_SQM_CTL_MAX_APPHIT_BATCH);
++	kreq->max_flow_caps = min_t(u32, sreq->max_flow_caps,
++				    NF_SQM_CTL_MAX_FCAP_BATCH);
++	kreq->max_clients = min_t(u32, sreq->max_clients,
++				  NF_SQM_CTL_MAX_CLIENT_BATCH);
++	kreq->max_ports = min_t(u32, sreq->max_ports,
++				NF_SQM_CTL_MAX_PORT_BATCH);
++	if ((kreq->max_whitelist && !sreq->whitelist_ptr) ||
++	    (kreq->max_app_hits && !sreq->app_hits_ptr) ||
++	    (kreq->max_flow_caps && !sreq->flow_caps_ptr) ||
++	    (kreq->max_clients && !sreq->clients_ptr) ||
++	    (kreq->max_ports && !sreq->ports_ptr)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	kreq->whitelist = nf_sqm_ctl_alloc(kreq->max_whitelist,
++					   sizeof(*kreq->whitelist), &ret);
++	kreq->app_hits = nf_sqm_ctl_alloc(kreq->max_app_hits,
++					  sizeof(*kreq->app_hits), &ret);
++	kreq->flow_caps_out = nf_sqm_ctl_alloc(kreq->max_flow_caps,
++					       sizeof(*kreq->flow_caps_out),
++					       &ret);
++	kreq->clients = nf_sqm_ctl_alloc(kreq->max_clients,
++					 sizeof(*kreq->clients), &ret);
++	kreq->ports = nf_sqm_ctl_alloc(kreq->max_ports,
++				       sizeof(*kreq->ports), &ret);
++	if (ret)
++		goto out;
++
++	ret = nf_flow_sqm_fill_snap(&init_net, kreq);
++	if (ret)
++		goto out;
++
++	sreq->enabled = kreq->enabled;
++	sreq->sensitivity = kreq->sensitivity;
++	sreq->ds_bt_mode = kreq->ds_bt_mode;
++	sreq->ds_bt_active = kreq->ds_bt_active;
++	sreq->trust_dscp = kreq->trust_dscp;
++	sreq->wash_dscp_up = kreq->wash_dscp_up;
++	sreq->wash_dscp_down = kreq->wash_dscp_down;
++	sreq->hi_prio_level = kreq->hi_prio_level;
++	sreq->obs_pkts = kreq->obs_pkts;
++	sreq->fanout_thresh = kreq->fanout_thresh;
++	sreq->port_ttl = kreq->port_ttl;
++	sreq->p2p_ttl = kreq->p2p_ttl;
++	sreq->udp_game_max_pps = kreq->udp_game_max_pps;
++	sreq->ack_demote_ratio = kreq->ack_demote_ratio;
++	sreq->domain_rules = kreq->domain_rules;
++	sreq->sig_rules = kreq->sig_rules;
++	sreq->active_probes = kreq->active_probes;
++	sreq->whitelist_count = kreq->whitelist_count;
++	sreq->learned_ports = kreq->learned_ports;
++	sreq->active_p2p_clients = kreq->active_p2p_clients;
++	sreq->policy_gen = kreq->policy_gen;
++	sreq->flow_caps = kreq->flow_caps;
++	sreq->cap_buckets = kreq->cap_buckets;
++	sreq->cap_buckets_max = kreq->cap_buckets_max;
++	sreq->seddr_mb = kreq->seddr_mb;
++	sreq->probes_max = kreq->probes_max;
++	sreq->custom_rules = kreq->custom_rules;
++	sreq->ds_bt_rate_kbps = kreq->ds_bt_rate_kbps;
++	sreq->ds_bulk_rate_kbps = kreq->ds_bulk_rate_kbps;
++	sreq->elephant_mb = kreq->elephant_mb;
++	sreq->port_hw_hits = kreq->port_hw_hits;
++	memcpy(sreq->wan_dev, kreq->wan_dev, sizeof(sreq->wan_dev));
++	memcpy(sreq->counters, kreq->counters, sizeof(sreq->counters));
++	memcpy(sreq->queues, kreq->queues, sizeof(sreq->queues));
++	sreq->out_whitelist = kreq->out_whitelist;
++	sreq->out_app_hits = kreq->out_app_hits;
++	sreq->out_flow_caps = kreq->out_flow_caps;
++	sreq->out_clients = kreq->out_clients;
++	sreq->out_ports = kreq->out_ports;
++
++	ret = nf_sqm_ctl_put(sreq->whitelist_ptr, kreq->whitelist,
++			     kreq->out_whitelist, sizeof(*kreq->whitelist)) ?:
++	      nf_sqm_ctl_put(sreq->app_hits_ptr, kreq->app_hits,
++			     kreq->out_app_hits, sizeof(*kreq->app_hits)) ?:
++	      nf_sqm_ctl_put(sreq->flow_caps_ptr, kreq->flow_caps_out,
++			     kreq->out_flow_caps,
++			     sizeof(*kreq->flow_caps_out)) ?:
++	      nf_sqm_ctl_put(sreq->clients_ptr, kreq->clients,
++			     kreq->out_clients, sizeof(*kreq->clients)) ?:
++	      nf_sqm_ctl_put(sreq->ports_ptr, kreq->ports,
++			     kreq->out_ports, sizeof(*kreq->ports));
++	if (!ret && copy_to_user(uarg, sreq, sizeof(*sreq)))
++		ret = -EFAULT;
++out:
++	if (kreq) {
++		kvfree(kreq->whitelist);
++		kvfree(kreq->app_hits);
++		kvfree(kreq->flow_caps_out);
++		kvfree(kreq->clients);
++		kvfree(kreq->ports);
++	}
++	kfree(kreq);
++	kfree(sreq);
++	return ret;
++}
++
++static int nf_sqm_ctl_cmd(void __user *uarg)
++{
++	struct nf_sqm_ctl_cmd_req creq;
++	char *cbuf;
++	int ret;
++
++	if (copy_from_user(&creq, uarg, sizeof(creq)))
++		return -EFAULT;
++	if (creq.version != NF_SQM_CTL_VERSION || creq.flags || creq.reserved ||
++	    !creq.len || creq.len > NF_SQM_CTL_MAX_CMD_BYTES || !creq.buf_ptr)
++		return -EINVAL;
++
++	cbuf = kvzalloc(creq.len, GFP_KERNEL);
++	if (!cbuf)
++		return -ENOMEM;
++	if (copy_from_user(cbuf, u64_to_user_ptr(creq.buf_ptr), creq.len))
++		ret = -EFAULT;
++	else if (memchr(cbuf, '\0', creq.len))
++		ret = -EINVAL;
++	else
++		ret = nf_flow_sqm_ctl_cmd(&init_net, cbuf, creq.len);
++	memzero_explicit(cbuf, creq.len);
++	kvfree(cbuf);
++	return ret;
++}
++
++static int nf_sqm_ctl_mac_snap(void __user *uarg)
++{
++	struct nf_sqm_ctl_mac_snap_req *mreq;
++	struct nf_sqm_mac_snap_kreq *mkreq;
++	int ret = 0;
++
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_mac_app) !=
++		     sizeof(struct nf_sqm_mac_app_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_mac_rec) !=
++		     sizeof(struct nf_sqm_mac_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_mac_rule_rec) !=
++		     sizeof(struct nf_sqm_mac_rule_rec));
++	BUILD_BUG_ON(sizeof(struct nf_sqm_ctl_audit_rec) !=
++		     sizeof(struct nf_sqm_audit_rec));
++
++	mreq = kzalloc(sizeof(*mreq), GFP_KERNEL);
++	mkreq = kzalloc(sizeof(*mkreq), GFP_KERNEL);
++	if (!mreq || !mkreq) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	if (copy_from_user(mreq, uarg, sizeof(*mreq))) {
++		ret = -EFAULT;
++		goto out;
++	}
++	if (mreq->version != NF_SQM_CTL_VERSION) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	mkreq->max_macs = min_t(u32, mreq->max_macs, NF_SQM_CTL_MAX_MAC_BATCH);
++	mkreq->max_rules = min_t(u32, mreq->max_rules,
++				 NF_SQM_CTL_MAX_MPOL_BATCH);
++	mkreq->max_audits = min_t(u32, mreq->max_audits,
++				  NF_SQM_CTL_MAX_AUDIT_BATCH);
++	if ((mkreq->max_macs && !mreq->macs_ptr) ||
++	    (mkreq->max_rules && !mreq->rules_ptr) ||
++	    (mkreq->max_audits && !mreq->audits_ptr)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	mkreq->macs = nf_sqm_ctl_alloc(mkreq->max_macs, sizeof(*mkreq->macs),
++				       &ret);
++	mkreq->rules = nf_sqm_ctl_alloc(mkreq->max_rules,
++					sizeof(*mkreq->rules), &ret);
++	mkreq->audits = nf_sqm_ctl_alloc(mkreq->max_audits,
++					 sizeof(*mkreq->audits), &ret);
++	if (ret)
++		goto out;
++
++	ret = nf_flow_sqm_fill_mac_snap(&init_net, mkreq);
++	if (ret)
++		goto out;
++
++	mreq->tz_offset_min = mkreq->tz_offset_min;
++	mreq->cur_slot = mkreq->cur_slot;
++	mreq->cur_wday = mkreq->cur_wday;
++	mreq->cur_min_of_day = mkreq->cur_min_of_day;
++	mreq->out_macs = mkreq->out_macs;
++	mreq->out_rules = mkreq->out_rules;
++	mreq->out_audits = mkreq->out_audits;
++
++	ret = nf_sqm_ctl_put(mreq->macs_ptr, mkreq->macs, mkreq->out_macs,
++			     sizeof(*mkreq->macs)) ?:
++	      nf_sqm_ctl_put(mreq->rules_ptr, mkreq->rules, mkreq->out_rules,
++			     sizeof(*mkreq->rules)) ?:
++	      nf_sqm_ctl_put(mreq->audits_ptr, mkreq->audits,
++			     mkreq->out_audits, sizeof(*mkreq->audits));
++	if (!ret && copy_to_user(uarg, mreq, sizeof(*mreq)))
++		ret = -EFAULT;
++out:
++	if (mkreq) {
++		kvfree(mkreq->macs);
++		kvfree(mkreq->rules);
++		kvfree(mkreq->audits);
++	}
++	kfree(mkreq);
++	kfree(mreq);
++	return ret;
++}
++
++static long nf_sqm_ctl_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	void __user *uarg = (void __user *)arg;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
++	switch (cmd) {
++	case NF_SQM_CTL_IOC_SNAP:
++		return nf_sqm_ctl_snap(uarg);
++	case NF_SQM_CTL_IOC_CMD:
++		return nf_sqm_ctl_cmd(uarg);
++	case NF_SQM_CTL_IOC_MAC_SNAP:
++		return nf_sqm_ctl_mac_snap(uarg);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations nf_sqm_ctl_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = nf_sqm_ctl_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static struct miscdevice nf_sqm_ctl_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "nf_sqm",
++	.fops = &nf_sqm_ctl_fops,
++	.mode = 0600,
++};
++
++int nf_flow_sqm_ctl_init(void)
++{
++	return misc_register(&nf_sqm_ctl_misc);
++}
++
++void nf_flow_sqm_ctl_exit(void)
++{
++	misc_deregister(&nf_sqm_ctl_misc);
++}
