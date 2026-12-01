@@ -513,8 +513,8 @@ static int zbh_load_file(const char *path, struct sqm_hist_table *tbl)
 		uint8_t app_cnt = p[6];
 		uint8_t slot_cnt = p[7];
 		size_t app_rec_len = (ver >= ZBH_VERSION_V3) ? ZBH_APP_LEN_V3 : ZBH_APP_LEN;
-		if (slot_cnt > ZTE_NPU_SQM_MAC_SLOTS_48 ||
-		    app_cnt > ZTE_NPU_SQM_MAC_TOP_APPS ||
+		if (slot_cnt > NF_SQM_CTL_MAC_SLOTS_48 ||
+		    app_cnt > NF_SQM_CTL_MAC_TOP_APPS ||
 		    off + (size_t)slot_cnt * ZBH_SLOT_LEN + (size_t)app_cnt * app_rec_len > fsz) {
 			free(buf);
 			memset(tbl, 0, sizeof(*tbl));
@@ -536,7 +536,7 @@ static int zbh_load_file(const char *path, struct sqm_hist_table *tbl)
 			uint8_t idx = buf[off];
 			uint64_t val = get_le64(buf + off + 1);
 			off += ZBH_SLOT_LEN;
-			if (idx < ZTE_NPU_SQM_MAC_SLOTS_48)
+			if (idx < NF_SQM_CTL_MAC_SLOTS_48)
 				tmp.slot_bytes[idx] = val;
 		}
 		for (uint8_t a = 0; a < app_cnt; a++) {
@@ -573,10 +573,10 @@ static int zbh_save_file(const char *path, const struct sqm_hist_table *tbl)
 			continue;
 		active_cnt++;
 		uint8_t sc = 0, ac = 0;
-		for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++)
+		for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++)
 			if (m->slot_bytes[s] > 0ULL)
 				sc++;
-		for (unsigned int a = 0; a < ZTE_NPU_SQM_MAC_TOP_APPS; a++)
+		for (unsigned int a = 0; a < NF_SQM_CTL_MAC_TOP_APPS; a++)
 			if (m->apps[a].bytes > 0ULL || m->apps[a].hits > 0U)
 				ac++;
 		payload_sz += ZBH_MAC_FIX_LEN +
@@ -595,10 +595,10 @@ static int zbh_save_file(const char *path, const struct sqm_hist_table *tbl)
 		if (m->rx_bytes == 0ULL && m->tx_bytes == 0ULL)
 			continue;
 		uint8_t sc = 0, ac = 0;
-		for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++)
+		for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++)
 			if (m->slot_bytes[s] > 0ULL)
 				sc++;
-		for (unsigned int a = 0; a < ZTE_NPU_SQM_MAC_TOP_APPS; a++)
+		for (unsigned int a = 0; a < NF_SQM_CTL_MAC_TOP_APPS; a++)
 			if (m->apps[a].bytes > 0ULL || m->apps[a].hits > 0U)
 				ac++;
 
@@ -615,14 +615,14 @@ static int zbh_save_file(const char *path, const struct sqm_hist_table *tbl)
 		put_le64(p + 60, m->tx_pkts);
 		off += ZBH_MAC_FIX_LEN;
 
-		for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++) {
+		for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++) {
 			if (m->slot_bytes[s] > 0ULL) {
 				buf[off] = (uint8_t)s;
 				put_le64(buf + off + 1, m->slot_bytes[s]);
 				off += ZBH_SLOT_LEN;
 			}
 		}
-		for (unsigned int a = 0; a < ZTE_NPU_SQM_MAC_TOP_APPS; a++) {
+		for (unsigned int a = 0; a < NF_SQM_CTL_MAC_TOP_APPS; a++) {
 			if (m->apps[a].bytes > 0ULL || m->apps[a].hits > 0U) {
 				buf[off] = m->apps[a].cat_id;
 				buf[off + 1] = m->apps[a].queue;
@@ -708,7 +708,7 @@ static struct sqm_hist_mac *hist_find_or_add_mac(struct sqm_hist_table *tbl,
 }
 
 static void hist_merge_app(struct sqm_hist_mac *dst,
-			   const struct zte_npu_sqm_mac_app *src)
+			   const struct nf_sqm_ctl_mac_app *src)
 {
 	if (src->bytes == 0ULL && src->hits == 0U)
 		return;
@@ -717,8 +717,8 @@ static void hist_merge_app(struct sqm_hist_mac *dst,
 	int min_idx = 0;
 	uint64_t min_b = UINT64_MAX;
 
-	for (int i = 0; i < (int)ZTE_NPU_SQM_MAC_TOP_APPS; i++) {
-		struct zte_npu_sqm_mac_app *a = &dst->apps[i];
+	for (int i = 0; i < (int)NF_SQM_CTL_MAC_TOP_APPS; i++) {
+		struct nf_sqm_ctl_mac_app *a = &dst->apps[i];
 		if (a->bytes == 0ULL && a->hits == 0U) {
 			if (free_idx < 0)
 				free_idx = i;
@@ -760,9 +760,9 @@ static void hist_merge_mac_entry(struct sqm_hist_table *dst,
 	m->tx_bytes = sat_add_u64(m->tx_bytes, src->tx_bytes);
 	m->rx_pkts = sat_add_u64(m->rx_pkts, src->rx_pkts);
 	m->tx_pkts = sat_add_u64(m->tx_pkts, src->tx_pkts);
-	for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++)
+	for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++)
 		m->slot_bytes[s] = sat_add_u64(m->slot_bytes[s], src->slot_bytes[s]);
-	for (unsigned int a = 0; a < ZTE_NPU_SQM_MAC_TOP_APPS; a++)
+	for (unsigned int a = 0; a < NF_SQM_CTL_MAC_TOP_APPS; a++)
 		hist_merge_app(m, &src->apps[a]);
 }
 
@@ -772,7 +772,7 @@ static void hist_merge_mac_entry(struct sqm_hist_table *dst,
  * delta equals full live counters. If rx_bytes+tx_bytes delta is 0, slot/app
  * deltas are strictly 0 so idle yesterday slots never leak across midnight.
  */
-static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
+static void hist_compute_live_delta(const struct nf_sqm_ctl_mac_rec *live,
 				    uint32_t live_cnt,
 				    const struct sqm_hist_table *base,
 				    uint32_t today_ymd,
@@ -788,7 +788,7 @@ static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
 	delta_out->date_ymd = today_ymd;
 
 	for (uint32_t i = 0; i < live_cnt && i < SQM_HIST_MAX_MACS; i++) {
-		const struct zte_npu_sqm_mac_rec *lr = &live[i];
+		const struct nf_sqm_ctl_mac_rec *lr = &live[i];
 		const struct sqm_hist_mac *bm = NULL;
 
 		if (base) {
@@ -830,10 +830,10 @@ static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
 			uint64_t slot_sum = 0ULL;
 			uint64_t dm_tot = sat_add_u64(dm.rx_bytes, dm.tx_bytes);
 			if (!same_day) {
-				for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++)
+				for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++)
 					slot_sum = sat_add_u64(slot_sum, lr->slot_bytes[s]);
 			}
-			for (unsigned int s = 0; s < ZTE_NPU_SQM_MAC_SLOTS_48; s++) {
+			for (unsigned int s = 0; s < NF_SQM_CTL_MAC_SLOTS_48; s++) {
 				if (same_day) {
 					dm.slot_bytes[s] = (lr->slot_bytes[s] >= bm->slot_bytes[s]) ?
 							   (lr->slot_bytes[s] - bm->slot_bytes[s]) :
@@ -847,12 +847,12 @@ static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
 							   (lr->slot_bytes[s] - bm->slot_bytes[s]) : 0ULL;
 				}
 			}
-			for (unsigned int a = 0; a < ZTE_NPU_SQM_MAC_TOP_APPS; a++) {
-				const struct zte_npu_sqm_mac_app *la = &lr->apps[a];
+			for (unsigned int a = 0; a < NF_SQM_CTL_MAC_TOP_APPS; a++) {
+				const struct nf_sqm_ctl_mac_app *la = &lr->apps[a];
 				if (la->bytes == 0ULL && la->hits == 0U)
 					continue;
-				const struct zte_npu_sqm_mac_app *ba = NULL;
-				for (unsigned int k = 0; k < ZTE_NPU_SQM_MAC_TOP_APPS; k++) {
+				const struct nf_sqm_ctl_mac_app *ba = NULL;
+				for (unsigned int k = 0; k < NF_SQM_CTL_MAC_TOP_APPS; k++) {
 					if (bm->apps[k].cat_id == la->cat_id &&
 					    bm->apps[k].app_id == la->app_id &&
 					    (bm->apps[k].bytes > 0ULL || bm->apps[k].hits > 0U)) {
@@ -860,7 +860,7 @@ static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
 						break;
 					}
 				}
-				struct zte_npu_sqm_mac_app da = *la;
+				struct nf_sqm_ctl_mac_app da = *la;
 				if (ba) {
 					da.bytes = (la->bytes >= ba->bytes) ?
 						   (la->bytes - ba->bytes) : la->bytes;
@@ -893,7 +893,7 @@ static void hist_compute_live_delta(const struct zte_npu_sqm_mac_rec *live,
 		*total_delta_bytes_out = tot;
 }
 
-static void hist_build_base_from_live(const struct zte_npu_sqm_mac_rec *live,
+static void hist_build_base_from_live(const struct nf_sqm_ctl_mac_rec *live,
 				      uint32_t live_cnt, uint32_t today_ymd,
 				      uint64_t now_ts,
 				      sqm_hist_host_lookup_fn lookup_fn,
@@ -904,7 +904,7 @@ static void hist_build_base_from_live(const struct zte_npu_sqm_mac_rec *live,
 	out->date_ymd = today_ymd;
 	out->updated_ts = now_ts;
 	for (uint32_t i = 0; i < live_cnt && out->count < SQM_HIST_MAX_MACS; i++) {
-		const struct zte_npu_sqm_mac_rec *lr = &live[i];
+		const struct nf_sqm_ctl_mac_rec *lr = &live[i];
 		if (lr->rx_bytes == 0ULL && lr->tx_bytes == 0ULL)
 			continue;
 		struct sqm_hist_mac *m = &out->entries[out->count++];
@@ -996,7 +996,7 @@ static void hist_prune_expired(uint32_t today_ymd, uint32_t retain_days)
 	}
 }
 
-int sqm_hist_flush_live(const struct zte_npu_sqm_mac_rec *live,
+int sqm_hist_flush_live(const struct nf_sqm_ctl_mac_rec *live,
 			uint32_t live_cnt, const struct zc_uci_doc *opt_doc,
 			sqm_hist_host_lookup_fn lookup_fn, void *lookup_ctx,
 			bool force, bool *wrote_out)
@@ -1148,7 +1148,7 @@ out_unlock:
 	return rc;
 }
 
-int sqm_hist_query_range(const struct zte_npu_sqm_mac_rec *live,
+int sqm_hist_query_range(const struct nf_sqm_ctl_mac_rec *live,
 			 uint32_t live_cnt, const struct zc_uci_doc *opt_doc,
 			 uint32_t start_ymd, uint32_t end_ymd,
 			 struct sqm_hist_table *out_tbl,

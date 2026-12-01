@@ -91,7 +91,7 @@ static bool detect_dsa_topology(void)
 			/* Exclude bare eth master itself which has dsa_ptr */
 			char drv[64];
 			if (!read_driver_basename(de->d_name, drv, sizeof(drv)) ||
-			    strcmp(drv, "zx279133-eth") != 0) {
+			    strcmp(drv, "airoha_eth") != 0) {
 				is_dsa = true;
 				break;
 			}
@@ -128,15 +128,13 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 	if (path_exists_rel(brport_p))
 		return false;
 
-	/* DSA CPU conduit exposes /sys/class/net/<dev>/dsa and/or zx279133-lan-conduit */
+	/* The DSA CPU conduit (GDM1) exposes /sys/class/net/<dev>/dsa */
 	snprintf(dsa_p, sizeof(dsa_p), "/sys/class/net/%s/dsa", ifname);
 	(void)read_driver_basename(ifname, drv, sizeof(drv));
-	if (strcmp(drv, "zx279133-lan-conduit") == 0 || path_exists_rel(dsa_p))
+	if (path_exists_rel(dsa_p))
 		return false;
 
-	if (strcmp(drv, "zx279133-pon") == 0 ||
-	    strcmp(drv, "zx279133-eth") == 0 ||
-	    strcmp(drv, "zx279133-sg351-ge") == 0)
+	if (strcmp(drv, "airoha_eth") == 0)
 		return true;
 
 	if (is_dsa && strchr(ifname, '.') == NULL) {
@@ -155,7 +153,8 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 			if (strncmp(e->d_name, "lower_", 6) == 0) {
 				char mdrv[64];
 				if (read_driver_basename(e->d_name + 6, mdrv, sizeof(mdrv)) &&
-				    strcmp(mdrv, "zx279133-lan-conduit") == 0) {
+				    strcmp(mdrv, "airoha_eth") == 0 &&
+				    zc_is_dsa_conduit(e->d_name + 6)) {
 					has_conduit_lower = true;
 					break;
 				}
@@ -168,19 +167,26 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 	return false;
 }
 
+bool zc_is_dsa_conduit(const char *ifname)
+{
+	char p[256];
+
+	if (!ifname || !*ifname || strlen(ifname) >= 16U)
+		return false;
+	snprintf(p, sizeof(p), "/sys/class/net/%s/dsa", ifname);
+	return path_exists_rel(p);
+}
+
+/* GDM2 carrying the xPON data path is marked airoha,pon-data-path in DT. */
 static bool is_pon_port_name(const char *ifname)
 {
-	char drv[64];
+	char p[256];
 
-	if (!ifname || !*ifname)
+	if (!ifname || !*ifname || strlen(ifname) >= 16U)
 		return false;
-	if (read_driver_basename(ifname, drv, sizeof(drv)) &&
-	    strcmp(drv, "zx279133-pon") == 0)
-		return true;
-	return strcmp(ifname, "pon") == 0 &&
-	       (path_exists_rel("/proc/device-tree/soc/pon@17000000") ||
-		path_exists_rel("/proc/device-tree/soc/ethernet@19000000/pon") ||
-		path_exists_rel("/proc/device-tree/soc/pon"));
+	snprintf(p, sizeof(p), "/sys/class/net/%s/of_node/airoha,pon-data-path",
+		 ifname);
+	return path_exists_rel(p);
 }
 
 static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
@@ -202,9 +208,9 @@ static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
 		/*
 		 * Never promote Ethernet bridge slaves (or bridged Ethernet
 		 * VLANs such as lan1.10 in br-lan) to WAN. Only bridged
-		 * `pon` / `pon.<vid>` (including `vlan_filtering=1` single
-		 * bridge `br-lan.<vid>` and Mode 3B L3-on-bridge) resolves
-		 * to the optical `pon` port.
+		 * `pon0` / `pon0.<vid>` (including `vlan_filtering=1` single
+		 * bridge `br-lan.<vid>` and L3-on-bridge) resolves to the
+		 * optical `pon0` port.
 		 */
 		strip_vlan_or_link(dev, base, sizeof(base));
 		if (is_pon_port_name(base)) {
@@ -221,7 +227,7 @@ static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
 			return;
 		}
 		strip_vlan_or_link(dev, base, sizeof(base));
-		if (!is_dsa && is_pon_port_name(base)) {
+		if (is_pon_port_name(base)) {
 			set_add(out, base);
 			return;
 		}
@@ -359,7 +365,7 @@ static void collect_uci_network_devs(const struct zc_uci_doc *net_doc,
 	}
 }
 
-void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
+void zc_collect_wan_phys_ports(struct zc_wan_ports *req_out)
 {
 	struct zc_uci_doc fw_doc, net_doc;
 	struct str_set wan_nets = { .count = 0 };
@@ -368,8 +374,6 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 	bool is_dsa = detect_dsa_topology();
 
 	memset(req_out, 0, sizeof(*req_out));
-	req_out->version = ZTE_NPU_CTL_VERSION;
-	req_out->op = ZTE_NPU_WAN_OP_SYNC;
 
 	if (zc_uci_load("/etc/config/firewall", &fw_doc) == 0) {
 		for (const struct zc_uci_sec *s = fw_doc.secs; s; s = s->next) {
@@ -407,23 +411,22 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 	 * Early-boot L3 PON ONU fallback: if an enabled UCI WAN exists
 	 * (cand_devs.count > 0, e.g. pppoe-wan or upper dev not yet created
 	 * in sysfs when sqm-npu starts) and no physical WAN resolved yet,
-	 * fall back to `pon` when `pon` exists and is not enslaved to a bridge.
+	 * fall back to `pon0` when it exists and is not enslaved to a bridge.
 	 */
-	if (phys_ports.count == 0 && cand_devs.count > 0 && !is_dsa &&
-	    is_pon_port_name("pon") &&
-	    path_exists_rel("/sys/class/net/pon") &&
-	    !path_exists_rel("/sys/class/net/pon/brport"))
-		set_add(&phys_ports, "pon");
+	if (phys_ports.count == 0 && cand_devs.count > 0 &&
+	    is_pon_port_name("pon0") &&
+	    !path_exists_rel("/sys/class/net/pon0/brport"))
+		set_add(&phys_ports, "pon0");
 
 	/*
-	 * Keep `pon` first when both PON and an Ethernet secondary WAN are
-	 * configured simultaneously so `pon` remains Primary WAN (USCH/PPPoE)
-	 * and `sqm-npu` selects `pon` as the default primary upload shaper.
+	 * Keep the PON port first when both PON and an Ethernet secondary WAN
+	 * are configured so it stays the primary WAN and `sqm-npu` selects it
+	 * as the default upload shaper.
 	 */
 	for (size_t pass = 0; pass < 2; pass++) {
 		for (size_t i = 0; i < phys_ports.count &&
-		     req_out->count < ZTE_NPU_WAN_MAX_PORTS; i++) {
-			bool is_pon = strcmp(phys_ports.items[i], "pon") == 0;
+		     req_out->count < ZC_WAN_MAX_PORTS; i++) {
+			bool is_pon = is_pon_port_name(phys_ports.items[i]);
 
 			if ((pass == 0) != is_pon)
 				continue;
@@ -433,38 +436,4 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 			req_out->count++;
 		}
 	}
-}
-
-int zx279133_wan_ports_main(int argc, char **argv)
-{
-	struct zte_npu_wan_ports_req req;
-	int rc;
-
-	if (argc >= 2 && strcmp(argv[1], "--status") == 0) {
-		zc_collect_wan_phys_ports(&req);
-		req.version = ZTE_NPU_CTL_VERSION;
-		req.op = ZTE_NPU_WAN_OP_GET;
-		rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req, false);
-		if (rc < 0) {
-			fprintf(stderr, "zx279133-wan-ports: status failed: %s\n",
-				strerror(-rc));
-			return 1;
-		}
-		printf("configured=");
-		for (uint32_t i = 0; i < req.count && i < ZTE_NPU_WAN_MAX_PORTS; i++)
-			printf("%s%s", i ? "," : "", req.ifnames[i]);
-		printf("\nactive=");
-		for (uint32_t i = 0; i < req.active_count && i < ZTE_NPU_WAN_MAX_PORTS; i++)
-			printf("%s%s", i ? "," : "", req.active_ifnames[i]);
-		printf("\nhas_pon=%u\n", (unsigned int)req.has_pon_port);
-		return 0;
-	}
-
-	zc_collect_wan_phys_ports(&req);
-	rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req, true);
-	if (rc < 0) {
-		/* Tolerate early boot when kmod-zte-fnoffload is not yet loaded */
-		return 0;
-	}
-	return 0;
 }

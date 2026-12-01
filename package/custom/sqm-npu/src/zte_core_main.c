@@ -10,21 +10,8 @@ struct zc_applet {
 };
 
 static const struct zc_applet g_applets[] = {
-	{ "npu-qos",            npu_qos_main },
-	{ "client-limits",      zte_client_limits_main },
-	{ "zx279133-wan-ports", zx279133_wan_ports_main },
 	{ "sqm-npu-ctl",        sqm_npu_ctl_main },
 	{ "sqm-npu-autorate",   sqm_npu_autorate_main },
-#if defined(ZTE_CORE_ENABLE_PON) && ZTE_CORE_ENABLE_PON
-	{ "zte-pond",           zte_pond_main },
-	{ "zte-pondctl",        zte_pond_main },
-	{ "pondctl",            zte_pond_main },
-	{ "zte-ponctl",         zte_ponctl_main },
-	{ "zte-pon-calibrate",  zte_pon_calibrate_main },
-#endif
-#if defined(ZTE_CORE_ENABLE_FWSLOT) && ZTE_CORE_ENABLE_FWSLOT
-	{ "zte-fwslot",         zte_fwslot_main },
-#endif
 };
 
 static const struct zc_applet *find_applet(const char *name)
@@ -40,7 +27,7 @@ static const struct zc_applet *find_applet(const char *name)
 
 static void print_multicall_usage(void)
 {
-	fprintf(stderr, "Usage: zte-core <applet> [args...]\nAvailable applets:");
+	fprintf(stderr, "Usage: sqm-npu <applet> [args...]\nAvailable applets:");
 	for (size_t i = 0; i < sizeof(g_applets) / sizeof(g_applets[0]); i++)
 		fprintf(stderr, " %s", g_applets[i].name);
 	fprintf(stderr, "\n");
@@ -51,12 +38,12 @@ int main(int argc, char **argv)
 {
 	const char *prog = (argc > 0 && argv[0]) ? strrchr(argv[0], '/') : NULL;
 
-	prog = prog ? (prog + 1) : ((argc > 0 && argv[0]) ? argv[0] : "zte-core");
+	prog = prog ? (prog + 1) : ((argc > 0 && argv[0]) ? argv[0] : "sqm-npu");
 	const struct zc_applet *ap = find_applet(prog);
 	if (ap)
 		return ap->entry(argc, argv);
 
-	if (strcmp(prog, "zte-core") == 0) {
+	if (strcmp(prog, "sqm-npu") == 0) {
 		if (argc < 2 || strcmp(argv[1], "-h") == 0 ||
 		    strcmp(argv[1], "--help") == 0) {
 			print_multicall_usage();

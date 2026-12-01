@@ -17,10 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
-static zc_npu_ioctl_fn g_mock_ioctl;
+static zc_sqm_ioctl_fn g_mock_ioctl;
 static char g_root_prefix[256];
 
-void zc_set_npu_ioctl_mock(zc_npu_ioctl_fn fn)
+void zc_set_sqm_ioctl_mock(zc_sqm_ioctl_fn fn)
 {
 	g_mock_ioctl = fn;
 }
@@ -224,7 +224,7 @@ void zc_buf_json_str(struct zc_buf *b, const char *s)
 	zc_buf_putn(b, "\"", 1);
 }
 
-int zc_npu_ctl_open(bool writable)
+int zc_sqm_ctl_open(bool writable)
 {
 	char path_buf[320];
 	const char *dev_path;
@@ -233,19 +233,19 @@ int zc_npu_ctl_open(bool writable)
 		return 1000;
 #ifdef ZTE_CORE_UNIT_TEST
 	{
-		const char *dev_env = getenv("ZTE_NPU_CTL_DEV");
+		const char *dev_env = getenv("ZC_SQM_CTL_DEV");
 		if (dev_env && *dev_env) {
 			int mfd = open(dev_env, (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
 			return mfd < 0 ? -errno : mfd;
 		}
 	}
 #endif
-	dev_path = zc_rel_path(ZTE_NPU_CTL_DEV_DEFAULT, path_buf, sizeof(path_buf));
+	dev_path = zc_rel_path(ZC_SQM_CTL_DEV_DEFAULT, path_buf, sizeof(path_buf));
 	int fd = open(dev_path, (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
 	return fd < 0 ? -errno : fd;
 }
 
-int zc_npu_ctl_ioctl(int fd, unsigned long req, void *arg)
+int zc_sqm_ctl_ioctl(int fd, unsigned long req, void *arg)
 {
 	if (g_mock_ioctl)
 		return g_mock_ioctl(req, arg);
@@ -256,20 +256,20 @@ int zc_npu_ctl_ioctl(int fd, unsigned long req, void *arg)
 	return 0;
 }
 
-int zc_npu_ctl_call(unsigned long req, void *arg, bool writable)
+int zc_sqm_ctl_call(unsigned long req, void *arg, bool writable)
 {
 	if (g_mock_ioctl)
 		return g_mock_ioctl(req, arg);
 
-	int fd = zc_npu_ctl_open(writable);
+	int fd = zc_sqm_ctl_open(writable);
 	if (fd < 0)
 		return fd;
-	int rc = zc_npu_ctl_ioctl(fd, req, arg);
+	int rc = zc_sqm_ctl_ioctl(fd, req, arg);
 	close(fd);
 	return rc;
 }
 
-int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len)
+int zc_sqm_cmd(const char *cmd_text, size_t cmd_len)
 {
 	if (!cmd_text)
 		return -EINVAL;
@@ -279,7 +279,7 @@ int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len)
 		return 0;
 
 	/* Chunk multi-line command batches if > 48 KiB so each ioctl stays <= 64 KiB */
-	int fd = zc_npu_ctl_open(true);
+	int fd = zc_sqm_ctl_open(true);
 	if (fd < 0)
 		return fd;
 
@@ -299,15 +299,15 @@ int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len)
 			}
 		}
 
-		struct zte_npu_sqm_cmd_req req;
+		struct nf_sqm_ctl_cmd_req req;
 		memset(&req, 0, sizeof(req));
-		req.version = ZTE_NPU_CTL_VERSION;
+		req.version = NF_SQM_CTL_VERSION;
 		req.flags = 0U;
 		req.len = (uint32_t)chunk;
 		req.reserved = 0U;
 		req.buf_ptr = (uint64_t)(uintptr_t)(cmd_text + pos);
 
-		rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SQM_CMD, &req);
+		rc = zc_sqm_ctl_ioctl(fd, NF_SQM_CTL_IOC_CMD, &req);
 		if (rc < 0)
 			break;
 		pos += chunk;
