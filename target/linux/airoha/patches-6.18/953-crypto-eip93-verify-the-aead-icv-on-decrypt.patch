@@ -1,0 +1,134 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] crypto: eip93 - verify the AEAD ICV on decrypt
+
+In basic inbound mode the engine hashes the associated data and the
+ciphertext, but the request length stops before the received ICV and the
+engine never compares it. eip93_aead_decrypt() therefore returned
+plaintext for any tag, so authenc() users such as ESP accepted forged
+and corrupted packets.
+
+Let the engine save the final HMAC in the per-request state record, map
+that record bidirectionally so it can be read back, and compare it with
+the received ICV in constant time. A mismatch now completes the request
+with -EBADMSG.
+
+Encrypt and decrypt share one SA record per transform, and decrypt left
+DIRECTION_IN set and COPY_DIGEST cleared. Restore the outbound bits on
+encrypt so a transform used in both directions produces tags again.
+
+Tested on an AN7581 (HG5585F CT) through AF_ALG with
+authenc(hmac(sha256-eip93),cbc(aes-eip93)), 16- and 32-byte tags: RFC
+3602 case 2 and a 1 KiB message encrypt and decrypt to the published
+output, and flipping the first or last tag byte, the first ciphertext
+byte or the first associated-data byte is rejected with EBADMSG. Before
+this change all four forgeries were accepted. ESP transport-mode iperf3
+over veth stays at 212 Mbit/s.
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-aead.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-aead.c
+@@ -16,6 +16,8 @@
+ #include <crypto/null.h>
+ #include <crypto/sha1.h>
+ #include <crypto/sha2.h>
++#include <crypto/algapi.h>
++#include <crypto/scatterwalk.h>
+ 
+ #include <crypto/internal/des.h>
+ 
+@@ -27,6 +29,36 @@
+ #include "eip93-common.h"
+ #include "eip93-regs.h"
+ 
++/*
++ * In basic inbound mode the engine hashes the associated data and ciphertext
++ * but never reads the received ICV, so it cannot flag an authentication
++ * error. Have it save the final HMAC in the state record and compare here.
++ */
++static int eip93_aead_verify_tag(struct eip93_device *eip93,
++				 struct aead_request *req,
++				 struct eip93_cipher_reqctx *rctx)
++{
++	u8 tag[SHA256_DIGEST_SIZE];
++	u32 *digest;
++	int i;
++
++	if (!rctx->sa_state || rctx->sa_state_ctr ||
++	    rctx->authsize > sizeof(rctx->sa_state->state_i_digest))
++		return -EBADMSG;
++
++	dma_sync_single_for_cpu(eip93->dev, rctx->sa_state_base,
++				sizeof(*rctx->sa_state), DMA_BIDIRECTIONAL);
++	digest = (u32 *)rctx->sa_state->state_i_digest;
++	if (!IS_HASH_MD5(rctx->flags))
++		for (i = 0; i < SHA256_DIGEST_SIZE / sizeof(u32); i++)
++			digest[i] = be32_to_cpu((__be32 __force)digest[i]);
++
++	scatterwalk_map_and_copy(tag, req->src, req->assoclen + rctx->textsize,
++				 rctx->authsize, 0);
++
++	return crypto_memneq(tag, digest, rctx->authsize) ? -EBADMSG : 0;
++}
++
+ void eip93_aead_handle_result(struct crypto_async_request *async, int err)
+ {
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(async->tfm);
+@@ -35,6 +67,8 @@
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 
+ 	eip93_unmap_dma(eip93, rctx, req->src, req->dst);
++	if (!err && IS_DECRYPT(rctx->flags))
++		err = eip93_aead_verify_tag(eip93, req, rctx);
+ 	eip93_handle_result(eip93, rctx, req->iv);
+ 
+ 	aead_request_complete(req, err);
+@@ -218,6 +252,11 @@
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 
++	ctx->sa_record->sa_cmd0_word &= ~(EIP93_SA_CMD_DIRECTION_IN |
++					  EIP93_SA_CMD_SAVE_HASH);
++	ctx->sa_record->sa_cmd1_word |= EIP93_SA_CMD_COPY_PAD |
++					EIP93_SA_CMD_COPY_DIGEST;
++
+ 	rctx->flags = ctx->flags;
+ 	rctx->flags |= EIP93_ENCRYPT;
+ 	if (ctx->set_assoc) {
+@@ -238,7 +277,8 @@
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 
+-	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
++	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN |
++					EIP93_SA_CMD_SAVE_HASH;
+ 	ctx->sa_record->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
+ 					  EIP93_SA_CMD_COPY_DIGEST);
+ 
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -581,7 +581,7 @@
+ 	}
+ 
+ 	rctx->sa_state_base = dma_map_single(eip93->dev, rctx->sa_state,
+-					     sizeof(*rctx->sa_state), DMA_TO_DEVICE);
++					     sizeof(*rctx->sa_state), DMA_BIDIRECTIONAL);
+ 	err = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 	if (err)
+ 		goto free_sa_state_ctr_dma;
+@@ -630,7 +630,7 @@
+ 	if (rctx->sa_state)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ free_sa_state:
+ 	kfree(rctx->sa_state);
+ 
+@@ -692,7 +692,7 @@
+ 	if (rctx->sa_state)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_FROM_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 
+ 	if (!IS_ECB(rctx->flags))
+ 		memcpy(reqiv, rctx->sa_state->state_iv, rctx->ivsize);
