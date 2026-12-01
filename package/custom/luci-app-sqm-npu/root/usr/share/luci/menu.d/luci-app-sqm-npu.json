@@ -1,0 +1,13 @@
+{
+	"admin/network/sqm-npu": {
+		"title": "SQM",
+		"order": 58,
+		"action": {
+			"type": "view",
+			"path": "network/sqm-npu"
+		},
+		"depends": {
+			"acl": [ "luci-app-sqm-npu" ]
+		}
+	}
+}

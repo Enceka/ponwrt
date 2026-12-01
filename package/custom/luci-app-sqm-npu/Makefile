@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
-LUCI_TITLE:=ZTE ZX279133/ZX279132 NPU Smart DPU SQM v5
-LUCI_DESCRIPTION:=1000-slot PPU D-07/D-11 DPI engine, 2028-bucket PLCR-4K, zero-NAND MAC behavior pie/24h charts, Chinese OAF override, and scheduled MAC guard
-LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +sqm-npu-policy
+LUCI_TITLE:=LuCI support for the Airoha flowtable SQM
+LUCI_DESCRIPTION:=Dashboard and settings for sqm-npu: QDMA HTB/ETS shaping, Q0-Q7 weights, OAF application classification, MAC behavior charts and scheduled MAC policies
+LUCI_DEPENDS:=@TARGET_airoha +luci-base +sqm-npu
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
-define Package/luci-app-zte-sqm/postinst
+define Package/luci-app-sqm-npu/postinst
 [ -n "$${IPKG_INSTROOT}" ] || { \
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/

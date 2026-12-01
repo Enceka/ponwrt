@@ -9,6 +9,8 @@
 'require form';
 'require tools.widgets as widgets';
 
+var LIMIT_NOTE = 'AN7581 的 PPE 不支持流表 police 动作：带限速的连接会退回 CPU 转发，速率不受限制。规则会保存，待驱动支持后生效。';
+
 var CUSTOM_OAF_PATH = '/etc/sqm-npu/custom_oaf.cfg';
 
 var callUciCommit = rpc.declare({
@@ -574,7 +576,7 @@ return view.extend({
 				id: 'overview',
 				title: '1 · 流控总览',
 				badge: enabled ? '运行中' : '已停用',
-				meta: enabled ? ('硬件 DPI · ' + hiInfo.text) : '在下方开启 NPU 硬件流控'
+				meta: enabled ? ('流分类 · ' + hiInfo.text) : '在下方开启 SQM'
 			},
 			{
 				id: 'behavior',
@@ -596,18 +598,18 @@ return view.extend({
 			},
 			{
 				id: 'flows',
-				title: '5 · 实时硬件流表',
-				badge: (Number(cfg.cap_buckets) || 0) + '/' + (cfg.cap_buckets_max || 2028),
-				meta: 'ZCAM/DDR 连接 · 单流/MAC 限速'
+				title: '5 · 实时连接表',
+				badge: (Number(cfg.cap_buckets) || 0) + '/' + (cfg.cap_buckets_max || 24),
+				meta: 'PPE 卸载连接 · 单流/MAC 限速'
 			}
 		];
 
 		return E('div', {}, [
 			E('div', { 'class': 'zsqm-hero' }, [
 				E('div', { 'class': 'zsqm-hero-title' }, [
-					E('span', {}, 'ZTE NPU 智能流控引擎'),
+					E('span', {}, 'Airoha 智能流控 (SQM)'),
 					E('span', { 'class': 'zsqm-pill ' + (enabled ? 'zsqm-pill-ok' : (uciEn ? 'zsqm-pill-warn' : 'zsqm-pill-off')) },
-						enabled ? ('NPU 硬件加速运行中 · ' + (cfg.wan_dev || 'auto')) : (uciEn ? _('Pending Apply / Rolled Back') : _('Disabled'))),
+						enabled ? ('运行中 · ' + (cfg.wan_dev || 'auto')) : (uciEn ? _('Pending Apply / Rolled Back') : _('Disabled'))),
 					enabled ? E('span', { 'class': 'zsqm-pill ' + hiInfo.cls }, hiInfo.text) : ''
 				]),
 				E('div', { 'class': 'zsqm-btn-row' }, [
@@ -658,7 +660,7 @@ return view.extend({
 		var hiDesc = [
 			'前排 Q0–Q4 空闲：Q5/Q6/Q7 全部放开 100% 满速借用带宽',
 			'轻度前台交互：Q5/Q6（Steam/网盘/HTTP）保持满速，仅压制 Q7 P2P',
-			'重度前台游戏/会议：Q6 与 Q7 同时启用硬件 PLCR 护航零卡顿'
+			'重度前台游戏/会议：Q6 与 Q7 同时限速让路'
 		][Number(cfg.hi_prio_level) || 0];
 
 		var totalBytes = 0;
@@ -675,10 +677,10 @@ return view.extend({
 		return E('div', {}, [
 			E('div', { 'class': 'zsqm-kpis' }, [
 				E('div', { 'class': 'zsqm-card' }, [
-					E('div', { 'class': 'zsqm-kpi-lbl' }, 'NPU 硬件 DPI 引擎'),
-					E('div', { 'class': 'zsqm-kpi-val' }, fmtCompactNum(cfg.port_hw_hits || cnt.hw_port_hints || 0) + ' 次硬件预分类'),
+					E('div', { 'class': 'zsqm-kpi-lbl' }, '端口预分类'),
+					E('div', { 'class': 'zsqm-kpi-val' }, fmtCompactNum(cfg.port_hw_hits || cnt.hw_port_hints || 0) + ' 次预分类'),
 					E('div', { 'class': 'zsqm-kpi-foot' },
-						'硬件流控预分类 · PLCR 桶 ' + (cfg.cap_buckets || 0) + '/' + (cfg.cap_buckets_max || 2028))
+						'限速桶 ' + (cfg.cap_buckets || 0) + '/' + (cfg.cap_buckets_max || 24))
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
 					E('div', { 'class': 'zsqm-kpi-lbl' }, 'Q5–Q7 三阶智能竞速让路'),
@@ -687,9 +689,9 @@ return view.extend({
 					E('div', { 'class': 'zsqm-kpi-foot' }, hiDesc)
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
-					E('div', { 'class': 'zsqm-kpi-lbl' }, '上下行硬件整形带宽'),
+					E('div', { 'class': 'zsqm-kpi-lbl' }, '上下行 QDMA 整形带宽'),
 					E('div', { 'class': 'zsqm-kpi-val' },
-						rates.active ? ('↑ ' + fmtKbps(rates.ul) + ' · ↓ ' + fmtKbps(rates.dl)) : '未启用 (硬件直通)'),
+						rates.active ? ('↑ ' + fmtKbps(rates.ul) + ' · ↓ ' + fmtKbps(rates.dl)) : '未启用（不整形）'),
 					E('div', { 'class': 'zsqm-kpi-foot' },
 						ar && ar.running
 							? ('Autorate [' + (ar.state || 'hold') + '] · RTT ' + (Number(ar.rtt_ms) || 0).toFixed(1) + ' ms')
@@ -707,7 +709,7 @@ return view.extend({
 
 			E('div', { 'class': 'zsqm-card', 'style': 'margin-bottom:14px;' }, [
 				E('div', { 'class': 'zsqm-sec-hd' }, [
-					E('div', { 'class': 'zsqm-sec-title' }, 'Q0–Q7 硬件队列实时负载与无损权重热调'),
+					E('div', { 'class': 'zsqm-sec-title' }, 'Q0–Q7 QDMA 队列实时负载与权重热调'),
 					E('div', { 'class': 'zsqm-btn-row' }, WEIGHT_PRESETS.map(function(pr) {
 						return E('button', {
 							'class': 'cbi-button',
@@ -765,7 +767,7 @@ return view.extend({
 					return E('span', {
 						'class': 'zsqm-chip',
 						'style': ah.app_id > 0 ? 'cursor:pointer;' : '',
-						'title': ah.app_id > 0 ? '点击对该识别应用设置 NPU PLCR-4K 硬件限速' : '',
+						'title': ah.app_id > 0 ? '点击对该识别应用设置限速' : '',
 						'click': ah.app_id > 0 ? function() {
 							self.openAppLimitModal({ app_id: ah.app_id, cat_id: ah.cat_id || 0, name: cleanNm, mac: 'any' });
 						} : null
@@ -774,7 +776,7 @@ return view.extend({
 						E('span', { 'style': 'color:#2563eb;font-weight:600;' }, 'Q' + (ah.queue || 0)),
 						E('span', { 'class': 'zsqm-muted' }, fmtCompactNum(ah.hits || 0) + ' 流')
 					]);
-				})) : E('div', { 'class': 'zsqm-muted' }, '当前暂无应用命中记录，产生业务流量后将在此实时显示中文应用分类（点击任意应用芯片可直接设置硬件限速）。')
+				})) : E('div', { 'class': 'zsqm-muted' }, '当前暂无应用命中记录，产生业务流量后将在此实时显示中文应用分类（点击任意应用芯片可直接设置限速）。')
 			])
 		]);
 	},
@@ -995,7 +997,7 @@ return view.extend({
 
 		var renderPolicyBadge = function(c) {
 			if (c.policy === 'block') return E('span', { 'class': 'zsqm-badge zsqm-b-blk' }, '阻断管控中');
-			if (c.policy === 'low')   return E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '硬件限速中');
+			if (c.policy === 'low')   return E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '限速中');
 			if (c.policy === 'vip')   return E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, 'VIP 优先');
 			if (c.policy === 'queue') return E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, '队列锁定');
 			if (c.quota_hit)          return E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '配额已触发');
@@ -1163,7 +1165,7 @@ return view.extend({
 						E('div', { 'style': 'margin-top:14px;padding-top:12px;border-top:1px solid #f1f5f9;' }, [
 							E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;' }, [
 								E('span', { 'style': 'font-size:12.5px;font-weight:700;color:#334155;' }, '12 大类应用时长与流量明细（点击任意大类弹窗查看各应用使用时长与限速）'),
-								E('span', { 'class': 'zsqm-muted' }, '支持单应用 / 整类硬件限速与配额管控')
+								E('span', { 'class': 'zsqm-muted' }, '支持单应用 / 整类限速与配额管控')
 							]),
 							E('div', { 'class': 'zsqm-cat-grid' }, ALL_CAT_DEFS.map(function(cd) {
 								var cs = catSumById[cd.id] || { bytes: 0, active_sec: 0, app_count: 0 };
@@ -1375,7 +1377,7 @@ return view.extend({
 		ALL_CAT_DEFS.forEach(function(cd) {
 			var v = 'cat:' + cd.id;
 			catGroup.appendChild(E('option', { 'value': v, 'selected': initTargetVal === v ? '' : null },
-				'分类 · ' + cd.name + '（整类共享硬件限速桶）'));
+				'分类 · ' + cd.name + '（整类共享限速桶）'));
 		});
 		targetSel.appendChild(catGroup);
 
@@ -1393,7 +1395,7 @@ return view.extend({
 
 		var initMac = (opts.mac && opts.mac !== 'all' && opts.mac !== 'ALL') ? String(opts.mac).toLowerCase() : 'any';
 		var scopeSel = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'any', 'selected': initMac === 'any' ? '' : null }, '全网生效（所有内网终端共享该应用硬件限速桶）')
+			E('option', { 'value': 'any', 'selected': initMac === 'any' ? '' : null }, '全网生效（所有内网终端共享该应用限速桶）')
 		]);
 		var seenMac = {};
 		if (initMac !== 'any') {
@@ -1453,7 +1455,7 @@ return view.extend({
 					var tv = targetSel.value || initTargetVal;
 					var mv = scopeSel.value || 'any';
 					ui.hideModal();
-					return self.runCtlAndRefresh(['app-limit', 'del', tv, mv], '已解除该应用/分类的 NPU 硬件限速。');
+					return self.runCtlAndRefresh(['app-limit', 'del', tv, mv], '已解除该应用/分类的限速。');
 				}
 			}, '解除限速'));
 		}
@@ -1479,17 +1481,18 @@ return view.extend({
 				}
 				ui.hideModal();
 				if (uk === 0 && dk === 0)
-					return self.runCtlAndRefresh(['app-limit', 'del', tv, mv], '已解除「' + (labelText || tv) + '」的硬件限速。');
+					return self.runCtlAndRefresh(['app-limit', 'del', tv, mv], '已解除「' + (labelText || tv) + '」的限速。');
 				var args = ['app-limit', 'set', tv, mv, String(uk), String(dk)];
 				if (labelText) args.push(labelText);
-				return self.runCtlAndRefresh(args, '已对「' + (labelText || tv) + '」启用 NPU PLCR-4K 硬件限速（↑' + uk + ' / ↓' + dk + ' kbps）。');
+				return self.runCtlAndRefresh(args, '已对「' + (labelText || tv) + '」启用限速（↑' + uk + ' / ↓' + dk + ' kbps）。');
 			}
-		}, '保存并下发硬件限速'));
+		}, '保存并下发限速'));
 
-		ui.showModal('NPU L7 应用 / 分类硬件限速（PLCR-4K）', [
+		ui.showModal('L7 应用 / 分类限速', [
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:10px;' }, [
 				E('div', { 'class': 'zsqm-muted' },
-					'直接将识别命中的应用或大类流绑定至 ZX279133 PLCR-4K 硬件双桶限速器，在 ZCAM/DDR 硬件快径内完成限速，零 CPU 负担且不影响同机其他正常业务满速运行（填 0 表示该方向不限速）。'),
+					'将识别命中的应用或大类流绑定到同一个双向令牌桶（填 0 表示该方向不限速）。'),
+				E('div', { 'class': 'zsqm-muted', 'style': 'color:#b45309;' }, LIMIT_NOTE),
 				E('label', {}, ['限速目标（应用或大类）：', targetSel]),
 				E('label', {}, ['作用终端范围：', scopeSel]),
 				E('div', { 'style': 'display:grid;grid-template-columns:1fr 1fr;gap:10px;' }, [
@@ -1629,7 +1632,7 @@ return view.extend({
 								hostname: isSingleMac ? (activeClient.hostname || activeClient.ip) : ''
 							});
 						}
-					}, '整类硬件限速'),
+					}, '整类限速'),
 					E('button', {
 						'type': 'button', 'class': 'cbi-button cbi-button-apply', 'style': 'padding:2px 10px;font-size:12px;',
 						'click': function() {
@@ -1647,7 +1650,7 @@ return view.extend({
 			E('div', { 'style': 'max-height:56vh;overflow-y:auto;' }, [
 				E('table', { 'class': 'zsqm-table' }, [
 					E('thead', {}, E('tr', {}, [
-						E('th', {}, '应用名称 / 硬件队列'),
+						E('th', {}, '应用名称 / 队列'),
 						E('th', {}, '累计使用时长'),
 						E('th', {}, '累计使用流量'),
 						E('th', {}, '类内占比 / 命中'),
@@ -1778,15 +1781,15 @@ return view.extend({
 				lowWrap.style.display = (ev.target.value === 'low') ? 'grid' : 'none';
 			}
 		}, [
-			E('option', { 'value': 'block', 'selected': initModeVal === 'block' ? '' : null }, '精准阻断（TCP RST 快速阻断 + 自动踢除已卸载 NPU 硬件流）'),
-			E('option', { 'value': 'low',   'selected': initModeVal === 'low'   ? '' : null }, 'NPU 硬件限速（对所选应用/分类或整机绑定 PLCR-4K 令牌桶）'),
+			E('option', { 'value': 'block', 'selected': initModeVal === 'block' ? '' : null }, '精准阻断（TCP RST 快速阻断 + 自动移除已卸载的 PPE 流）'),
+			E('option', { 'value': 'low',   'selected': initModeVal === 'low'   ? '' : null }, '限速（对所选应用/分类或整机绑定令牌桶，AN7581 暂不生效）'),
 			E('option', { 'value': 'vip',   'selected': initModeVal === 'vip'   ? '' : null }, 'VIP 高优保障（优先进入 Q1 低时延高权队列 + 豁免 P2P 惩罚）'),
-			E('option', { 'value': 'q0',    'selected': initModeVal === 'q0'    ? '' : null }, '锁定硬件队列 Q0（最高优控制 / VoIP 专线）'),
-			E('option', { 'value': 'q1',    'selected': initModeVal === 'q1'    ? '' : null }, '锁定硬件队列 Q1（电竞对战 / 视频会议）'),
-			E('option', { 'value': 'q2',    'selected': initModeVal === 'q2'    ? '' : null }, '锁定硬件队列 Q2（社交通讯 / 互动直播）'),
-			E('option', { 'value': 'q5',    'selected': initModeVal === 'q5'    ? '' : null }, '锁定硬件队列 Q5（视频缓冲流降权）'),
-			E('option', { 'value': 'q6',    'selected': initModeVal === 'q6'    ? '' : null }, '锁定硬件队列 Q6（后台大文件下载）'),
-			E('option', { 'value': 'q7',    'selected': initModeVal === 'q7'    ? '' : null }, '锁定硬件队列 Q7（最低优背景流压制）')
+			E('option', { 'value': 'q0',    'selected': initModeVal === 'q0'    ? '' : null }, '锁定队列 Q0（最高优控制 / VoIP 专线）'),
+			E('option', { 'value': 'q1',    'selected': initModeVal === 'q1'    ? '' : null }, '锁定队列 Q1（电竞对战 / 视频会议）'),
+			E('option', { 'value': 'q2',    'selected': initModeVal === 'q2'    ? '' : null }, '锁定队列 Q2（社交通讯 / 互动直播）'),
+			E('option', { 'value': 'q5',    'selected': initModeVal === 'q5'    ? '' : null }, '锁定队列 Q5（视频缓冲流降权）'),
+			E('option', { 'value': 'q6',    'selected': initModeVal === 'q6'    ? '' : null }, '锁定队列 Q6（后台大文件下载）'),
+			E('option', { 'value': 'q7',    'selected': initModeVal === 'q7'    ? '' : null }, '锁定队列 Q7（最低优背景流压制）')
 		]);
 
 		var selCats = {};
@@ -1867,7 +1870,7 @@ return view.extend({
 					E('label', {}, ['终端备注名称：', nameIn]),
 					E('label', {}, ['终端 MAC 地址：', macIn])
 				]),
-				E('div', {}, ['管控动作（联动 NPU 硬件流表与 PLCR-4K）：', modeSel, lowWrap]),
+				E('div', {}, ['管控动作（联动 PPE 流表）：', modeSel, lowWrap]),
 				E('div', { 'style': 'padding:10px 12px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;' }, [
 					E('div', { 'style': 'font-weight:700;font-size:12.5px;color:#0f172a;margin-bottom:4px;' },
 						'精准受控业务范围（全部留空 = 管控该终端整机；勾选分类或应用 = 仅精准管控所选业务，不影响该机其他网络使用）'),
@@ -1976,7 +1979,7 @@ return view.extend({
 
 						ui.hideModal();
 						return self.commitSqmUci().then(function() {
-							return self.runCtlAndRefresh(['apply'], '已保存并立即同步 NPU L7 精准管控策略与防火墙集合。');
+							return self.runCtlAndRefresh(['apply'], '已保存并立即同步 L7 精准管控策略与防火墙集合。');
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', {}, '保存管控策略失败：' + (err && err.message ? err.message : String(err))), 'danger');
 						});
@@ -2066,7 +2069,7 @@ return view.extend({
 			if (m === 'block')
 				return E('span', { 'class': 'zsqm-badge zsqm-b-blk' }, '精准阻断');
 			if (m === 'low')
-				return E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '硬件限速 ↑' + (sec.up_kbps || 512) + '/↓' + (sec.down_kbps || 2048) + 'k');
+				return E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '限速 ↑' + (sec.up_kbps || 512) + '/↓' + (sec.down_kbps || 2048) + 'k');
 			if (m === 'queue')
 				return E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, '锁定队列 Q' + tq);
 			return E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, 'VIP 优先保障');
@@ -2120,7 +2123,7 @@ return view.extend({
 
 		var auditEventMeta = {
 			app_block:  { text: 'L7 应用精准阻断', bg: '#fee2e2', fg: '#b91c1c' },
-			app_limit:  { text: 'L7 应用硬件限速', bg: '#dbeafe', fg: '#1d4ed8' },
+			app_limit:  { text: 'L7 应用限速', bg: '#dbeafe', fg: '#1d4ed8' },
 			quota_hit:  { text: '每日配额超限触发', bg: '#fef3c7', fg: '#b45309' },
 			doh_guard:  { text: '防逃逸拦截 (DoH/代理)', bg: '#fae8ff', fg: '#86198f' },
 			pcdn_alert: { text: 'PCDN 高比例上传告警', bg: '#ffedd5', fg: '#c2410c' }
@@ -2133,7 +2136,7 @@ return view.extend({
 					E('div', {}, [
 						E('div', { 'class': 'zsqm-sec-title' }, '客户端 L7 应用 / 分类精准时段与配额管控（联动行为画像）'),
 						E('div', { 'class': 'zsqm-muted' },
-							'支持按 MAC 精准阻断、硬件限速或锁定队列至指定应用/12 大类，内置每日时长/流量配额、QUIC 回退 TLS SNI 及防 DoH/代理逃逸控制。')
+							'支持按 MAC 精准阻断、限速或锁定队列至指定应用/12 大类，内置每日时长/流量配额、QUIC 回退 TLS SNI 及防 DoH/代理逃逸控制。')
 					]),
 					E('div', { 'class': 'zsqm-btn-row' }, [
 						E('button', {
@@ -2143,7 +2146,7 @@ return view.extend({
 						E('button', {
 							'class': 'cbi-button cbi-button-action',
 							'click': function() { self.openAppLimitModal({}); }
-						}, '+ 新增应用硬件限速'),
+						}, '+ 新增应用限速'),
 						E('button', {
 							'class': 'cbi-button cbi-button-apply',
 							'click': function() {
@@ -2200,12 +2203,12 @@ return view.extend({
 							])
 						]),
 
-						/* Per-MAC independent L7 PLCR rate limits */
+						/* Per-MAC independent L7 rate limits */
 						grp.limits.length ? E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;' }, grp.limits.map(function(al) {
 							return E('span', {
 								'class': 'zsqm-tag',
 								'style': 'background:#ecfeff;border:1px solid #a5f3fc;color:#0e7490;cursor:pointer;',
-								'title': '点击调整或解除该单机应用硬件限速',
+								'title': '点击调整或解除该单机应用限速',
 								'click': function() {
 									self.openAppLimitModal({ app_id: al.app_id, cat_id: al.cat_id, name: al.app_name, mac: al.mac });
 								}
@@ -2296,14 +2299,15 @@ return view.extend({
 			E('div', { 'class': 'zsqm-card' }, [
 				E('div', { 'class': 'zsqm-sec-hd' }, [
 					E('div', {}, [
-						E('div', { 'class': 'zsqm-sec-title' }, 'L7 识别应用 / 大类硬件限速桶总览（PLCR-4K）'),
-						E('div', { 'class': 'zsqm-muted' }, '独立于时段策略，全天候对识别命中的应用或大类执行 NPU 硬件双桶限速，重启自动恢复。')
+						E('div', { 'class': 'zsqm-sec-title' }, 'L7 识别应用 / 大类限速桶总览'),
+						E('div', { 'class': 'zsqm-muted' }, '独立于时段策略，全天候对识别命中的应用或大类执行双向限速，重启自动恢复。'),
+						E('div', { 'class': 'zsqm-muted', 'style': 'color:#b45309;' }, LIMIT_NOTE)
 					]),
 					appLimits.length ? E('button', {
 						'class': 'cbi-button cbi-button-remove',
 						'style': 'padding:2px 10px;font-size:12px;',
 						'click': function() {
-							return self.runCtlAndRefresh(['app-limit', 'clear'], '已清空全部 L7 应用与分类硬件限速规则。');
+							return self.runCtlAndRefresh(['app-limit', 'clear'], '已清空全部 L7 应用与分类限速规则。');
 						}
 					}, '清空全部应用限速') : ''
 				]),
@@ -2311,8 +2315,8 @@ return view.extend({
 					E('thead', {}, E('tr', {}, [
 						E('th', {}, '受控应用 / 大类'),
 						E('th', {}, '作用终端范围'),
-						E('th', {}, '上下行硬件限速配额'),
-						E('th', {}, '当前关联硬件流'),
+						E('th', {}, '上下行限速配额'),
+						E('th', {}, '当前关联连接'),
 						E('th', { 'style': 'text-align:right;' }, _('Actions'))
 					])),
 					E('tbody', {}, appLimits.map(function(al) {
@@ -2324,7 +2328,7 @@ return view.extend({
 								? [((cl && cl.hostname ? (cl.hostname + ' · ') : '') + al.mac)]
 								: E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, '全网终端共享')),
 							E('td', {}, '↑ ' + fmtKbps(al.up_kbps) + ' · ↓ ' + fmtKbps(al.down_kbps)),
-							E('td', { 'class': 'zsqm-muted' }, (al.flows || 0) + ' 条 ZCAM/DDR 流'),
+							E('td', { 'class': 'zsqm-muted' }, (al.flows || 0) + ' 条连接'),
 							E('td', { 'style': 'text-align:right;white-space:nowrap;' }, [
 								E('button', {
 									'class': 'cbi-button', 'style': 'padding:2px 8px;font-size:12px;margin-right:6px;',
@@ -2342,13 +2346,13 @@ return view.extend({
 								E('button', {
 									'class': 'cbi-button cbi-button-remove', 'style': 'padding:2px 8px;font-size:12px;',
 									'click': function() {
-										return self.runCtlAndRefresh(['app-limit', 'del', tgtArg, al.mac || 'any'], '已解除该应用硬件限速。');
+										return self.runCtlAndRefresh(['app-limit', 'del', tgtArg, al.mac || 'any'], '已解除该应用限速。');
 									}
 								}, '解除')
 							])
 						]);
 					}))
-				]) : E('div', { 'class': 'zsqm-muted' }, '当前未配置应用级硬件限速。可在「终端行为画像」点击任意分类弹窗一键对单个应用或整类限速。')
+				]) : E('div', { 'class': 'zsqm-muted' }, '当前未配置应用级限速。可在「终端行为画像」点击任意分类弹窗一键对单个应用或整类限速。')
 			]),
 
 			/* Enterprise L7 DPI Hit & Anti-Evasion Audit Log Card */
@@ -2370,11 +2374,11 @@ return view.extend({
 					E('tbody', {}, audits.slice(0, 32).map(function(a) {
 						var meta = auditEventMeta[a.event] || { text: a.event || '策略命中', bg: '#f1f5f9', fg: '#334155' };
 						var detail = '';
-						if (a.event === 'app_limit') detail = '挂载 PLCR 限速 ↓' + fmtKbps(a.value || 0);
+						if (a.event === 'app_limit') detail = '挂载限速 ↓' + fmtKbps(a.value || 0);
 						else if (a.event === 'pcdn_alert') detail = '累计上传 ' + (a.value || 0) + ' MB (>3x 下行)';
 						else if (a.event === 'quota_hit') detail = (a.action_val === 2 ? '超配额自动转限速' : '超配额自动阻断');
 						else if (a.event === 'doh_guard') detail = '拦截加密 DNS / 代理绕行连接';
-						else detail = 'TCP RST 阻断并踢除硬件流';
+						else detail = 'TCP RST 阻断并移除 PPE 流';
 						return E('tr', {}, [
 							E('td', { 'class': 'zsqm-muted', 'style': 'white-space:nowrap;' }, fmtDuration(a.age_sec || 0) + '前'),
 							E('td', {}, E('span', { 'class': 'zsqm-tag', 'style': 'background:' + meta.bg + ';color:' + meta.fg + ';' }, meta.text)),
@@ -2436,9 +2440,9 @@ return view.extend({
 			fileInput,
 			E('div', { 'class': 'zsqm-sec-hd' }, [
 				E('div', {}, [
-					E('div', { 'class': 'zsqm-sec-title' }, '扩展 OAF 应用特征规则库（优先匹配并覆盖默认规则与硬件端口预识别）'),
+					E('div', { 'class': 'zsqm-sec-title' }, '扩展 OAF 应用特征规则库（优先匹配并覆盖默认规则与端口预识别）'),
 					E('div', { 'class': 'zsqm-muted' },
-						'优先级：扩展特征规则 > 内置 ZOAF v2 中文库 > NPU 硬件预分类。匹配结果按「分类 · 中文应用名称」展示，当前已载入 ' +
+						'优先级：扩展特征规则 > 内置 ZOAF v2 中文库 > 端口预分类。匹配结果按「分类 · 中文应用名称」展示，当前已载入 ' +
 						(cfg.domain_rules || 0) + ' 条域名 + ' + (cfg.sig_rules || 0) + ' 条七层特征。')
 				]),
 				E('div', { 'class': 'zsqm-btn-row' }, [
@@ -2502,20 +2506,21 @@ return view.extend({
 		var self = this;
 		var initScope = (conn.cap_scope === 'group') ? 'group' : 'flow';
 		var scopeSel = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'flow', 'selected': initScope === 'flow' ? '' : null }, _('Single Flow (5-Tuple Dedicated PLCR Bucket)')),
-			E('option', { 'value': 'group', 'selected': initScope === 'group' ? '' : null }, _('Same-Port Service Group (Multi-Thread Shared PLCR Bucket)')),
-			conn.lan_ip ? E('option', { 'value': 'mac' }, _('Whole LAN Device (Hardware MAC Policer 0x414/0x814)')) : ''
+			E('option', { 'value': 'flow', 'selected': initScope === 'flow' ? '' : null }, _('Single Flow (5-Tuple Dedicated Bucket)')),
+			E('option', { 'value': 'group', 'selected': initScope === 'group' ? '' : null }, _('Same-Port Service Group (Multi-Thread Shared Bucket)')),
+			conn.lan_ip ? E('option', { 'value': 'mac' }, _('Whole LAN Device (MAC Bucket)')) : ''
 		]);
 		var initUp = Number(conn.cap_up_kbps) || 0;
 		var initDn = conn.cap_id ? (Number(conn.cap_down_kbps) || 0) : (Number(conn.cap_down_kbps) || 20000);
 		var upIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(initUp) });
 		var downIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(initDn) });
 
-		ui.showModal(_('NPU Hardware Rate Limit (Zero CPU Steady-State)'), [
+		ui.showModal(_('Connection Rate Limit'), [
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:10px;' }, [
+				E('div', { 'class': 'zsqm-muted', 'style': 'color:#b45309;' }, LIMIT_NOTE),
 				E('div', { 'class': 'zsqm-muted' },
 					String(conn.proto || '').toUpperCase() + ' · ' + conn.lan_ip + ':' + conn.lan_port + ' → ' + conn.peer_ip + ':' + conn.peer_port),
-				E('label', {}, [_('Hardware Policer Scope') + '：', scopeSel]),
+				E('label', {}, [_('Rate Limit Scope') + '：', scopeSel]),
 				E('div', { 'style': 'display:grid;grid-template-columns:1fr 1fr;gap:10px;' }, [
 					E('label', {}, [_('Upload Cap:') + ' (kbit/s，0 不限)', upIn]),
 					E('label', {}, [_('Download Cap:') + ' (kbit/s，0 不限)', downIn])
@@ -2530,16 +2535,16 @@ return view.extend({
 						var dn = Math.max(0, parseInt(downIn.value, 10) || 0);
 						ui.hideModal();
 						if (scopeSel.value === 'mac' && conn.lan_ip) {
-							return self.runCtlAndRefresh(['host-limit', 'set', conn.lan_ip, String(up), String(dn)], '已下发整机硬件 MAC 限速。');
+							return self.runCtlAndRefresh(['host-limit', 'set', conn.lan_ip, String(up), String(dn)], '已下发整机 MAC 限速。');
 						}
 						var args = ['flow-limit', 'set', scopeSel.value, conn.proto,
 							conn.lan_ip,
 							scopeSel.value === 'flow' ? String(conn.lan_port) : '0',
 							scopeSel.value === 'flow' ? conn.peer_ip : 'any',
 							String(conn.peer_port), String(up), String(dn), '1800'];
-						return self.runCtlAndRefresh(args, '已下发 NPU 硬件 PLCR 令牌桶限速。');
+						return self.runCtlAndRefresh(args, '已下发令牌桶限速。');
 					}
-				}, _('Apply Hardware Limit'))
+				}, _('Apply Rate Limit'))
 			])
 		]);
 	},
@@ -2564,8 +2569,9 @@ return view.extend({
 		var upIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(prefillUp !== undefined ? prefillUp : 0) });
 		var downIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(prefillDown !== undefined ? prefillDown : 50000) });
 
-		ui.showModal('整机硬件 MAC 令牌桶限速 (0x414/0x814)', [
+		ui.showModal('整机 MAC 令牌桶限速', [
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:10px;' }, [
+				E('div', { 'class': 'zsqm-muted', 'style': 'color:#b45309;' }, LIMIT_NOTE),
 				E('div', {}, ['快捷选择在线设备：', devPick]),
 				E('label', {}, ['目标终端 MAC 或内网 IP：', targetIn]),
 				E('div', { 'style': 'display:grid;grid-template-columns:1fr 1fr;gap:10px;' }, [
@@ -2586,7 +2592,7 @@ return view.extend({
 						var up = Math.max(0, parseInt(upIn.value, 10) || 0);
 						var dn = Math.max(0, parseInt(downIn.value, 10) || 0);
 						ui.hideModal();
-						return self.runCtlAndRefresh(['host-limit', 'set', tgt, String(up), String(dn)], '已保存并下发整机硬件 MAC 限速。');
+						return self.runCtlAndRefresh(['host-limit', 'set', tgt, String(up), String(dn)], '已保存并下发整机 MAC 限速。');
 					}
 				}, '保存限速')
 			])
@@ -2618,7 +2624,7 @@ return view.extend({
 				E('td', { 'style': 'font-family:monospace;font-size:12px;' },
 					(hl.mac || '-') + (hl.ip ? (' (' + hl.ip + ')') : '')),
 				E('td', {}, fmtCapPair(hl.up_kbps, hl.down_kbps)),
-				E('td', { 'class': 'zsqm-muted' }, hl.programmed ? '硬件生效中 (持久化)' : '待同步'),
+				E('td', { 'class': 'zsqm-muted' }, hl.programmed ? '已下发 (持久化)' : '待同步'),
 				E('td', { 'style': 'text-align:right;white-space:nowrap;' }, [
 					E('button', {
 						'class': 'cbi-button',
@@ -2629,7 +2635,7 @@ return view.extend({
 						'class': 'cbi-button cbi-button-remove',
 						'style': 'padding:2px 8px;font-size:11.5px;',
 						'click': function() {
-							return self.runCtlAndRefresh(['host-limit', 'del', targetKey], '已解除整机硬件 MAC 限速。');
+							return self.runCtlAndRefresh(['host-limit', 'del', targetKey], '已解除整机 MAC 限速。');
 						}
 					}, '解除')
 				])
@@ -2645,7 +2651,7 @@ return view.extend({
 				: (String(fc.proto || 'any').toUpperCase() + ' · ' + (fc.lan || '-') + lportStr + ' → ' + (fc.peer || 'any') + pportStr);
 			rows.push(E('tr', {}, [
 				E('td', {}, E('span', { 'class': 'zsqm-badge ' + (isL7 ? 'zsqm-b-vip' : 'zsqm-b-p2p') },
-					(isL7 ? 'L7 应用桶 #' : (fc.scope === 'group' ? '同端口组 #' : '单流 PLCR #')) + fc.id)),
+					(isL7 ? 'L7 应用桶 #' : (fc.scope === 'group' ? '同端口组 #' : '单流 #')) + fc.id)),
 				E('td', { 'style': isL7 ? 'font-weight:600;font-size:12.5px;' : 'font-family:monospace;font-size:12px;' }, matchDesc),
 				E('td', {}, fmtCapPair(fc.up_kbps, fc.down_kbps)),
 				E('td', { 'class': 'zsqm-muted' }, '关联 ' + (fc.flows || 0) + ' 流' + (fc.ttl_s ? (' · 剩余 ' + fc.ttl_s + 's') : ' · 常驻生效')),
@@ -2656,9 +2662,9 @@ return view.extend({
 						'click': function() {
 							if (isL7) {
 								var tgt = Number(fc.app_id) > 0 ? ('app:' + fc.app_id) : ('cat:' + fc.cat_id);
-								return self.runCtlAndRefresh(['app-limit', 'del', tgt, fc.mac || 'any'], '已解除 L7 硬件限速桶 #' + fc.id + '。');
+								return self.runCtlAndRefresh(['app-limit', 'del', tgt, fc.mac || 'any'], '已解除 L7 限速桶 #' + fc.id + '。');
 							}
-							return self.runCtlAndRefresh(['flow-limit', 'del', String(fc.id)], '已解除硬件 PLCR 限速规则 #' + fc.id + '。');
+							return self.runCtlAndRefresh(['flow-limit', 'del', String(fc.id)], '已解除限速规则 #' + fc.id + '。');
 						}
 					}, '解除')
 				])
@@ -2667,12 +2673,12 @@ return view.extend({
 
 		return E('div', { 'style': 'margin-bottom:14px;overflow-x:auto;' }, [
 			E('div', { 'style': 'font-size:13px;font-weight:700;margin-bottom:6px;color:#334155;' },
-				'当前生效的硬件限速规则（整机 MAC 桶 ' + hls.length + ' 条 · 单流/端口组 PLCR ' + fcs.length + ' 条）'),
+				'当前限速规则（整机 MAC 桶 ' + hls.length + ' 条 · 单流/端口组 ' + fcs.length + ' 条）'),
 			E('table', { 'class': 'zsqm-table' }, [
 				E('thead', {}, E('tr', {}, [
 					E('th', {}, '限速类型'),
 					E('th', {}, '匹配对象（MAC / 五元组）'),
-					E('th', {}, '硬件令牌桶配额'),
+					E('th', {}, '令牌桶配额'),
 					E('th', {}, '状态 / TTL'),
 					E('th', { 'style': 'text-align:right;' }, _('Actions'))
 				])),
@@ -2739,7 +2745,7 @@ return view.extend({
 							'style': 'background:' + qm.color + '22;color:' + qm.color + ';'
 						}, 'Q' + c.queue + ' ' + qm.short)),
 						E('td', {}, isHw
-							? E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, String(c.hw).toUpperCase())
+							? E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, c.hw === 'npu' ? 'PPE' : String(c.hw).toUpperCase())
 							: E('span', { 'class': 'zsqm-muted' }, c.hw === 'ft' ? '软件快转' : '慢速观察')),
 						E('td', { 'style': 'font-variant-numeric:tabular-nums;' }, [
 							E('div', {}, fmtDirLiveRate(c) + fmtCapBadge(c)),
@@ -2755,7 +2761,7 @@ return view.extend({
 								'class': 'cbi-button cbi-button-remove',
 								'style': 'padding:2px 8px;font-size:11.5px;margin-left:4px;',
 								'click': function() {
-									return self.runCtlAndRefresh(['flow-limit', 'del', String(c.cap_id)], '已解除该流硬件限速。');
+									return self.runCtlAndRefresh(['flow-limit', 'del', String(c.cap_id)], '已解除该流限速。');
 								}
 							}, '解除') : ''
 						])
@@ -2789,10 +2795,10 @@ return view.extend({
 		return E('div', { 'class': 'zsqm-card' }, [
 			E('div', { 'class': 'zsqm-sec-hd' }, [
 				E('div', {}, [
-					E('div', { 'class': 'zsqm-sec-title' }, _('Live NPU & Conntrack Connections')),
+					E('div', { 'class': 'zsqm-sec-title' }, _('Live PPE & Conntrack Connections')),
 					E('div', { 'class': 'zsqm-muted' },
-						'总连接 ' + (cd.total || 0) + ' · ZCAM ' + (cd.hw_zcam || 0) + ' · SE-DDR ' + (cd.hw_ddr || 0) +
-						' · 硬件 PLCR 桶 ' + (cd.cap_buckets || 0) + '/' + (cd.cap_buckets_max || 2028))
+						'总连接 ' + (cd.total || 0) + ' · PPE 卸载 ' + (cd.hw_zcam || 0) +
+						' · 限速桶 ' + (cd.cap_buckets || 0) + '/' + (cd.cap_buckets_max || 24))
 				]),
 				E('div', { 'class': 'zsqm-btn-row' }, [
 					filterIn,
@@ -2812,7 +2818,7 @@ return view.extend({
 							return fs.exec('/usr/sbin/sqm-npu-ctl', ['flow-limit', 'clear']).then(function() {
 								return fs.exec('/usr/sbin/sqm-npu-ctl', ['app-limit', 'clear']);
 							}).then(function() {
-								return self.runCtlAndRefresh(['host-limit', 'clear'], _('Cleared all per-flow, group, and MAC hardware rate limits.'));
+								return self.runCtlAndRefresh(['host-limit', 'clear'], _('Cleared all per-flow, group, and MAC rate limits.'));
 							});
 						}
 					}, _('Clear All Caps')) : ''
@@ -2832,7 +2838,7 @@ return view.extend({
 			self.weightDraft = null;
 			return self.runCtlAndRefresh(
 				['set-weights'].concat(joined.split(' ')).concat([strict]),
-				_('Updated NPU Q0–Q7 scheduler weights without flushing hardware flows.')
+				_('Updated Q0–Q7 QDMA scheduler weights without flushing offloaded flows.')
 			);
 		});
 	},
@@ -2994,11 +3000,11 @@ return view.extend({
 
 		/* --- Tab 1: Clean Basic Setup (6 core options) --- */
 		o = s.taboption('basic', form.Flag, 'enabled', _('Enable SQM'),
-			'开启后激活 NPU 硬件 DPI 引擎、Q0–Q7 双向硬件调度与低磨损按天归档终端行为画像。');
+			'开启后启用连接分类、Q0–Q7 QDMA 队列调度与低磨损按天归档终端行为画像。');
 		o.rmempty = false;
 
 		o = s.taboption('basic', widgets.DeviceSelect, 'wan_ifname', _('WAN interface'),
-			'留空自动探测当前活动 WAN（支持电口 eth1、光口业务 pon.<VLAN> 或 pppoe-wan；光口自动保护 T-CONT 0 OMCI 通道）。');
+			'留空自动探测当前活动 WAN（电口 WAN、PON 业务接口或 pppoe-wan）。上行整形作用于 WAN 端口对应的 QDMA 发送通道。');
 		o.noaliases = false;
 		o.optional = true;
 
@@ -3008,26 +3014,26 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('basic', form.Value, 'download', _('Download limit (kbit/s)'),
-			'建议填写运营商实测下行带宽的 92%–96%（例如 1000Mbps 下行填 940000；启用下行竞速让路或 Autorate 时需配置）。');
+			'建议填写运营商实测下行带宽的 92%–96%（例如 1000Mbps 下行填 940000）。下行整形作用于 lan2–lan4 各自的 QDMA 通道，lan1 为独立 GDM 端口，不整形。');
 		o.datatype = 'range(0,2500000)';
 		o.default = '0';
 
 		o = s.taboption('basic', form.ListValue, 'profile', _('Traffic priority mode'));
-		o.value('smart', 'OAF 中文应用识别 + PPU 硬件 DPI + 智能竞速防 BT（推荐）');
+		o.value('smart', 'OAF 中文应用识别 + 端口预分类 + 智能竞速防 BT（推荐）');
 		o.value('balanced', '纯五元组哈希均衡模式（队列 Q1–Q7 均分）');
 		o.default = 'smart';
 
 		o = s.taboption('basic', form.ListValue, 'ds_bt_mode', _('Downstream BT suppression mode'),
 			'三阶动态借用：前排 Q0–Q4 空闲时 Q5/Q6/Q7 100% 满速；轻度前台流量时仅压 Q7 保持 Steam/HTTP 满速；重度游戏/会议时同时约束 Q6 与 Q7。');
-		o.value('auto', '三阶智能动态竞速让路（推荐：闲时完全不抑制 Q5–Q7 下载速度）');
-		o.value('police', '全天候静态硬件令牌桶限速（闲时亦按比例限制 BT/大包）');
-		o.value('software', '仅剥离 BT 下行硬件快转回退软转发');
-		o.value('off', '关闭下行 PLCR 压制（仅依靠上下行队列权重调度）');
+		o.value('auto', '三阶智能动态竞速让路（闲时不抑制 Q5–Q7；压制依赖 police，AN7581 暂不生效）');
+		o.value('police', '全天候静态令牌桶限速（依赖 police，AN7581 暂不生效）');
+		o.value('software', 'BT 下行退出 PPE 卸载，走 CPU 转发');
+		o.value('off', '关闭下行压制（仅依靠上下行队列权重调度）');
 		o.default = 'auto';
 
 		/* --- Tab 2: Autorate --- */
-		o = s.taboption('autorate', form.Flag, 'autorate', _('Enable Load-Aware NPU Autorate'),
-			'读取 32M SE-DDR 队列水位与 ICMP 延迟增量动态伸缩硬件整形器；空闲时自动进入 5 秒零开销休眠。');
+		o = s.taboption('autorate', form.Flag, 'autorate', _('Enable Load-Aware Autorate'),
+			'按接口吞吐与 ICMP 延迟增量动态调整 QDMA 整形速率；链路利用率低于 25% 时每 5 秒检查一次。');
 		o.default = '0';
 
 		o = s.taboption('autorate', form.Value, 'autorate_reflectors', _('Autorate ping reflectors'));
@@ -3055,16 +3061,17 @@ return view.extend({
 		o.depends('autorate', '1');
 
 		/* --- Tab 3: Advanced Parameters (Isolated Cleanly) --- */
-		o = s.taboption('advanced', form.Flag, 'strict_q0', _('Enable Q0 Strict Priority (SP) scheduler'));
+		o = s.taboption('advanced', form.Flag, 'strict_q0', _('Enable Q0 Strict Priority (SP) scheduler'),
+			'AN7581 QDMA 的严格优先级先服务高编号队列，与 Q0 优先相反，因此 Q0 仍按 WRR 权重调度，此项不生效。');
 		o.default = '0';
 
 		o = s.taboption('advanced', form.Value, 'q0_cap_percent', _('Q0 control queue safety cap (%)'),
-			'防止异常高频控制流饿死 Q1–Q7 队列。');
+			'QDMA 每个通道只有一个整形器，没有单独的 Q0 上限，此项不生效。');
 		o.datatype = 'range(5,80)';
 		o.default = '25';
 
 		o = s.taboption('advanced', form.Value, 'wan_weights', _('WAN Q0–Q7 DWRR weights'),
-			'8 个空格分隔整数（范围 1–262143，建议 ≥1536 以保证单轮完整发送 MTU 包）。');
+			'8 个空格分隔整数（范围 1–262143），按比例换算为 QDMA WRR 权重百分比（每队列至少 1%）。');
 		o.default = '245760 65536 65536 16384 16384 16384 4096 1536';
 
 		o = s.taboption('advanced', form.Value, 'ds_bt_percent', _('Downstream Q7 BT shared cap (%)'));
@@ -3099,7 +3106,7 @@ return view.extend({
 		o.default = 'medium';
 
 		o = s.taboption('advanced', form.Value, 'obs_pkts', _('Slow-path observation window (packets)'),
-			'NPU 硬件已预分类连接仅需 3 包即转入 ZCAM 线速转发。');
+			'已预分类的连接只需 3 个包即交给 PPE 卸载。');
 		o.datatype = 'range(3,64)';
 		o.default = '12';
 
@@ -3129,10 +3136,10 @@ return view.extend({
 		o.value('0', _('Ignore all incoming DSCP markings'));
 		o.default = '1';
 
-		o = s.taboption('advanced', form.Flag, 'wash_dscp_up', _('Hardware Egress DSCP Wash (WAN Upload → CS0)'));
+		o = s.taboption('advanced', form.Flag, 'wash_dscp_up', _('Egress DSCP Wash (WAN Upload → CS0)'));
 		o.default = '1';
 
-		o = s.taboption('advanced', form.Flag, 'wash_dscp_down', _('Hardware Ingress DSCP Wash (WAN Download → CS0)'));
+		o = s.taboption('advanced', form.Flag, 'wash_dscp_down', _('Ingress DSCP Wash (WAN Download → CS0)'));
 		o.default = '0';
 
 		o = s.taboption('advanced', form.DynamicList, 'whitelist_ip', _('Whitelisted LAN IP / CIDR'));
@@ -3181,9 +3188,9 @@ return view.extend({
 		}).then(function(res) {
 			if (res && res.code !== 0) {
 				ui.addNotification(null, E('p', {},
-					'配置已保存，但应用硬件流控策略返回异常：' + ((res.stderr || res.stdout || '').trim() || ('code ' + res.code))), 'warning');
+					'配置已保存，但应用流控策略返回异常：' + ((res.stderr || res.stdout || '').trim() || ('code ' + res.code))), 'warning');
 			} else {
-				ui.addNotification(null, E('p', {}, '已保存并应用 NPU 硬件流控配置。'), 'info');
+				ui.addNotification(null, E('p', {}, '已保存并应用 SQM 流控配置。'), 'info');
 			}
 			return self.fetchPanelData();
 		}).catch(function(err) {

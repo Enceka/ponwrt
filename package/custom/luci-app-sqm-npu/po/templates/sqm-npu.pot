@@ -1,0 +1,299 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2320
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2683
+msgid "Actions"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2547
+msgid "Apply Rate Limit"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3117
+msgid "Asymmetric download pure-ACK demotion ratio"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3039
+msgid "Autorate ping reflectors"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3153
+msgid "Behavior history NAND flush interval"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3164
+msgid "Behavior history retention (days)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1299
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1449
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1914
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2530
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2583
+msgid "Cancel"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2824
+msgid "Clear All Caps"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2812
+msgid "Cleared all learned P2P states."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2821
+msgid "Cleared all per-flow, group, and MAC rate limits."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3129
+msgid "Client P2P swarm penalty TTL (seconds)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3048
+msgid "Congestion latency delta floor (ms)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2727
+msgid "Connection (Source → Destination)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2518
+msgid "Connection Rate Limit"
+msgstr ""
+
+#: root/usr/share/rpcd/acl.d/luci-app-sqm-npu.json:3
+msgid ""
+"Control the flowtable SQM, low-wear daily MAC behavior telemetry, Chinese "
+"OAF rule override, and scheduled MAC policies"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:612
+msgid "Disabled"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2526
+msgid "Download Cap:"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3016
+msgid "Download limit (kbit/s)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3026
+msgid "Downstream BT suppression mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3081
+msgid "Downstream Q6 Bulk CDN shared cap (%)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3077
+msgid "Downstream Q7 BT shared cap (%)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3139
+msgid "Egress DSCP Wash (WAN Upload → CS0)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3035
+msgid "Enable Load-Aware Autorate"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3086
+msgid "Enable OAF TLS SNI & L7 dictionary signatures"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3064
+msgid "Enable Q0 Strict Priority (SP) scheduler"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3002
+msgid "Enable SQM"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3092
+msgid "Enable dynamic dnsmasq nftset acceleration"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3149
+msgid "Enable low-wear daily behavior history"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2784
+msgid "Filter: udp 192.168 q1 zcam cap ..."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2729
+msgid "HW Offload"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3136
+msgid "Ignore all incoming DSCP markings"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3142
+msgid "Ingress DSCP Wash (WAN Download → CS0)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3133
+msgid "LAN DSCP trust policy"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3125
+msgid "Learned BT port memory TTL (seconds)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2731
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2759
+msgid "Limit"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2798
+msgid "Live PPE & Conntrack Connections"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2730
+msgid "Live Rate / Cap"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3058
+msgid "Maximum shaper bound (% of base rate)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3053
+msgid "Minimum shaper bound (% of base rate)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2771
+msgid "No active connections match the current filter."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3101
+msgid "P2P / BT learning sensitivity"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:624
+msgid "Pause"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:612
+msgid "Pending Apply / Rolled Back"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3098
+msgid "Prioritize Cloud Gaming (Moonlight / Parsec / GeForce NOW → Q1)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3095
+msgid "Prioritize WiFi Calling (IPSec UDP 500/4500 → Q0)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2726
+msgid "Proto"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3068
+msgid "Q0 control queue safety cap (%)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2728
+msgid "Queue"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2523
+msgid "Rate Limit Scope"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:729
+msgid "Reset Counters"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:624
+msgid "Resume"
+msgstr ""
+
+#: root/usr/share/luci/menu.d/luci-app-sqm-npu.json:3
+msgid "SQM"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:727
+msgid "SQM telemetry counters reset."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3043
+msgid "Safe latency delta ceiling (ms)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2510
+msgid "Same-Port Service Group (Multi-Thread Shared Bucket)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2483
+msgid "Save & Hot-Reload OAF Rules"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2509
+msgid "Single Flow (5-Tuple Dedicated Bucket)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3108
+msgid "Slow-path observation window (packets)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3021
+msgid "Traffic priority mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3135
+msgid "Trust LAN DSCP (EF/CS5 → Q0/Q1, CS1/LE → Q7)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3113
+msgid "UDP gaming PPS ceiling (packets/s)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3121
+msgid "Unclassified elephant threshold (MiB)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2814
+msgid "Unlearn All"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:67
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2616
+msgid "Unlimited"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2841
+msgid "Updated Q0–Q7 QDMA scheduler weights without flushing offloaded flows."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2525
+msgid "Upload Cap:"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3011
+msgid "Upload limit (kbit/s)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3073
+msgid "WAN Q0–Q7 DWRR weights"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3006
+msgid "WAN interface"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3134
+msgid "Whitelist Only (prevent unprivileged LAN apps from spoofing EF)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3145
+msgid "Whitelisted LAN IP / CIDR"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2511
+msgid "Whole LAN Device (MAC Bucket)"
+msgstr ""

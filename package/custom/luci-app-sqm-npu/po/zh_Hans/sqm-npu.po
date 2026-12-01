@@ -1,0 +1,300 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-sqm-npu\n"
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2320
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2683
+msgid "Actions"
+msgstr "操作"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2547
+msgid "Apply Rate Limit"
+msgstr "下发限速"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3117
+msgid "Asymmetric download pure-ACK demotion ratio"
+msgstr "非对称下载纯 ACK 上行降级比例"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3039
+msgid "Autorate ping reflectors"
+msgstr "Autorate 延迟探测节点"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3153
+msgid "Behavior history NAND flush interval"
+msgstr "行为历史 NAND 定时落盘周期"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3164
+msgid "Behavior history retention (days)"
+msgstr "行为历史自动保留天数"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1299
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1449
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:1914
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2530
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2583
+msgid "Cancel"
+msgstr "取消"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2824
+msgid "Clear All Caps"
+msgstr "清空全部限速"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2812
+msgid "Cleared all learned P2P states."
+msgstr "已清空全部 P2P 学习状态。"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2821
+msgid "Cleared all per-flow, group, and MAC rate limits."
+msgstr "已清除全部单流、流组与整机 MAC 限速。"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3129
+msgid "Client P2P swarm penalty TTL (seconds)"
+msgstr "终端 P2P 并发惩罚持续时长（秒）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3048
+msgid "Congestion latency delta floor (ms)"
+msgstr "拥塞缩减延迟增量阈值（ms）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2727
+msgid "Connection (Source → Destination)"
+msgstr "连接五元组（源端点 → 目标端点）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2518
+msgid "Connection Rate Limit"
+msgstr "连接限速"
+
+#: root/usr/share/rpcd/acl.d/luci-app-sqm-npu.json:3
+msgid "Control the flowtable SQM, low-wear daily MAC behavior telemetry, Chinese OAF rule override, and scheduled MAC policies"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:612
+msgid "Disabled"
+msgstr "未启用"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2526
+msgid "Download Cap:"
+msgstr "下载上限："
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3016
+msgid "Download limit (kbit/s)"
+msgstr "下载限速（kbit/s）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3026
+msgid "Downstream BT suppression mode"
+msgstr "下行 BT 流量压制策略"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3081
+msgid "Downstream Q6 Bulk CDN shared cap (%)"
+msgstr "下行 Q6 大包下载共享上限（%）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3077
+msgid "Downstream Q7 BT shared cap (%)"
+msgstr "下行 Q7 BT/P2P 共享上限（%）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3139
+msgid "Egress DSCP Wash (WAN Upload → CS0)"
+msgstr "上行 DSCP 清洗（WAN 出站清零为 CS0，PPE 卸载）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3035
+msgid "Enable Load-Aware Autorate"
+msgstr "启用负载感知动态带宽调节（Autorate）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3086
+msgid "Enable OAF TLS SNI & L7 dictionary signatures"
+msgstr "启用 OAF TLS SNI 与七层字节特征识别"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3064
+msgid "Enable Q0 Strict Priority (SP) scheduler"
+msgstr "启用 Q0 严格绝对优先（SP）调度"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3002
+msgid "Enable SQM"
+msgstr "启用 SQM"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3092
+msgid "Enable dynamic dnsmasq nftset acceleration"
+msgstr "启用 dnsmasq 动态 nftset 首包加速"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3149
+msgid "Enable low-wear daily behavior history"
+msgstr "启用低磨损按天行为历史归档"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2784
+msgid "Filter: udp 192.168 q1 zcam cap ..."
+msgstr "多条件过滤：udp 192.168 q1 zcam cap ..."
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2729
+msgid "HW Offload"
+msgstr "硬件卸载层"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3136
+msgid "Ignore all incoming DSCP markings"
+msgstr "忽略所有应用 DSCP 标记"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3142
+msgid "Ingress DSCP Wash (WAN Download → CS0)"
+msgstr "下行 DSCP 清洗（WAN 入站清零为 CS0，PPE 卸载）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3133
+msgid "LAN DSCP trust policy"
+msgstr "内网 DSCP 信任策略"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3125
+msgid "Learned BT port memory TTL (seconds)"
+msgstr "BT 监听端口记忆时长（秒）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2731
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2759
+msgid "Limit"
+msgstr "限速"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2798
+msgid "Live PPE & Conntrack Connections"
+msgstr "PPE 卸载与 Conntrack 实时连接"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2730
+msgid "Live Rate / Cap"
+msgstr "实时速率 / 上限"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3058
+msgid "Maximum shaper bound (% of base rate)"
+msgstr "动态调速最高上限（基准带宽 %）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3053
+msgid "Minimum shaper bound (% of base rate)"
+msgstr "动态调速最低保底（基准带宽 %）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2771
+msgid "No active connections match the current filter."
+msgstr "当前没有符合过滤条件的活跃连接。"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3101
+msgid "P2P / BT learning sensitivity"
+msgstr "P2P / BT 学习灵敏度"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:624
+msgid "Pause"
+msgstr "暂停刷新"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:612
+msgid "Pending Apply / Rolled Back"
+msgstr "待生效 / 启动回滚"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3098
+msgid "Prioritize Cloud Gaming (Moonlight / Parsec / GeForce NOW → Q1)"
+msgstr "内置云游戏串流加速预设（Moonlight / Parsec / GeForce NOW → Q1）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3095
+msgid "Prioritize WiFi Calling (IPSec UDP 500/4500 → Q0)"
+msgstr "内置 WiFi Calling 语音加速预设（IPSec UDP 500/4500 → Q0）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2726
+msgid "Proto"
+msgstr "协议"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3068
+msgid "Q0 control queue safety cap (%)"
+msgstr "Q0 最高优队列带宽安全上限（%）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2728
+msgid "Queue"
+msgstr "队列"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2523
+msgid "Rate Limit Scope"
+msgstr "限速范围"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:729
+msgid "Reset Counters"
+msgstr "清零统计"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:624
+msgid "Resume"
+msgstr "恢复刷新"
+
+#: root/usr/share/luci/menu.d/luci-app-sqm-npu.json:3
+msgid "SQM"
+msgstr "SQM 智能流控"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:727
+msgid "SQM telemetry counters reset."
+msgstr "SQM 统计计数已清零。"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3043
+msgid "Safe latency delta ceiling (ms)"
+msgstr "无拥塞提速延迟增量上限（ms）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2510
+msgid "Same-Port Service Group (Multi-Thread Shared Bucket)"
+msgstr "同端口业务流组（多线程共享一个令牌桶）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2483
+msgid "Save & Hot-Reload OAF Rules"
+msgstr "保存并热重载 OAF 特征库"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2509
+msgid "Single Flow (5-Tuple Dedicated Bucket)"
+msgstr "当前单条连接（五元组独占令牌桶）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3108
+msgid "Slow-path observation window (packets)"
+msgstr "慢路径特征观察窗口（包数）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3021
+msgid "Traffic priority mode"
+msgstr "流量优先模式"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3135
+msgid "Trust LAN DSCP (EF/CS5 → Q0/Q1, CS1/LE → Q7)"
+msgstr "信任内网 DSCP（EF/CS5 → Q0/Q1，CS1/LE → Q7）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3113
+msgid "UDP gaming PPS ceiling (packets/s)"
+msgstr "UDP 游戏队列包率熔断上限（pps）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3121
+msgid "Unclassified elephant threshold (MiB)"
+msgstr "未分类大象流降级阈值（MiB）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2814
+msgid "Unlearn All"
+msgstr "清空全部学习记录"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:67
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2616
+msgid "Unlimited"
+msgstr "不限速"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2841
+msgid "Updated Q0–Q7 QDMA scheduler weights without flushing offloaded flows."
+msgstr "已热更新 Q0–Q7 QDMA 队列权重，未中断已卸载的连接。"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2525
+msgid "Upload Cap:"
+msgstr "上传上限："
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3011
+msgid "Upload limit (kbit/s)"
+msgstr "上传限速（kbit/s）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3073
+msgid "WAN Q0–Q7 DWRR weights"
+msgstr "WAN 口 Q0–Q7 队列权重"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3006
+msgid "WAN interface"
+msgstr "WAN 接口"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3134
+msgid "Whitelist Only (prevent unprivileged LAN apps from spoofing EF)"
+msgstr "仅信任白名单设备（防止普通内网软件伪造 EF 抢占高优队列）"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:3145
+msgid "Whitelisted LAN IP / CIDR"
+msgstr "免学习白名单 IP / 网段"
+
+#: htdocs/luci-static/resources/view/network/sqm-npu.js:2511
+msgid "Whole LAN Device (MAC Bucket)"
+msgstr "整台内网设备（MAC 令牌桶）"
