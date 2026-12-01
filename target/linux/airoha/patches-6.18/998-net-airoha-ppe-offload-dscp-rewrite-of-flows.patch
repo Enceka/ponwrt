@@ -1,0 +1,76 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: ppe: offload the DSCP rewrite of flows
+
+The PPE writes the DSCP field of the FOE IB2 word into every packet of a
+bound entry, and the driver fills it with the ToS the flow was matched
+with. A flowtable rule that rewrites the IPv4 ToS or the IPv6 Traffic
+Class byte, as the flowtable SQM does to wash DSCP towards the WAN, was
+rejected instead: an IPv4 mangle at offset 0 failed with -EINVAL and any
+IPv6 mangle with -EOPNOTSUPP, so these flows were never offloaded.
+
+Apply such a mangle to the DSCP written into IB2. Mangles of other bits
+of the first IP header word and IPv6 address mangles stay unsupported.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -273,6 +273,32 @@
+ 	return 0;
+ }
+ 
++/* A mangle of the IPv4 ToS or IPv6 Traffic Class byte sets the DSCP the PPE
++ * writes into the packets of the entry. Other bits of the first word stay.
++ */
++static bool airoha_ppe_flow_mangle_is_dsfield(const struct flow_action_entry *act)
++{
++	return !act->mangle.offset &&
++	       (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP4 ||
++		act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6);
++}
++
++static int airoha_ppe_flow_mangle_dsfield(const struct flow_action_entry *act,
++					  u8 *dsfield)
++{
++	int shift = act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6 ? 20 : 16;
++	u32 mask = ~be32_to_cpu((__force __be32)act->mangle.mask);
++	u32 val = be32_to_cpu((__force __be32)act->mangle.val);
++
++	if (mask & ~(0xffU << shift))
++		return -EOPNOTSUPP;
++
++	mask >>= shift;
++	*dsfield = (*dsfield & ~mask) | ((val >> shift) & mask);
++
++	return 0;
++}
++
+ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
+ 				       struct airoha_flow_data *data)
+ {
+@@ -1435,8 +1461,13 @@
+ 			if (offload_type == PPE_PKT_TYPE_BRIDGE)
+ 				return -EOPNOTSUPP;
+ 
+-			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH) {
+ 				airoha_ppe_flow_mangle_eth(act, &data.eth);
++			} else if (airoha_ppe_flow_mangle_is_dsfield(act)) {
++				err = airoha_ppe_flow_mangle_dsfield(act, &dsfield);
++				if (err)
++					return err;
++			}
+ 			break;
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+@@ -1533,6 +1564,11 @@
+ 			err = airoha_ppe_flow_mangle_ports(act, &data);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
++			if (airoha_ppe_flow_mangle_is_dsfield(act))
++				break; /* handled earlier */
++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6)
++				return -EOPNOTSUPP;
+ 			err = airoha_ppe_flow_mangle_ipv4(act, &data);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
