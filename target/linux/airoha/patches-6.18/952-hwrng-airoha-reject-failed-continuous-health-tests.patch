@@ -1,0 +1,37 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] hwrng: airoha: reject samples after a continuous health failure
+
+The startup check rejects a failing device, but the read path only checks
+RAW_DATA_VALID. The hardware also reports repetition count and adaptive
+proportion failures while running. Stop polling when either failure is
+reported and do not return the associated sample to the hwrng core.
+
+--- a/drivers/char/hw_random/airoha-trng.c
++++ b/drivers/char/hw_random/airoha-trng.c
+@@ -26,6 +26,8 @@
+ #define TRNG_HEALTH_TEST_STATUS		0x824
+ #define   CONTINUOUS_HEALTH_AP_TEST_FAIL BIT(23)
+ #define   CONTINUOUS_HEALTH_RC_TEST_FAIL BIT(22)
++#define   CONTINUOUS_HEALTH_FAIL		(CONTINUOUS_HEALTH_AP_TEST_FAIL | \
++					 CONTINUOUS_HEALTH_RC_TEST_FAIL)
+ #define   SW_STARTUP_TEST_DONE		BIT(21)
+ #define   SW_STARTUP_AP_TEST_FAIL	BIT(20)
+ #define   SW_STARTUP_RC_TEST_FAIL	BIT(19)
+@@ -141,11 +143,16 @@ static int airoha_trng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
+ 	int ret;
+ 
+ 	ret = readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS, status,
+-				 status & RAW_DATA_VALID, 10, 1000);
++				 status & (RAW_DATA_VALID | CONTINUOUS_HEALTH_FAIL),
++				 10, 1000);
+ 	if (ret < 0) {
+ 		dev_err(trng->dev, "Timeout waiting for TRNG RAW Data valid\n");
+ 		return ret;
+ 	}
++	if (status & CONTINUOUS_HEALTH_FAIL) {
++		dev_err_ratelimited(trng->dev, "TRNG continuous health check failed: %#x\n", status);
++		return -EIO;
++	}
+ 
+ 	*data = readl(trng->base + TRNG_RAW_DATA_OUT);
+ 
