@@ -4,11 +4,16 @@
  * TRNG through the standard Linux interfaces (AF_ALG and cryptodev /dev/crypto).
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <crypto/cryptodev.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/if_alg.h>
+#include <linux/tls.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,10 +22,15 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "vectors.h"
+
+#ifndef SOL_TLS
+#define SOL_TLS 282
+#endif
 
 #define EIP93_DEVICE "1fb70000.crypto"
 #define KAT_LEN 1024u
@@ -334,11 +344,144 @@ static int kat_one(const struct cipher *c, bool devcrypto)
 	return !(enc && dec && hw_irq && strstr(hw.driver, "eip93"));
 }
 
+/* authenc(hmac(sha256),cbc(aes)), the ESP suite, through an AF_ALG aead socket. */
+#ifndef AEAD_HW
+#define AEAD_HW "authenc(hmac(sha256-eip93),cbc(aes-eip93))"
+#endif
+#define AEAD_TAG 32u
+
+static const char *aead_driver = AEAD_HW;
+
+static ssize_t aead_run(bool encrypt, unsigned tag, const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen)
+{
+	struct sockaddr_alg sa = { .salg_family = AF_ALG, .salg_type = "aead" };
+	union {
+		struct cmsghdr align;
+		char buf[2 * CMSG_SPACE(sizeof(uint32_t)) + CMSG_SPACE(sizeof(struct af_alg_iv) + 16)];
+	} control;
+	struct iovec vec = { .iov_base = (void *)in, .iov_len = inlen };
+	struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1, .msg_control = control.buf,
+			      .msg_controllen = sizeof(control.buf) };
+	uint32_t op = encrypt ? ALG_OP_ENCRYPT : ALG_OP_DECRYPT, assoclen = sizeof(authenc_assoc);
+	struct cmsghdr *c;
+	struct af_alg_iv *iv;
+	ssize_t done = -1;
+	int tfm = socket(AF_ALG, SOCK_SEQPACKET, 0), fd = -1, saved;
+
+	snprintf((char *)sa.salg_name, sizeof(sa.salg_name), "%s", aead_driver);
+	if (tfm < 0 || bind(tfm, (struct sockaddr *)&sa, sizeof(sa)) ||
+	    setsockopt(tfm, SOL_ALG, ALG_SET_KEY, authenc_key, sizeof(authenc_key)) ||
+	    setsockopt(tfm, SOL_ALG, ALG_SET_AEAD_AUTHSIZE, NULL, tag) ||
+	    (fd = accept(tfm, NULL, NULL)) < 0)
+		goto out;
+	memset(&control, 0, sizeof(control));
+	c = CMSG_FIRSTHDR(&msg);
+	c->cmsg_level = SOL_ALG;
+	c->cmsg_type = ALG_SET_OP;
+	c->cmsg_len = CMSG_LEN(sizeof(op));
+	memcpy(CMSG_DATA(c), &op, sizeof(op));
+	c = CMSG_NXTHDR(&msg, c);
+	c->cmsg_level = SOL_ALG;
+	c->cmsg_type = ALG_SET_AEAD_ASSOCLEN;
+	c->cmsg_len = CMSG_LEN(sizeof(assoclen));
+	memcpy(CMSG_DATA(c), &assoclen, sizeof(assoclen));
+	c = CMSG_NXTHDR(&msg, c);
+	c->cmsg_level = SOL_ALG;
+	c->cmsg_type = ALG_SET_IV;
+	c->cmsg_len = CMSG_LEN(sizeof(*iv) + 16);
+	iv = (struct af_alg_iv *)CMSG_DATA(c);
+	iv->ivlen = 16;
+	memcpy(iv->iv, authenc_iv, 16);
+	if (sendmsg(fd, &msg, 0) != (ssize_t)inlen)
+		goto out;
+	done = read(fd, out, outlen);
+out:
+	saved = errno;
+	if (fd >= 0)
+		close(fd);
+	if (tfm >= 0)
+		close(tfm);
+	errno = saved;
+	return done;
+}
+
+/*
+ * One AEAD vector at one tag length: encrypt and decrypt against the published
+ * output, then decrypt four tampered messages (first and last tag byte, first
+ * ciphertext byte, first associated-data byte). Each must fail with EBADMSG.
+ * Shorter tags are the leading bytes of the HMAC, as in IPsec auth-trunc.
+ */
+static int aead_case(const char *label, const uint8_t *plain, size_t plen, const uint8_t *ct, unsigned tag)
+{
+	static const char *const where[] = { "tag0", "tagN", "ct0", "aad0" };
+	const size_t alen = sizeof(authenc_assoc), clen = plen + tag;
+	uint8_t in[16 + 1024 + AEAD_TAG], out[16 + 1024 + AEAD_TAG];
+	char detail[160] = "";
+	const size_t pos[4] = { alen + plen, alen + clen - 1, alen, 0 };
+	unsigned rejected = 0;
+	long long irq[3];
+	bool enc, dec;
+
+	memcpy(in, authenc_assoc, alen);
+	memcpy(in + alen, plain, plen);
+	irq[0] = irq_total();
+	enc = aead_run(true, tag, in, alen + plen, out, alen + clen) == (ssize_t)(alen + clen) &&
+	      !memcmp(out + alen, ct, clen);
+	irq[1] = irq_total();
+	memcpy(in + alen, ct, clen);
+	dec = aead_run(false, tag, in, alen + clen, out, alen + plen) == (ssize_t)(alen + plen) &&
+	      !memcmp(out + alen, plain, plen);
+	irq[2] = irq_total();
+	for (unsigned i = 0; i < 4; i++) {
+		ssize_t ret;
+		int err;
+
+		in[pos[i]] ^= 0x01;
+		memset(out, 0, sizeof(out));
+		ret = aead_run(false, tag, in, alen + clen, out, alen + plen);
+		err = ret < 0 ? errno : 0;
+		in[pos[i]] ^= 0x01;
+		if (ret < 0 && err == EBADMSG)
+			rejected++;
+		snprintf(detail + strlen(detail), sizeof(detail) - strlen(detail), "%s%s=%s", i ? "," : "",
+			 where[i], ret < 0 && err == EBADMSG ? "rejected" : ret < 0 ? strerror(err) : "accepted");
+	}
+	if (strstr(aead_driver, "eip93")) {
+		enc = enc && irq[0] >= 0 && irq[1] > irq[0];
+		dec = dec && irq[2] > irq[1];
+	}
+	printf("KAT iface=afalg alg=authenc(hmac(sha256),cbc(aes)) bits=128 driver=%s case=%s len=%zu tag=%u "
+	       "enc=%s dec=%s forged=%s irq=%lld/%lld result=%s\n", aead_driver, label, plen, tag,
+	       enc ? "ok" : "bad", dec ? "ok" : "bad", detail, irq[1] - irq[0], irq[2] - irq[1],
+	       enc && dec && rejected == 4 ? "pass" : "fail");
+	return !(enc && dec && rejected == 4);
+}
+
+/* ESP uses 16-byte (auth-trunc 128) tags; also check the full 32-byte HMAC. */
+static int aead_cases(void)
+{
+	int failed = 0;
+
+	for (unsigned tag = 16; tag <= AEAD_TAG; tag += 16) {
+		failed += aead_case("rfc3602-2", authenc_rfc_plain, sizeof(authenc_rfc_plain), authenc_rfc_ct, tag);
+		failed += aead_case("1k", authenc_long_plain, sizeof(authenc_long_plain), authenc_long_ct, tag);
+	}
+	return failed;
+}
+
 static int cmd_selftest(int argc, char **argv)
 {
 	bool afalg = true, devcrypto = access("/dev/crypto", R_OK | W_OK) == 0;
 	int failed = 0, run = 0;
 
+	if (argc > 0 && !strcmp(argv[0], "aead")) {
+		/* AEAD cases only, optionally against another driver (e.g. software). */
+		if (argc > 1)
+			aead_driver = argv[1];
+		failed += aead_cases();
+		printf("SELFTEST cases=4 failed=%d result=%s\n", failed, failed ? "fail" : "pass");
+		return failed ? 1 : 0;
+	}
 	if (argc > 0) {
 		afalg = !strcmp(argv[0], "afalg") || !strcmp(argv[0], "all");
 		devcrypto = !strcmp(argv[0], "cryptodev") || !strcmp(argv[0], "all");
@@ -357,8 +500,104 @@ static int cmd_selftest(int argc, char **argv)
 			run++;
 		}
 	}
+	if (afalg) {
+		failed += aead_cases();
+		run += 4;
+	}
 	printf("SELFTEST cases=%d failed=%d result=%s\n", run, failed, failed ? "fail" : "pass");
 	return failed ? 1 : 0;
+}
+
+/*
+ * Kernel TLS 1.2 AES-128-GCM over loopback TCP: the parent sends through
+ * TLS_TX, a child receives through TLS_RX and checks every byte.
+ */
+static int cmd_ktls(int argc, char **argv)
+{
+	static const uint8_t key[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+					 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01 };
+	struct tls12_crypto_info_aes_gcm_128 info = {
+		.info = { .version = TLS_1_2_VERSION, .cipher_type = TLS_CIPHER_AES_GCM_128 },
+	};
+	unsigned long mib = argc ? strtoul(argv[0], NULL, 0) : 64;
+	size_t record = argc > 1 ? strtoul(argv[1], NULL, 0) : 16384, total = mib << 20;
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t addrlen = sizeof(addr);
+	int lsn = socket(AF_INET, SOCK_STREAM, 0), tx, rx, status = 1;
+	uint8_t *buf = malloc(record);
+	long long irq0, irq1;
+	uint64_t start, cpu;
+	pid_t child;
+
+	signal(SIGPIPE, SIG_IGN);
+	if (!buf || !mib || !record || record > 16384 || lsn < 0 ||
+	    bind(lsn, (struct sockaddr *)&addr, sizeof(addr)) || listen(lsn, 1) ||
+	    getsockname(lsn, (struct sockaddr *)&addr, &addrlen)) {
+		printf("KTLS result=fail reason=listen:%s\n", strerror(errno));
+		return 1;
+	}
+	memcpy(info.key, key, sizeof(key));
+	memcpy(info.salt, "\x01\x02\x03\x04", 4);
+	memcpy(info.iv, "\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11", 8);
+	tx = socket(AF_INET, SOCK_STREAM, 0);
+	if (tx < 0 || connect(tx, (struct sockaddr *)&addr, sizeof(addr)) || (rx = accept(lsn, NULL, NULL)) < 0) {
+		printf("KTLS result=fail reason=connect:%s\n", strerror(errno));
+		return 1;
+	}
+	if (setsockopt(tx, SOL_TCP, TCP_ULP, "tls", 4) || setsockopt(tx, SOL_TLS, TLS_TX, &info, sizeof(info)) ||
+	    setsockopt(rx, SOL_TCP, TCP_ULP, "tls", 4) || setsockopt(rx, SOL_TLS, TLS_RX, &info, sizeof(info))) {
+		printf("KTLS result=fail reason=setsockopt:%s\n", strerror(errno));
+		return 1;
+	}
+	irq0 = irq_total();
+	cpu = cpu_ns();
+	start = now_ns();
+	child = fork();
+	if (child == 0) {
+		size_t got = 0;
+
+		close(tx);
+		while (got < total) {
+			ssize_t n = read(rx, buf, record);
+
+			if (n <= 0)
+				_exit(2);
+			for (ssize_t i = 0; i < n; i++)
+				if (buf[i] != (uint8_t)((got + (size_t)i) * 13u))
+					_exit(3);
+			got += (size_t)n;
+		}
+		_exit(0);
+	}
+	close(rx);
+	for (size_t sent = 0; child > 0 && sent < total; sent += record) {
+		for (size_t i = 0; i < record; i++)
+			buf[i] = (uint8_t)((sent + i) * 13u);
+		if (write(tx, buf, record) != (ssize_t)record)
+			break;
+	}
+	if (child > 0) {
+		int wstatus = 0;
+
+		waitpid(child, &wstatus, 0);
+		status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 4;
+	}
+	{
+		struct rusage ru;
+		double wall = (double)(now_ns() - start) / 1e9;
+
+		getrusage(RUSAGE_CHILDREN, &ru);
+		cpu = cpu_ns() - cpu + ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000u +
+		      ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000u;
+		irq1 = irq_total();
+		printf("KTLS cipher=aes-128-gcm record=%zu bytes=%zu MiBps=%.2f cpu=%.0f%% eip93_irq=%lld result=%s\n",
+		       record, total, (double)total / wall / 1048576.0, 100.0 * (double)cpu / 1e9 / wall,
+		       irq1 - irq0, status ? "fail" : "ok");
+	}
+	close(tx);
+	close(lsn);
+	free(buf);
+	return status ? 1 : 0;
 }
 
 static const struct cipher *find_cipher(const char *spec)
@@ -562,10 +801,13 @@ int main(int argc, char **argv)
 		return cmd_bench(argc - 2, argv + 2);
 	if (argc >= 2 && !strcmp(argv[1], "rng"))
 		return cmd_rng(argc - 2, argv + 2);
+	if (argc >= 2 && !strcmp(argv[1], "ktls"))
+		return cmd_ktls(argc - 2, argv + 2);
 	fprintf(stderr,
 		"usage: %s info\n"
-		"       %s selftest [afalg|cryptodev|all]\n"
+		"       %s selftest [afalg|cryptodev|all | aead [driver]]\n"
 		"       %s bench [seconds] [ecb|cbc|ctr|rfc3686-<bits>...]\n"
-		"       %s rng [bytes]\n", argv[0], argv[0], argv[0], argv[0]);
+		"       %s rng [bytes]\n"
+		"       %s ktls [MiB] [record bytes]\n", argv[0], argv[0], argv[0], argv[0], argv[0]);
 	return 2;
 }
