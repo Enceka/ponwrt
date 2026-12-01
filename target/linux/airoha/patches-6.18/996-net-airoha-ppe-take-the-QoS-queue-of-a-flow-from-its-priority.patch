@@ -1,0 +1,80 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: ppe: take the QoS queue of a flow from its priority
+
+The flowtable now passes the priority a rule set before "flow add" as
+FLOW_ACTION_PRIORITY, but the PPE ignored it and always derived the
+QDMA queue of an offloaded flow from its DSCP with rt_tos2priority(),
+which reaches only queues 0, 2, 4 and 6. A flow classified with
+"meta priority set" therefore left the CPU path on one queue and was
+forwarded in hardware on another.
+
+Use the priority, modulo the eight queues of a channel, as the FOE QID,
+the same mapping airoha_dev_select_queue() applies to skb->priority on
+the CPU path. Flows without a priority keep the DSCP-derived queue.
+The QoS channel selection is unchanged.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -473,7 +473,7 @@
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+-					int l4proto, u8 dsfield,
++					int l4proto, u8 dsfield, u32 priority,
+ 					struct airoha_gdm_dev **egress_dev)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+@@ -550,7 +550,7 @@
+ 			struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 			struct airoha_gdm_port *port;
+ 			int err;
+-			u8 pse_port, channel, priority;
++			u8 pse_port, channel, qid;
+ 
+ 			if (!airoha_is_valid_gdm_dev(eth, dev)) {
+ 				if (slave_dev)
+@@ -586,10 +586,14 @@
+ 				channel = dsa_port >= 0 ? dsa_port : port->id;
+ 				channel %= AIROHA_NUM_QOS_CHANNELS;
+ 			}
+-			priority = rt_tos2priority(dsfield);
+-			priority = priority % AIROHA_NUM_QOS_QUEUES;
++			/* A priority set by the ruleset selects the queue as
++			 * skb->priority does on the CPU path; flows without
++			 * one keep the queue derived from their DSCP.
++			 */
++			qid = priority ? priority : rt_tos2priority(dsfield);
++			qid %= AIROHA_NUM_QOS_QUEUES;
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+-				 FIELD_PREP(AIROHA_FOE_QID, priority);
++				 FIELD_PREP(AIROHA_FOE_QID, qid);
+ 
+ 			val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, pse_port) |
+ 			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
+@@ -1362,6 +1366,7 @@
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
++	u32 priority = 0;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+@@ -1437,6 +1442,8 @@
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			priority = act->priority;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -1467,7 +1474,7 @@
+ 		return -EINVAL;
+ 
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+-					   &data, l4proto, dsfield,
++					   &data, l4proto, dsfield, priority,
+ 					   &egress_dev);
+ 	if (err) {
+ 		if (err == -EOPNOTSUPP && egress_dev &&
