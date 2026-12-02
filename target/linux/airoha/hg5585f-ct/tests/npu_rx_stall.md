@@ -1,0 +1,343 @@
+# MT7916 NPU RX / PSE P7 stall investigation
+
+## History
+
+On 2026-12-02, cross-band traffic from a Mac on 2.4 GHz to a phone on
+5 GHz stalled before the evening import of wuziwei's mt76 135/136 and
+kernel 948 patches. After that import, a phone-to-Mac IPv6 transfer on
+5 GHz stalled with PSE P7 IQ=128, OQ=0 and TDMA1 frozen. The RX firmware
+binary is identical on commit `26f0e58534` and current `4f95ae0c10`.
+
+The earlier cross-band event establishes that this failure predates the
+wuziwei import. Enabling bridge hairpin offload exposed the affected
+Wi-Fi-to-Wi-Fi path. Keep `multicast_to_unicast` out of image defaults
+while testing the firmware correction.
+
+## Captured failure
+
+The live stall had these stable register values:
+
+| Register | Value | Meaning |
+| --- | --- | --- |
+| `0x1fb5016c` | `0x00800000` | P7 IQ=128, OQ=0 |
+| `0x1fb50818` | `0x353` | TDMA1 context |
+| `0x1fb5081c` | `0x35d` | TDMA1 DMA cursor |
+
+TDMA1's 1024-entry, 32-byte descriptor ring starts at host address
+`0x1e809780`. Entry `0x35c`, immediately before the frozen DMA cursor,
+has control word `0x8000ffb6`: completed, length **65462**. Entry `0x35d`
+contains an ordinary 1514-byte IPv6 packet addressed to the Mac. Healthy
+ring scans found no lengths above 2048.
+
+The malformed entry also has buffer cookie `0x81520000` and packet pointer
+`0x942a404a`. Removing the cookie's ownership bit and shifting by 14 gives
+buffer ID `0x548`. With 2048-byte buffers starting at `0x94000000`, this
+buffer starts at `0x942a4000`: the packet pointer is 74 bytes into it.
+That agrees with parsed header length 72 plus the two-byte adjustment.
+Adding that offset to the descriptor length gives 65536, which reconstructs
+an original 16-bit total RX length of **zero**.
+
+Other observations narrow the investigation:
+
+- All PPE BND entries eventually aged out while P7 remained frozen.
+- WDMA1 RX0 cpu=1023, dma=0 matches its healthy idle, primed state.
+- WED BM issued-minus-returned=2046 also matches healthy idle. WED TX-free
+  notifications and some station counters continued to move.
+- mac80211 reported no power-save stations or PS backlog.
+- RX BA teardown, station deauthentication, mt76 L1 recovery and full
+  recovery failed to clear P7. Full recovery subsequently timed out
+  reloading the WLAN firmware. A router reboot restored connectivity.
+
+Raw evidence for this session is in the workspace directory
+`build/npu-stall-20261202.Q3ylhm/`, especially `stalled-rings.txt`.
+
+## Firmware defect and correction
+
+The pinned vendor RV32 image has SHA256
+`d74aa2f81214fda24725529a6000bb05c22c2da6f40dfd63f0c20ef067db08af`.
+Its function at `0x84005ae6` receives a buffer ID, total RX length, parsed
+header length, and band selector. In the TDMA path at `0x84005b50`, it
+calculates:
+
+```text
+tdma_length = (total_rx_length - parsed_header_length - 2) & 0xffff
+```
+
+There is no check before truncation. Total length 0 and header length 72
+produce exactly the observed `0xffb6`. The dual-core handoff races below
+provide two instruction-level reproductions of a zero RX length. A
+deterministic reproduction of the complete P7 hardware stall remains open.
+
+The opt-in correction replaces 20 bytes at file offset `0x5b50`. It
+checks the signed subtraction before TDMA submission and branches to the
+existing buffer-release path at `0x84005c00` when the result is zero or
+negative. Valid 16-bit RX lengths retain the original descriptor and data
+memory writes. The firmware size, layout and original files stay intact.
+
+The replacement is expressed in [npu_tdma_length_guard.S](npu_tdma_length_guard.S).
+The package generator pins the input checksum and original instruction
+bytes. Generated firmware SHA256:
+`ca43154ae531139f20dd320757b6e757eb7e4df312531d345721d84a4b817b34`.
+
+## Dual-core handoff races
+
+The fast 5 GHz path uses a 3200-slot software queue shared by core1 and
+core2. A slot is eight bytes: a 32-bit buffer ID, a 16-bit RX length and
+padding. ID `0xffffffff` means free; any ready ID publishes the packet.
+The queue base pointer is stored at NPU address `0x3e902f4c`.
+
+Two independently harmful interleavings exist in the original firmware:
+
+1. Producer at `0x84007ffc` publishes the ready ID, then writes length at
+   `0x84008000`. Consumer can observe the ready ID before the length write,
+   fetch the old zero length and dispatch the packet with total length 0.
+2. Consumer at `0x84008dee` releases the ID, then clears length at
+   `0x84008df0`. If the producer wraps around a full queue, it can refill
+   the newly free slot before the consumer clears it. That late clear
+   erases the next packet's length.
+
+There are no acquire/release fences around either original ownership
+transfer. The correction retains both segment sizes (22 and 54 bytes):
+
+- Producer writes length, executes `fence rw,w`, then publishes the ID.
+- Consumer observes ready ID, executes `fence r,rw`, reads length, and
+  executes `fence rw,w` before releasing the ID. It leaves the old length
+  in the free slot; the next producer owns that field and overwrites it.
+- Redundant 16-bit truncation after incrementing an already 16-bit index
+  is removed to make room. The queue wraps at 3200, below the 16-bit limit.
+
+GNU RV32 assembly for both replacements is in
+[npu_pipeline_order.S](npu_pipeline_order.S). The checksum-pinned
+`tools/pipeline_order.py` applies them only after the length guard.
+Combined firmware SHA256:
+`1647724e5886faec6aae0dd721fc537043900e8cd54a0edab032cd91abc52426`.
+
+The [instruction replay](npu_pipeline_replay.py) synchronizes the shared
+slot between two Unicorn cores after every instruction. It pauses each
+side at every instruction boundary for the two race scenarios. Original
+publication produces a zero length in 1/8 schedules; original reuse does
+so in 1/17 schedules. Ordered publication/reuse return the correct length
+in all 7/16 schedules, and queue-index boundary cases pass. These counts
+enumerate the tested interleavings; they are not occurrence probabilities.
+Another 60 ordinary traces compare all 32 architectural registers of each
+core and the published slot bytes, including buffer and index boundaries.
+The replay also connects total=0/header=72 to the original `0xffb6`
+descriptor and checks the guarded buffer release.
+
+Run from the PonWrt root:
+
+```sh
+python3 target/linux/airoha/hg5585f-ct/tests/npu_pipeline_replay.py \
+  package/firmware/airoha-en7581-mt7916-npu-firmware/files/en7581_MT7916_npu_rv32.bin \
+  --output /tmp/npu-pipeline-order.bin
+python3 target/linux/airoha/hg5585f-ct/tests/npu_tdma_length_replay.py \
+  package/firmware/airoha-en7581-mt7916-npu-firmware/files/en7581_MT7916_npu_rv32.bin \
+  --candidate /tmp/npu-pipeline-order.bin
+```
+
+Enable both `CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y` and
+`CONFIG_AIROHA_MT7916_PIPELINE_ORDER=y` for the combined image. Both options
+default to disabled. Keep the length guard as the last check before TDMA.
+
+## Reproduce and build
+
+Install Unicorn 2 in the Python environment used for this replay, then
+run from the PonWrt root:
+
+```sh
+python3 target/linux/airoha/hg5585f-ct/tests/npu_tdma_length_replay.py \
+  package/firmware/airoha-en7581-mt7916-npu-firmware/files/en7581_MT7916_npu_rv32.bin
+```
+
+The replay covers both selectors, firmware statistics enabled/disabled,
+header sizes, underflow boundaries, ordinary frame lengths and the upper
+16-bit RX-length boundary. It checks that valid inputs have identical
+TDMA writes and firmware data memory, and invalid inputs release the
+buffer once without submitting to TDMA. It also reproduces the original
+`0xffb6` descriptor.
+
+The build option defaults to disabled. To enable the correction, set
+`CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y` in `.config` and run
+`make defconfig`, then build. For an explicit one-off build:
+
+```sh
+make package/firmware/airoha-en7581-mt7916-npu-firmware/compile \
+  CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y V=s
+make -j8 CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y
+```
+
+The NPU loads before the writable overlay is mounted. Deploy a complete
+image containing the corrected firmware; replacing the overlay file and
+rebooting still loads the original code. Verify actual instruction words
+after boot, as well as the `/rom` firmware checksum:
+
+```sh
+sha256sum /rom/lib/firmware/airoha/en7581_MT7916_npu_rv32.bin
+for register in 0x84005b50 0x84005b54 0x84005b58 0x84005b5c 0x84005b60; do
+    devmem "$register" 32
+done
+```
+
+Expected words are `40c805b3 556315f9 e7970ab0 c783ba8f 8b91c6f7`.
+
+## Length-guard board validation, 2026-12-02
+
+Candidate image SHA256:
+`01f8d9761a41ae90d90d3944fc4840a4bb02a50238fafd2960c4546b6f5a846d`.
+Its kernel and DTB are byte-identical to the previously running
+`hg5585f-ct-wz-4f95ae0` image. `sysupgrade -T` accepted it, and a
+configuration-preserving upgrade booted the corrected instructions.
+
+The initial eight-case matrix ran for 27 seconds per case:
+
+| Family | Mac to phone P1 / P4 | Phone to Mac P1 / P4 |
+| --- | --- | --- |
+| IPv4 | 451 / 591 Mbit/s | 432 / 462 Mbit/s |
+| IPv6 | 417 / 534 Mbit/s | 407 / 441 Mbit/s |
+
+Each case had two PPE BND entries per stream. A read-only 1 Hz register
+sampler collected 250 samples; P7 IQ peaked at 15, with no IQ=128 samples.
+CPU was 3.4–3.7% including the sampler's 20 `devmem` reads per second.
+The longer tests use 10-second sampling intervals to reduce this overhead.
+
+Two further IPv6 phone-to-Mac runs lasted 180 seconds each: P4 reached
+456 Mbit/s at 2.28% CPU; P1 reached 414 Mbit/s at 2.42% CPU. Their combined
+received payload was 19.6 GB. A 60-second P4 run with Mac deauthentication
+at second 20 completed at 439 Mbit/s, 2.17% CPU. One-second samples showed
+the reconnect dip, followed by recovery above 500 Mbit/s at second 23.
+The 10-second register sampler collected 60 samples, peak P7 IQ=10.
+A subsequent complete scan of both TDMA rings found no length above 2048.
+
+The first files named `guard-crossband-{up,down}-p4-60s` have an incorrect
+test label: the passwordless macOS join attempt failed and those transfers
+remained on 5 GHz. Exclude them from cross-band results. Cross-band checks
+must match the Mac's SSID-specific private MAC against `iw station dump`:
+`d6:4a:05:67:ac:16` on 2.4 GHz, `66:e2:9f:68:af:00` on 5 GHz. A neighbour
+entry alone persists after disconnect and cannot establish association.
+
+After confirming association with the correct private MAC, four 55-second
+P4 cross-band cases passed, each with eight PPE BND entries:
+
+| Family | Mac 2.4 GHz to phone 5 GHz | Phone 5 GHz to Mac 2.4 GHz |
+| --- | --- | --- |
+| IPv4 | 160 Mbit/s, 4.71% CPU | 165 Mbit/s, 1.04% CPU |
+| IPv6 | 165 Mbit/s, 5.40% CPU | 161 Mbit/s, 1.55% CPU |
+
+P7 returned to IQ=2, OQ=0 after each transfer, and TDMA1 context and DMA
+cursors matched. The Mac was then restored to `Lnpo_5G` and its association
+was checked on `phy1-ap0`.
+
+The firmware package also compiled successfully with the option disabled;
+the installed firmware then matched the original SHA256. The length guard
+is committed as `67e8e909dd`. The subsequent queue correction addresses
+the two zero-length producer/consumer interleavings described above.
+
+## Combined queue-order and length-guard board validation
+
+The combined image is `pipeline-order.itb`, SHA256
+`f7c1b3349ff8f50e630214157bae539c3d4bb407e313e851567cab9d0d426256`.
+Its kernel and DTB are byte-identical to the guard-only image. FIT hashes
+and extracted squashfs firmware match, and `sysupgrade -T` accepted it.
+Both options disabled also compile and install the original firmware hash.
+
+Build with both corrections enabled:
+
+```sh
+make package/firmware/airoha-en7581-mt7916-npu-firmware/compile \
+  CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y CONFIG_AIROHA_MT7916_PIPELINE_ORDER=y V=s
+make -j8 CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y CONFIG_AIROHA_MT7916_PIPELINE_ORDER=y
+```
+
+The current boot ID is `f491abc7-878f-4b6c-af8b-10182f9c33df`.
+The `/rom` firmware hash matches the combined hash above. Aligned reads
+at `0x84007ff8`, `0x84007ffc`, `0x84008000`, `0x84008dd0`,
+`0x84008dec`, and `0x84008df0` return respectively:
+
+```text
+00979223 0310000f 0137a023 0230000f 000f0001 c3840310
+```
+
+Use aligned 32-bit reads; `devmem 0x84008dee 32` faults.
+
+### Startup-dependent PPE binding
+
+The first combined-image boot had the phone associated first (AID 1)
+and the Mac second (AID 2). Only Mac-to-phone entries bound: one BND per
+stream. Reverse P4 traffic ran at 417 Mbit/s and 21.86% CPU for 180 seconds,
+without a P7 stall. Those results exercise only one offloaded direction.
+
+A guard-only boot with Mac first (AID 1) and phone second (AID 2) reached
+468 Mbit/s reverse P4, eight BND entries, 1.95% CPU. Reflashing the exact
+same combined image and joining the Mac first reached 429 Mbit/s, eight
+BND entries, 1.80% CPU. Startup/association state therefore needs its own
+PPE binding investigation. The current combined-image boot supports both
+directions; check BND counts during each test rather than using throughput
+alone to judge offload.
+
+### Final matrix on the combined image
+
+Eight 16-second cases all had two BND entries per stream:
+
+| Family | Mac to phone P1 / P4 | Phone to Mac P1 / P4 |
+| --- | --- | --- |
+| IPv4 | 441 / 572 Mbit/s | 446 / 475 Mbit/s |
+| IPv6 | 438 / 561 Mbit/s | 396 / 440 Mbit/s |
+
+CPU ranged from 1.91% to 3.47%. A subsequent 120-second IPv6 reverse P4
+transfer reached 447 Mbit/s and received 6.70 GB. It had seven BND entries
+and 8.51% CPU: one direction of one stream stayed on the CPU. All transfers
+completed and P7 returned to IQ=2, OQ=0 with equal TDMA1 cursors.
+
+An additional 180-second IPv6 reverse P4 run reached 433 Mbit/s, received
+9.73 GB and used 1.99% CPU. Six snapshots from seconds 10 through 161 each
+had all eight BND entries. This run exercises the fully offloaded reverse
+path for the longer interval. Its evidence uses the prefix `order-long-`.
+
+A 60-second IPv6 reverse P4 transfer with Mac deauthentication at second
+20 reached 412 Mbit/s, eight BND entries and 2.15% CPU. One-second samples
+showed 38 Mbit/s at second 20, a low interval through second 23, then
+93 Mbit/s at second 24 and 447 Mbit/s at second 25.
+
+Four confirmed 30-second cross-band P4 cases each had eight BND entries:
+
+| Family | Mac 2.4 GHz to phone 5 GHz | Phone 5 GHz to Mac 2.4 GHz |
+| --- | --- | --- |
+| IPv4 | 156 Mbit/s, 4.22% CPU | 164 Mbit/s, 1.68% CPU |
+| IPv6 | 155 Mbit/s, 5.26% CPU | 162 Mbit/s, 1.55% CPU |
+
+Association, DHCP address and the scoped en0 route were checked before
+cross-band tests. The Mac was restored to `Lnpo_5G` afterward. Across this
+batch the five-second sampler collected 100 rows, with peak P7 IQ=13 and
+no IQ=128 samples. Raw files use the prefix `order-final-` in the evidence
+directory. Queue-order correction and its replays are committed as
+`e4a79eeba0`.
+
+After the additional long run, both complete TDMA rings (2048 descriptors)
+had no lengths above 2048; the largest was 1434. At 22:51 CST, P7 was
+`0x00020000`, TDMA1 context and DMA cursor both `0x2`, and router-to-Mac
+and router-to-phone pings each returned 3/3. A Mac ping bound to en0 and
+source `192.168.5.100` returned 5/5. The boot ID was unchanged.
+
+## Remaining validation and observation
+
+The two software queue races and TDMA length underflow have instruction
+reproductions and corrections. Continue long-duration board testing for
+the intermittent hardware P7 stall, and investigate startup-dependent
+one-direction PPE binding separately. Keep both firmware options opt-in
+and keep `multicast_to_unicast` out of image defaults during this testing.
+
+Sample on the router with:
+
+```sh
+sh npu_p7_sample.sh 60 10 > /tmp/npu-p7.csv
+```
+
+The sampler only reads registers. Preserve the ring and register state
+first if another stall occurs; the failed recovery sequence above should
+not be repeated as an automatic watchdog.
+
+A temporary one-hour sampler was started on the combined-image boot at
+22:52 CST (PID 9947, 360 samples, 10-second interval). It writes
+`/tmp/npu-pipeline-order-observation.csv` and
+`/tmp/npu-pipeline-order-observation.err`. Its process and first row were
+checked. It changes no configuration and performs no recovery action.
