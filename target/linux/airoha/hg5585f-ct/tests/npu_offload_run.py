@@ -35,12 +35,16 @@ def main():
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--kick-at', type=int)
+    parser.add_argument('--authorize-cycle-at', type=int)
     parser.add_argument('--station', default='66:e2:9f:68:af:00')
     parser.add_argument('peer')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     if args.seconds < 12 or args.streams < 1:
         parser.error('use at least 12 seconds and one stream')
+    for event_time in (args.kick_at, args.authorize_cycle_at):
+        if event_time is not None and not 0 <= event_time < args.seconds:
+            parser.error('event times must be within the transfer duration')
     if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', args.station):
         parser.error('invalid station address')
     args.output.mkdir(parents=True, exist_ok=False)
@@ -59,9 +63,20 @@ def main():
     started = time.monotonic()
     next_sample = started + 5
     kicked = False
+    authorization_cycled = False
     samples = []
     while process.poll() is None:
         now = time.monotonic()
+        if (args.authorize_cycle_at is not None and not authorization_cycled and
+                now - started >= args.authorize_cycle_at):
+            command = f'/tmp/sta_authorize phy1-ap0 {args.station}'
+            event = board(args.ssh, f'trap "{command} on" EXIT; '
+                          f'{command} off && {command} on || exit 1; '
+                          'cat /sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/'
+                          f'stations/{args.station}/agg_status')
+            (args.output / 'authorize-cycle.txt').write_text(
+                f'elapsed_seconds={time.monotonic() - started:.3f}\n' + event)
+            authorization_cycled = True
         if args.kick_at is not None and not kicked and now - started >= args.kick_at:
             kick = board(args.ssh, 'ubus call hostapd.phy1-ap0 del_client '
                          "'{\"addr\":\"" + args.station +
@@ -108,7 +123,8 @@ def main():
                   cpu_pct=100 * (1 - (delta[3] + delta[4]) / sum(delta)),
                   data_bnd_slots=observed, expected_bnd_slots=args.streams * 2,
                   same_boot=initial.splitlines()[0] == final.splitlines()[0],
-                  final_p7=final.splitlines()[2], kick_sent=kicked)
+                  final_p7=final.splitlines()[2], kick_sent=kicked,
+                  authorization_cycled=authorization_cycled)
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2), flush=True)
 
