@@ -17,8 +17,9 @@
 #define PARAMETER_INDEX GENMASK(23, 17)
 #define PARAMETER_PEAK BIT(16)
 #define METER_ENABLED BIT(2)
+#define METER_PACKET_MODE BIT(1)
 
-static int prime_channel = -1;
+static int correct_channel = -1;
 static unsigned int corrected;
 module_param(corrected, uint, 0444);
 
@@ -41,37 +42,53 @@ static int correct_mode(void __iomem *registers, unsigned int channel, bool peak
 {
 	u32 selector = FIELD_PREP(PARAMETER_INDEX, channel) |
 		       (peak ? PARAMETER_PEAK : 0);
-	u64 configuration, shift, balance;
+	u64 configuration, shift, balance, readback;
+	u32 target;
 	int error;
 
 	error = parameter(registers, selector, &configuration);
 	if (error)
 		return error;
-	if (!(configuration & METER_ENABLED))
+	if (!(configuration & METER_ENABLED) || configuration & METER_PACKET_MODE)
 		return -EINVAL;
 	error = parameter(registers, selector | FIELD_PREP(PARAMETER_TYPE, 2), &shift);
 	if (error)
 		return error;
-	if (shift < 12 || shift > 17)
+	if (shift >= 12 && shift <= 17)
+		target = shift - 10;
+	else if (shift >= 2 && shift <= 7)
+		target = shift;
+	else
 		return -ERANGE;
+	if (target != shift) {
+		writel(target, registers + PARAMETER_LOW);
+		writel(0, registers + PARAMETER_HIGH);
+		error = parameter(registers, selector | FIELD_PREP(PARAMETER_TYPE, 2) |
+				  PARAMETER_WRITE, &readback);
+		if (error)
+			return error;
+		error = parameter(registers, selector | FIELD_PREP(PARAMETER_TYPE, 2),
+				  &readback);
+		if (error)
+			return error;
+		if (readback != target)
+			return -EIO;
+		corrected++;
+	}
 	error = parameter(registers, selector | FIELD_PREP(PARAMETER_TYPE, 3), &balance);
 	if (error)
 		return error;
-	if ((s64)balance <= (1LL << (shift + 6)))
+	if ((s64)balance <= (1024LL << (target + 6)))
 		return 0;
-	pr_info("airoha-sqm-qdma: channel %u peak %u balance %llu bucket_shift %llu\n",
-		channel, peak, balance, shift);
 
 	writel(0, registers + PARAMETER_LOW);
 	writel(0, registers + PARAMETER_HIGH);
 	error = parameter(registers, selector | FIELD_PREP(PARAMETER_TYPE, 3) |
 			  PARAMETER_WRITE, &balance);
-	if (!error)
-		corrected++;
 	return error;
 }
 
-static int prime_set(const char *value, const struct kernel_param *parameter_info)
+static int correct_set(const char *value, const struct kernel_param *parameter_info)
 {
 	struct platform_device *platform;
 	struct device_node *node;
@@ -125,11 +142,11 @@ unlock:
 	return error;
 }
 
-static const struct kernel_param_ops prime_ops = {
-	.set = prime_set,
+static const struct kernel_param_ops correct_ops = {
+	.set = correct_set,
 	.get = param_get_int,
 };
-module_param_cb(prime_channel, &prime_ops, &prime_channel, 0600);
+module_param_cb(correct_channel, &correct_ops, &correct_channel, 0600);
 
 static int __init sqm_qdma_init(void)
 {
@@ -144,4 +161,4 @@ module_init(sqm_qdma_init);
 module_exit(sqm_qdma_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Enceka <enceka@yeah.net>");
-MODULE_DESCRIPTION("HG5585F QDMA stale token balance correction");
+MODULE_DESCRIPTION("HG5585F QDMA egress bucket unit correction");
