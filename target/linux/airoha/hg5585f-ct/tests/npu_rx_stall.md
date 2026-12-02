@@ -766,6 +766,10 @@ the same PPE slot `0x218` and reverse slot `0x1b4c` were BND again. Eight
 consecutive observations over the next 23 seconds retained both BND
 entries, and P7 remained IQ 2. The recreated flowtable original direction
 was now phone to Mac, reflecting the first packet after withdrawal.
+After the failed receive candidate had already been disabled, 28-second
+CPU snapshot intervals while FIN persisted measured roughly 10–13%.
+Following the targeted withdrawal and a transition interval, subsequent
+intervals measured 1.3–1.7% with both selected data directions BND.
 
 For manual reproduction, obtain the current original tuple from
 `conntrack -L` and restrict deletion to that exact connection:
