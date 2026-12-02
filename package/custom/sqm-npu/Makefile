@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu
 PKG_VERSION:=1
-PKG_RELEASE:=2
+PKG_RELEASE:=4
 
 PKG_MAINTAINER:=Enceka <enceka@yeah.net>
 PKG_LICENSE:=GPL-2.0-only
@@ -29,7 +29,7 @@ define Package/sqm-npu
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Flowtable SQM policy, OAF DPI database and autorate
-  DEPENDS:=@TARGET_airoha +nftables +tc-tiny +kmod-sched-core +kmod-sched-ets
+  DEPENDS:=@TARGET_airoha +nftables +tc-tiny +kmod-sched-core +kmod-sched-ets +kmod-airoha-sqm-qdma
 endef
 
 define Package/sqm-npu/description

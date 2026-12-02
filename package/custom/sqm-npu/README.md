@@ -14,6 +14,17 @@ topology described in [its README](../../kernel/airoha-sqm-switch/README.md).
 The tool loads the installed module on demand. A temporary `.ko` can also
 be loaded manually before applying the policy.
 
+On HG5585F CT, QDMA0 HTB configuration also invokes the
+[`kmod-airoha-sqm-qdma` bucket correction](../../kernel/airoha-sqm-qdma/README.md).
+The existing kernel encodes a byte count as a KiB exponent, making idle
+credit 1024 times larger than the requested bucket. The helper corrects
+both committed and peak exponents after class creation and rate changes.
+The package dependency installs it, and the tool loads it on demand. If
+correction fails, the affected class is removed and apply reports failure.
+This works with the running kernel; no image or Ethernet driver rebuild
+is needed. A corrected 100 Mbit/s upload after 30 seconds idle measured
+93.87 Mbit/s with all eight data directions bound in the PPE.
+
 For a HG5585F with WAN `lan3`, an example fixed-rate configuration is:
 
 ```sh

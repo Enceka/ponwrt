@@ -100,11 +100,10 @@ does not provide a hardware meter. WED also currently forces its queue
 ID to zero, so QDMA queue weights do not prioritize WED download traffic.
 Use the measured aggregate upload/download limits as the supported scope.
 
-A later startup/idle regression found excess stored credit in the QDMA
-upload meter: a configured 100 Mbit/s upload could exceed its limit for
-several seconds before settling around 94 Mbit/s. The switch download
-meter retained its measured rate. See the separate
-[QDMA token balance experiment](../airoha-sqm-qdma/README.md) for the
-counter evidence and failed idle regression of one-shot priming. The
-upload meter's startup/idle behavior remains open; the steady-rate table
-above should be read with that qualification.
+A later startup/idle regression traced excess QDMA upload credit to a
+bucket exponent encoded in bytes instead of KiB. The switch download
+meter retained its measured rate. The
+[QDMA bucket correction](../airoha-sqm-qdma/README.md) repairs this with an
+independent runtime module; a corrected 100 Mbit/s upload after 30 seconds
+idle measured 93.87 Mbit/s. The SQM tool applies this correction after HTB
+configuration on HG5585F QDMA0.

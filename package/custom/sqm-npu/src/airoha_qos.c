@@ -30,6 +30,7 @@
 
 #define QOS_HTB_HANDLE		"1:"
 #define SWITCH_RATE_PATH "/sys/module/airoha_sqm_switch/parameters/download_kbps"
+#define QDMA_BUCKET_PATH "/sys/module/airoha_sqm_qdma/parameters/correct_channel"
 
 static unsigned int dev_gdm_index(const char *ifname);
 
@@ -220,6 +221,42 @@ static unsigned int dev_gdm_index(const char *ifname)
 		return 0;
 	return ((unsigned int)reg[0] << 24) | ((unsigned int)reg[1] << 16) |
 	       ((unsigned int)reg[2] << 8) | reg[3];
+}
+
+static int correct_qdma_bucket(const char *ifname, uint8_t channel)
+{
+	char model[128], buffer[16];
+	FILE *file;
+	int descriptor, length, written, error;
+
+	if (zc_root_prefix()[0] || dev_gdm_index(ifname) != 1)
+		return 0;
+	file = fopen("/proc/device-tree/model", "r");
+	if (!file)
+		return -errno;
+	model[0] = '\0';
+	(void)fgets(model, sizeof(model), file);
+	fclose(file);
+	if (strcmp(model, "FiberHome HG5585F CT"))
+		return 0;
+	if (access(QDMA_BUCKET_PATH, F_OK) != 0) {
+		char *arguments[] = { "/sbin/modprobe", "airoha_sqm_qdma", NULL };
+		struct zc_buf output;
+
+		zc_buf_init(&output, 128);
+		error = zc_exec_capture(arguments, &output);
+		zc_buf_free(&output);
+		if (error)
+			return -ENODEV;
+	}
+	descriptor = open(QDMA_BUCKET_PATH, O_WRONLY | O_CLOEXEC);
+	if (descriptor < 0)
+		return -errno;
+	length = snprintf(buffer, sizeof(buffer), "%u\n", channel);
+	written = write(descriptor, buffer, (size_t)length);
+	error = written == length ? 0 : written < 0 ? -errno : -EIO;
+	close(descriptor);
+	return error;
 }
 
 static bool dev_is_pon(const char *ifname)
@@ -546,7 +583,10 @@ int sqm_qos_set_shaper(const char *port, uint32_t rate_kbps)
 	snprintf(sh->port, sizeof(sh->port), "%s", port);
 	sh->rate_kbps = rate_kbps;
 	state_save(&st);
-	return 0;
+	rc = correct_qdma_bucket(dev, ch);
+	if (rc < 0)
+		(void)sqm_qos_clear_port(port);
+	return rc;
 }
 
 int sqm_qos_set_rate(const char *port, uint32_t rate_kbps)
@@ -576,7 +616,10 @@ int sqm_qos_set_rate(const char *port, uint32_t rate_kbps)
 		return rc;
 	sh->rate_kbps = rate_kbps;
 	state_save(&st);
-	return 0;
+	rc = correct_qdma_bucket(dev, ch);
+	if (rc < 0)
+		(void)sqm_qos_clear_port(port);
+	return rc;
 }
 
 /*
