@@ -29,6 +29,78 @@
 #include <unistd.h>
 
 #define QOS_HTB_HANDLE		"1:"
+#define SWITCH_RATE_PATH "/sys/module/airoha_sqm_switch/parameters/download_kbps"
+
+static unsigned int dev_gdm_index(const char *ifname);
+
+int sqm_qos_switch_rate(uint32_t *rate_kbps)
+{
+	char path[384];
+	FILE *file = fopen(zc_rel_path(SWITCH_RATE_PATH, path, sizeof(path)), "r");
+	unsigned int rate;
+	int error;
+
+	if (!file)
+		return -errno;
+	error = fscanf(file, "%u", &rate) == 1 ? 0 : -EIO;
+	fclose(file);
+	if (!error)
+		*rate_kbps = rate;
+	return error;
+}
+
+int sqm_qos_switch_download(const char *wan_port, uint32_t rate_kbps)
+{
+	char path[384], buffer[32], dev[16], module_conduit[16];
+	unsigned int module_port;
+	uint8_t channel;
+	FILE *file;
+	int length, written, error, descriptor;
+
+	if (rate_kbps) {
+		if (!zc_root_prefix()[0] && access(SWITCH_RATE_PATH, F_OK) != 0) {
+			char *arguments[] = { "/sbin/modprobe", "airoha_sqm_switch", NULL };
+			struct zc_buf output;
+
+			zc_buf_init(&output, 128);
+			error = zc_exec_capture(arguments, &output);
+			zc_buf_free(&output);
+			if (error)
+				return -ENODEV;
+		}
+		if (sqm_qos_port_target(wan_port, dev, &channel) < 0)
+			return -EOPNOTSUPP;
+		file = fopen(zc_rel_path("/sys/module/airoha_sqm_switch/parameters/wan_port",
+					path, sizeof(path)), "r");
+		if (!file)
+			return -errno;
+		error = fscanf(file, "%u", &module_port) == 1 ? 0 : -EIO;
+		fclose(file);
+		if (error)
+			return error;
+		if (module_port != dev_gdm_index(wan_port))
+			return -EOPNOTSUPP;
+		file = fopen(zc_rel_path("/sys/module/airoha_sqm_switch/parameters/conduit",
+					path, sizeof(path)), "r");
+		if (!file)
+			return -errno;
+		error = fscanf(file, "%15s", module_conduit) == 1 ? 0 : -EIO;
+		fclose(file);
+		if (error)
+			return error;
+		if (strcmp(dev, module_conduit))
+			return -EOPNOTSUPP;
+	}
+	descriptor = open(zc_rel_path(SWITCH_RATE_PATH, path, sizeof(path)),
+			  O_WRONLY | O_CLOEXEC);
+	if (descriptor < 0)
+		return !rate_kbps && errno == ENOENT ? 0 : -errno;
+	length = snprintf(buffer, sizeof(buffer), "%u\n", rate_kbps);
+	written = write(descriptor, buffer, (size_t)length);
+	error = written == length ? 0 : written < 0 ? -errno : -EIO;
+	close(descriptor);
+	return error;
+}
 
 static const char *tc_path(void)
 {

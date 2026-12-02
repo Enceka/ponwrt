@@ -99,6 +99,8 @@ int sqm_qos_set_rate(const char *port, uint32_t rate_kbps);
 int sqm_qos_set_sched(const char *port, const uint32_t weights[8]);
 int sqm_qos_clear_port(const char *port);
 void sqm_qos_clear_all(void);
+int sqm_qos_switch_download(const char *wan_port, uint32_t rate_kbps);
+int sqm_qos_switch_rate(uint32_t *rate_kbps);
 
 /* Lightweight zero-fork UCI configuration parser */
 struct zc_uci_opt {

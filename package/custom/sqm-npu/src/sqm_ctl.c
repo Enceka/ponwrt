@@ -2398,7 +2398,11 @@ static int cmd_status_json(void)
 			      (unsigned int)sh->channel,
 			      (unsigned int)sh->rate_kbps);
 	}
-	zc_buf_puts(&jb, "],\"clients\":[");
+	uint32_t switch_rate = 0;
+	(void)sqm_qos_switch_rate(&switch_rate);
+	zc_buf_printf(&jb, "],\"switch_download\":{\"backend\":\"switch-cpu\","
+		      "\"active\":%s,\"rate_kbps\":%u},\"clients\":[",
+		      switch_rate ? "true" : "false", switch_rate);
 	for (uint32_t i = 0; i < snap->out_clients && i < cli_cap; i++) {
 		char ip_s[64];
 		format_family_addr(cls[i].family, cls[i].addr, ip_s, sizeof(ip_s));
@@ -4183,7 +4187,11 @@ static int cmd_stop_policy(void)
 	(void)zc_sqm_cmd("mac-policy clear\nflow-cap clear\nenable 0\n", 41U);
 
 	sqm_qos_clear_all();
-	return 0;
+	int error = sqm_qos_switch_download(NULL, 0);
+	if (error)
+		fprintf(stderr, "sqm-npu-ctl: switch download cleanup failed: %s\n",
+			strerror(-error));
+	return error ? 1 : 0;
 }
 
 static int cmd_apply_policy(bool notify_procd)
@@ -4196,7 +4204,7 @@ static int cmd_apply_policy(bool notify_procd)
 
 	const struct zc_uci_sec *wan = zc_uci_find_named(&doc, "wan", "wan");
 	if (!wan || !zc_uci_get_bool(wan, "enabled", false)) {
-		(void)cmd_stop_policy();
+		int stop_error = cmd_stop_policy();
 		reconcile_host_limits(&doc);
 		reapply_saved_host_limits(&doc);
 		zc_uci_free(&doc);
@@ -4210,7 +4218,7 @@ static int cmd_apply_policy(bool notify_procd)
 			unsetenv("SQM_NPU_SKIP_APPLY");
 			zc_buf_free(&dummy);
 		}
-		return 0;
+		return stop_error;
 	}
 
 	struct zc_wan_ports wreq;
@@ -4244,6 +4252,14 @@ static int cmd_apply_policy(bool notify_procd)
 
 	uint32_t upload = zc_uci_get_u32(wan, "upload", 0);
 	uint32_t download = zc_uci_get_u32(wan, "download", 0);
+	const char *download_backend = zc_uci_get(wan, "download_backend", "lan-ports");
+	bool switch_download = !strcmp(download_backend, "switch-cpu");
+	if ((strcmp(download_backend, "lan-ports") && !switch_download) ||
+	    (switch_download && zc_uci_get_bool(wan, "autorate", false))) {
+		fprintf(stderr, "sqm-npu-ctl: invalid download backend or unsupported switch autorate\n");
+		zc_uci_free(&doc);
+		return 1;
+	}
 	const char *profile = zc_uci_get(wan, "profile", "smart");
 	bool is_smart = (strcasecmp(profile, "balanced") != 0);
 	bool strict_q0 = is_smart && zc_uci_get_bool(wan, "strict_q0", false);
@@ -4297,7 +4313,28 @@ static int cmd_apply_policy(bool notify_procd)
 	/* 2. Stage/configure LAN downstream shapers & Q0..Q7 schedulers */
 	char lan_ports[8][16];
 	size_t n_lan = 0;
-	collect_lan_shaper_ports(wan_phys, &wreq, lan_ports, &n_lan);
+	if (!switch_download)
+		collect_lan_shaper_ports(wan_phys, &wreq, lan_ports, &n_lan);
+	else if (!err) {
+		struct sqm_qos_state previous;
+		(void)sqm_qos_load_state(&previous);
+		for (uint32_t index = 0; index < previous.shaper_count; index++) {
+			if (strcmp(previous.shapers[index].port, wan_phys)) {
+				rc = sqm_qos_clear_port(previous.shapers[index].port);
+				if (rc < 0) {
+					err = 1;
+					break;
+				}
+			}
+		}
+	}
+	if (!err) {
+		rc = sqm_qos_switch_download(wan_phys, switch_download ? download : 0);
+		if (rc < 0) {
+			fprintf(stderr, "sqm-npu-ctl: switch download failed: %s\n", strerror(-rc));
+			err = 1;
+		}
+	}
 	for (size_t i = 0; err == 0 && i < n_lan; i++) {
 		if (download == 0) {
 			(void)sqm_qos_clear_port(lan_ports[i]);
