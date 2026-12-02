@@ -52,6 +52,10 @@ and both radio devices. Serial break followed by `b` did not reboot this
 board and is not used as the recovery path. Inspect the recorded serial
 log if restoration fails.
 
+Allocate a PTY when launching the helper through an execution tool so
+stdin remains available. An interrupt also enters its restoration block;
+do not terminate it with SIGKILL while it owns a RAM session.
+
 ## Traffic and binding evidence
 
 Start an iperf3 server on the selected peer, then run:
@@ -72,6 +76,15 @@ hardware binding are recorded separately. Partial binding is reported in
 assertion. `--kick-at SECONDS` deauthenticates the selected Mac during a
 transfer; `kick.txt` records the event time. Avoid kicking the phone when
 its foreground iperf server would stop after disconnection.
+
+With mt76 patch 138, write the missing direction's UNB slot index (for
+example `0x123`) to `mt76/npu_ppe_watch_hash`. `npu_ppe` then reports
+`watch_hash` and cumulative `watch_reason_00` through `watch_reason_1f`.
+Take before/after counter differences for that selection; counters do
+not reset when the watched slot changes. Write `0xffff` to disable.
+This setting selects diagnostics only and does not modify PPE entries.
+Use a separate physical peer for bridge tests: the Mac can route traffic
+to another of its own IPv6 addresses locally even with `--bind-dev`.
 
 The scripts access only the named P7/TDMA registers and NPU instruction
 addresses. Do not dump the switch's whole debugfs register map.
