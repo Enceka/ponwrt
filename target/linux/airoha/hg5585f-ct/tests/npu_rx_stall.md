@@ -447,3 +447,27 @@ Runtime deployment needs a controlled NPU stop/reload mechanism or an
 early-boot firmware source. Do not overwrite live instructions while
 cores are running. Continue the existing queue/length firmware's P7
 observation while implementing a safe deployment path.
+
+### Completed observation and installed SQM packages
+
+The restarted sampler completed all 360 rows over 3610.83 seconds. Across
+both P7 reads in each row, peak IQ was 7; no IQ=128 freeze occurred.
+`followup-p7-final.csv` preserves the complete observation. A final
+180-second phone-to-Mac IPv6 P4 transfer measured 473.14 Mbit/s and 1.96%
+CPU. Six snapshots at 28-second intervals each showed eight distinct
+data BND slots; P7 stayed at IQ=2 in these snapshots and TDMA1 cursors
+continued moving. At 01:27 CST the same boot had nearly two hours uptime;
+router-to-Mac and router-to-phone pings each returned 3/3.
+
+The optional switch CPU download meter was developed and measured during
+this follow-up. Its module, `sqm-npu` control tool and LuCI view were built
+as independent packages and installed on the board. Module-on-demand
+loading, apply/status/stop, invalid rates, autorate conflict, invalid WAN
+index and active-module unload restoration passed. Aggregate WAN download
+at 40/100/200 Mbit/s measured 37.54/93.71/185.28 Mbit/s to Wi-Fi; LAN1 at
+100 Mbit/s measured 93.77 Mbit/s. Disabling the meter restored 941.24 Mbit/s.
+See [the module's validation notes](../../../../../package/kernel/airoha-sqm-switch/README.md).
+The original `sqm-npu.wan.enabled=0` configuration was restored after
+testing, with CPU meter zero and global accounting `0x104`. Installed
+versions: `kmod-airoha-sqm-switch` 6.18.60-r2, `sqm-npu` 1-r2 and
+`luci-app-sqm-npu` 2.1.0-r4.
