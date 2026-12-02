@@ -248,7 +248,7 @@ make package/firmware/airoha-en7581-mt7916-npu-firmware/compile \
 make -j8 CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y CONFIG_AIROHA_MT7916_PIPELINE_ORDER=y
 ```
 
-The current boot ID is `f491abc7-878f-4b6c-af8b-10182f9c33df`.
+The combined-image validation boot ID was `f491abc7-878f-4b6c-af8b-10182f9c33df`.
 The `/rom` firmware hash matches the combined hash above. Aligned reads
 at `0x84007ff8`, `0x84007ffc`, `0x84008000`, `0x84008dd0`,
 `0x84008dec`, and `0x84008df0` return respectively:
@@ -341,3 +341,109 @@ A temporary one-hour sampler was started on the combined-image boot at
 `/tmp/npu-pipeline-order-observation.csv` and
 `/tmp/npu-pipeline-order-observation.err`. Its process and first row were
 checked. It changes no configuration and performs no recovery action.
+
+## Follow-up without rebuilding the router image, 2026-12-03
+
+At approximately 23:27 CST on December 2, reading the switch's complete
+debugfs regmap register file was followed by a router hang and reboot.
+That space contains invalid holes returning `DEADBEEF`. The investigation
+no longer dumps that file. The earlier one-hour observation ended at this
+point; no pstore crash record was recovered. This interruption is recorded
+separately from the P7 failure. Current boot ID:
+`342ecdec-c994-4525-ba59-ac9912011582`. The running NPU firmware remains
+the combined length-guard and queue-order hash `1647724e…`.
+
+Six further 16-second IPv6 reverse P4 tests returned 384–451 Mbit/s,
+2.59–3.45% CPU, and eight distinct data BND slots in each snapshot. A
+subsequent sixteen-test, six-second reverse P4 sweep also had eight BND
+slots in every test. The first eight sweep cases overlapped WAN SQM
+tests, so their throughput includes concurrent traffic. Deduplicate by
+slot when combining `/ppe/bind` and `/ppe/entries`.
+
+A real `wifi down radio1` / `wifi up radio1` cycle was checked to remove
+the AP interface. `wifi reload` alone had retained associations and is
+unsuitable for reproducing startup association order. With the Mac's
+Wi-Fi off, the phone rejoined first (AID 1); after the Mac joined, it had
+AID 2. The saved `phone-first-ap-clients.json` and
+`phone-first-ap-after-mac.json` record these states. After discovering
+the phone's new IPv6 address, two 24-second IPv6 P4 tests measured:
+
+| Direction | TCP receive | CPU | Data PPE BND slots |
+| --- | ---: | ---: | ---: |
+| Phone to Mac | 489.22 Mbit/s | 2.07% | 8 |
+| Mac to phone | 517.84 Mbit/s | 1.92% | 8 |
+
+All eight data direction rules reported `hw_mask=3`, `state=installed`,
+and `errno=0`. Thus association order alone did not reproduce the earlier
+single-direction state. Capture the NPU BA/auth timing, packet reason
+and WCID mapping during a future failing startup before changing those
+paths. The possible BA-before-authorization sequence remains a hypothesis.
+
+The read-only sampler was restarted as PID 6291 with 360 samples at ten
+seconds, writing `/tmp/followup-p7.csv`. Its first 236 samples span
+2363.58 seconds with maximum sampled P7 IQ 2; no frozen IQ=128 occurred.
+Workspace snapshots are saved as `followup-p7-partial.csv`. Wireless
+restarts and the SQM tests occurred within this observation.
+
+## Concurrent TDMA enqueue candidate
+
+Upstream wuziwei commits
+[`070baa3d4094`](https://github.com/wuziwei/ponwrt-ZN504-HG5585F/commit/070baa3d4094a0da0e8a0dc9f03559e2f8ec4f1c)
+and
+[`4d6021a2b6d2`](https://github.com/wuziwei/ponwrt-ZN504-HG5585F/commit/4d6021a2b6d25f87a527b4ec29068c2ada42329f)
+introduced the shared TDMA enqueue mutex, buffer-index guard and doorbell
+fence. Author: wuziwei <wuziwei@users.noreply.github.com>. Those commits
+provided the mutex trampoline approach and its firmware entry points.
+This tree independently assembles the candidate, pins its input checksum,
+composes it after the existing queue/length fixes, and adds an acquire
+fence immediately after obtaining the lock.
+
+The original `tdma_tx_enq` at `0x8400a82e` reads the software producer
+cursor at `0x8400a84c`, fills that ring slot, writes the MMIO doorbell at
+`0x8400a8f2`, and stores the next software cursor at `0x8400a8f6`.
+It contains no mutex. The instruction replay
+[`npu_tdma_enqueue_replay.py`](npu_tdma_enqueue_replay.py) executes two
+producers with shared ring/cursor memory after every instruction. For
+each TDMA selector, 33 of 61 tested pauses lose one enqueue: both calls
+return success but publish only one descriptor and cursor advance.
+
+The opt-in `CONFIG_AIROHA_MT7916_TDMA_ENQUEUE_LOCK` candidate adds a
+160-byte trampoline at `0x8403f000`, above the highest per-core stack
+top `0x84038000` and within the first 256 KiB of the loader's 2 MiB
+instruction region. It uses existing
+firmware hardware lock/unlock routines `0x8400476e` / `0x840047d6` with
+lock ID 10. It checks buffer ID <3000 and length 1..2047; an invalid
+buffer ID returns zero to avoid passing it to the caller's packet-free
+path, while an invalid length returns -1 for the valid buffer to be freed.
+The firmware allocator uses the same 3000-buffer bound. Descriptor writes
+are fenced before the TDMA doorbell, and the critical section is fenced
+after lock acquisition and before unlocking.
+
+The candidate preserves both descriptors in all 97 tested pauses for
+each selector, including lock contention. It also passes 70 buffer/length
+boundary cases. The replay models the existing hardware lock routine as
+an exclusive owner; it tests the trampoline and original enqueue machine
+instructions. GNU RV32 assembly in
+[`npu_tdma_enqueue_lock.S`](npu_tdma_enqueue_lock.S) matches all 160
+generator bytes. Candidate SHA256:
+`c2ac0920cf8ba5cf9a3168335ab0557d04cf83afc5090b40afaff207c3140339`.
+
+```sh
+python3 target/linux/airoha/hg5585f-ct/tests/npu_tdma_enqueue_replay.py \
+  package/firmware/airoha-en7581-mt7916-npu-firmware/files/en7581_MT7916_npu_rv32.bin
+make package/firmware/airoha-en7581-mt7916-npu-firmware/compile \
+  CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD=y \
+  CONFIG_AIROHA_MT7916_PIPELINE_ORDER=y \
+  CONFIG_AIROHA_MT7916_TDMA_ENQUEUE_LOCK=y V=s
+```
+
+Only the standalone NPU package was built. Default-disabled package
+compilation still installs the original vendor checksum. No router image
+was rebuilt. The new candidate has not been loaded on the board. The
+current driver has no firmware reload/remove teardown; its early probe
+loads NPU firmware before overlay mount. Installing this package in the
+overlay and rebooting therefore retains the ROM image's NPU code.
+Runtime deployment needs a controlled NPU stop/reload mechanism or an
+early-boot firmware source. Do not overwrite live instructions while
+cores are running. Continue the existing queue/length firmware's P7
+observation while implementing a safe deployment path.
