@@ -38,6 +38,7 @@ def main():
     parser.add_argument('--kick-at', type=int)
     parser.add_argument('--authorize-cycle-at', type=int)
     parser.add_argument('--station', default='66:e2:9f:68:af:00')
+    parser.add_argument('--station-interface', default='phy1-ap0')
     parser.add_argument('peer')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
@@ -50,7 +51,12 @@ def main():
             parser.error('event times must be within the transfer duration')
     if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', args.station):
         parser.error('invalid station address')
+    if not re.fullmatch(r'phy[0-9]+-ap[0-9]+', args.station_interface):
+        parser.error('invalid AP station interface')
+    phy = args.station_interface.split('-')[0]
+    station_command = f'iw dev {args.station_interface} station get {args.station}'
     args.output.mkdir(parents=True, exist_ok=False)
+    (args.output / 'station-before.txt').write_text(board(args.ssh, station_command))
     command = ['iperf3', '-' + args.family, '-c', args.peer, '--bind-dev', args.interface,
                '-p', str(args.port), '-P', str(args.streams), '-t', str(args.seconds),
                '-O', str(args.omit), '-J']
@@ -72,23 +78,24 @@ def main():
         now = time.monotonic()
         if (args.authorize_cycle_at is not None and not authorization_cycled and
                 now - started >= args.authorize_cycle_at):
-            command = f'/tmp/sta_authorize phy1-ap0 {args.station}'
+            command = f'/tmp/sta_authorize {args.station_interface} {args.station}'
             event = board(args.ssh, f'trap "{command} on" EXIT; '
                           f'{command} off && {command} on || exit 1; '
-                          'cat /sys/kernel/debug/ieee80211/phy1/netdev:phy1-ap0/'
+                          f'cat /sys/kernel/debug/ieee80211/{phy}/'
+                          f'netdev:{args.station_interface}/'
                           f'stations/{args.station}/agg_status')
             (args.output / 'authorize-cycle.txt').write_text(
                 f'elapsed_seconds={time.monotonic() - started:.3f}\n' + event)
             authorization_cycled = True
         if args.kick_at is not None and not kicked and now - started >= args.kick_at:
-            kick = board(args.ssh, 'ubus call hostapd.phy1-ap0 del_client '
+            kick = board(args.ssh, f'ubus call hostapd.{args.station_interface} del_client '
                          "'{\"addr\":\"" + args.station +
                          '\",\"reason\":3,\"deauth\":true,\"ban_time\":0}' + "'")
             (args.output / 'kick.txt').write_text(
                 f'elapsed_seconds={time.monotonic() - started:.3f}\n' + kick)
             kicked = True
         if now >= next_sample:
-            text = board(args.ssh, SNAPSHOT)
+            text = board(args.ssh, SNAPSHOT + '; ' + station_command + ' 2>&1 || :')
             (args.output / f'snapshot-{len(samples)}.txt').write_text(text)
             samples.append(text)
             next_sample = now + min(28, max(5, args.seconds // 5))
@@ -105,6 +112,8 @@ def main():
     final = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat; '
                   'devmem 0x1fb5016c; devmem 0x1fb50818; devmem 0x1fb5081c')
     (args.output / 'final.txt').write_text(final)
+    (args.output / 'station-after.txt').write_text(
+        board(args.ssh, station_command + ' 2>&1 || :'))
     data = json.loads(stdout)
     if data.get('error'):
         raise RuntimeError(data['error'])

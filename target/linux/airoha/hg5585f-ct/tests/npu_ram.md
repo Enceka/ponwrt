@@ -77,6 +77,14 @@ assertion. `--kick-at SECONDS` deauthenticates the selected Mac during a
 transfer; `kick.txt` records the event time. Avoid kicking the phone when
 its foreground iperf server would stop after disconnection.
 
+For a 2.4 GHz client, pass `--station-interface phy0-ap0 --station MAC`
+with that SSID's current private MAC address. The helper checks the
+station on the selected AP before starting, records its link rates and
+TX retry/failure counters in each snapshot, and saves separate before/after
+station views. Both `--kick-at` and `--authorize-cycle-at` target that AP.
+A station temporarily absent during a reconnect is retained as diagnostic
+text so the transfer can continue to measure recovery.
+
 `--omit 0` includes startup in the reported throughput, useful for an idle
 SQM burst regression. The default remains three omitted seconds. Results
 also count actual data-direction FIN and UNB slots alongside BND slots,
