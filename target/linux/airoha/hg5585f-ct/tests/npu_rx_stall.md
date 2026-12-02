@@ -736,3 +736,66 @@ seconds. Installed packages are `sqm-npu` release 4 and the QDMA correction
 module release 2; both SQM modules were unloaded and the original disabled
 configuration restored. See the QDMA module README for full provenance,
 guard checks and register evidence. No kernel or whole image was rebuilt.
+
+### FIN fallback recovery experiment on the unchanged RAM kernel
+
+RAM boot `22e85ba9-0ee8-4d97-973c-45e07cf7ae80` retained the pinned
+recovery kernel and NPU `1647724e...`, with an independently built mt7915
+module SHA256 `82a96d31981e6c681a68895c38be391dfeba42a4811a59ab6ce6deddec952df5`.
+The temporary module added a default-disabled `npu_fin_relearn` switch.
+When enabled, ordinary IPv6 TCP data with ACK set and SYN/FIN/RST clear
+could call the existing authorized-station/PPE learning path for reason
+`0x10`. ACK-only, IPv6 extension headers and real FIN/RST were excluded.
+
+During a new reverse P4 transfer, FIN naturally appeared at elapsed
+412.649 seconds in slot `0x218`, phone port 5201 to Mac port 58616.
+Enabling the candidate on that same connection did **not** restore BND.
+There were over 921000 revalidation attempts with all station/backend
+gate rejection counters zero. Selecting watch hash `0x218` confirmed
+that reason `0x10` belonged to the actual FIN slot. The switch was
+returned to disabled and the watch selection restored to `0xffff`.
+The failed patch was removed from the main tree; its patch, module and
+private FIT remain only in the evidence directory. The main mt76 package
+stays at release 5. Directly widening the learning reason gate is not the
+chosen fix.
+
+A targeted conntrack withdrawal then recovered the existing TCP stream.
+At board uptime 925.87 seconds, exactly one entry was deleted using its
+**original** tuple (Mac port 58616 to phone port 5201). By uptime 929.28,
+the same PPE slot `0x218` and reverse slot `0x1b4c` were BND again. Eight
+consecutive observations over the next 23 seconds retained both BND
+entries, and P7 remained IQ 2. The recreated flowtable original direction
+was now phone to Mac, reflecting the first packet after withdrawal.
+
+For manual reproduction, obtain the current original tuple from
+`conntrack -L` and restrict deletion to that exact connection:
+
+```sh
+conntrack -D -f ipv6 -p tcp \
+  -s ORIGINAL_SOURCE -d ORIGINAL_DESTINATION \
+  --sport ORIGINAL_SOURCE_PORT --dport ORIGINAL_DESTINATION_PORT
+```
+
+This is a measured local recovery for an active flow stuck in FIN. The
+P7 stall recovery remains a separate investigation. The hardware/software
+flow lifecycle needs further diagnosis to explain why direct backend
+revalidation failed while withdrawing/recreating the flow succeeded.
+Raw before/after state, deletion output and timing are under
+`fin-ram-recovery-live/`; the first delete using the reply tuple matched
+zero connections and changed no state.
+
+Source inspection found why the failed candidate kept submitting FIN:
+`airoha_ppe_foe_flow_entry_update()` copies the hardware IB1, including
+FIN state, into `e->data.ib1` during statistics polling.
+`airoha_ppe_foe_insert_entry()` subsequently matches that same installed
+flow and commits `e->data` without restoring BIND. Thus a wider receive
+gate alone submits the cached FIN state again. Withdrawing conntrack
+destroys that template and recreates a fresh BIND template, matching the
+observed local recovery.
+
+Patch `998-03-net-airoha-reset-cached-state-before-rebinding-flow.patch`
+restores BIND at the matched-flow commit point. It leaves flow removal's
+separate INVALID commit intact and does not widen the receive reason gate.
+The patch was checked against the existing kernel source without rebuilding
+the kernel. A complete receive/backend runtime correction remains pending;
+the installed kernel and mt7915 release 5 are retained.
