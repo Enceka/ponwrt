@@ -135,6 +135,19 @@ def main():
     before = cpu_values(initial.splitlines()[1])
     after = cpu_values(final.splitlines()[1])
     delta = [new - old for old, new in zip(before, after)]
+    zero_seconds = 0
+    longest_zero_seconds = 0
+    consecutive_zero_seconds = 0
+    for interval in data['intervals']:
+        summary = interval['sum']
+        if summary.get('omitted', False):
+            continue
+        if summary['bytes'] == 0:
+            consecutive_zero_seconds += summary['seconds']
+            zero_seconds += summary['seconds']
+            longest_zero_seconds = max(longest_zero_seconds, consecutive_zero_seconds)
+        else:
+            consecutive_zero_seconds = 0
     result = dict(peer=args.peer, reverse=args.reverse, seconds=args.seconds,
                   omit_seconds=args.omit,
                   streams=args.streams, mbps=data['end']['sum_received']['bits_per_second'] / 1e6,
@@ -143,7 +156,9 @@ def main():
                   data_unb_slots=unbound, expected_bnd_slots=args.streams * 2,
                   same_boot=initial.splitlines()[0] == final.splitlines()[0],
                   final_p7=final.splitlines()[2], kick_sent=kicked,
-                  authorization_cycled=authorization_cycled)
+                  authorization_cycled=authorization_cycled,
+                  zero_data_seconds=zero_seconds,
+                  longest_zero_data_seconds=longest_zero_seconds)
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2), flush=True)
 

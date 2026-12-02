@@ -90,6 +90,9 @@ SQM burst regression. The default remains three omitted seconds. Results
 also count actual data-direction FIN and UNB slots alongside BND slots,
 so a transition out of BND can be inspected separately from initial
 learning failure. Full raw snapshots are retained for that diagnosis.
+The result also records total and longest consecutive measured intervals
+with zero data, excluding omitted startup intervals. Inspect these with
+the binding counts when a transfer stalls despite remaining BND.
 
 With mt76 patch 138, write the missing direction's UNB slot index (for
 example `0x123`) to `mt76/npu_ppe_watch_hash`. `npu_ppe` then reports
