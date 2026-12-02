@@ -483,3 +483,100 @@ separate radio/traffic observation. Files `fullboot-phone-first-*` retain
 association, CPU, iperf and rule evidence. No missing direction appeared
 in this startup test. Installed SQM packages survived the reboot, with
 SQM disabled and its optional module unloaded as configured.
+
+### TDMA mutex candidate loaded through RAM attachment
+
+The candidate with SHA256
+`c2ac0920cf8ba5cf9a3168335ab0557d04cf83afc5090b40afaff207c3140339`
+was subsequently booted on the board using an external RAM attachment to
+the existing recovery kernel. The kernel bytes and built-in initramfs
+were unchanged. NAND/ECC were disabled in the temporary DT. Both queue
+ordering instructions and the mutex trampoline were read back on board.
+See [npu_ram.md](npu_ram.md) for the reproducible preparation and restore
+procedure. The installed NAND NPU remains the queue/length correction
+`1647724e5886faec6aae0dd721fc537043900e8cd54a0edab032cd91abc52426`.
+
+The first RAM candidate boot completed WAN IPv4 P4 upload/download at
+266.58/940.14 Mbit/s with eight data BND entries in each direction.
+The saved partial P7 observation has 329 rows with peak IQ 2; no IQ=128
+freeze appeared. A subsequent complete scan of both TDMA descriptor
+control arrays had maximum length 94 after the traffic stopped.
+
+The second RAM boot (`1cf591cb-b8dc-4af0-8745-30a76b9033ca`) captured the
+open binding failure during a 90-second WAN-to-Mac IPv4 P4 test. Before
+deauthentication only the four WAN-to-Mac data directions were BND;
+the four Mac-to-WAN ACK directions were missing. All eight software
+flowtable directions already showed `hw_mask=3 state=installed errno=0`.
+The sampled data BND counts were `[4,4,8,8,8]`: Mac deauthentication at
+wall-clock second 25 restored the missing entries. This transfer averaged
+506.34 Mbit/s at 7.62% CPU, with P7 IQ 2 and the same boot throughout.
+Evidence: `mutex-ram-kick2/` in the investigation evidence directory.
+
+Binding recovery and throughput recovery differed. After that kick the
+client reported approximately 2–6 Mbit/s for over 20 seconds, then about
+27 Mbit/s, before reaching 934 Mbit/s at reported interval second 67.
+The client intervals exclude the three-second iperf omit period; the
+kick is timed from process launch. Preserve the complete JSON when
+comparing reconnect latency. This case remains open separately from P7.
+
+An independently compiled mt76 module with patch 137 was then loaded in
+a third RAM session (`1001ec93-ce71-40e5-8765-f973db023153`). Its SHA256
+was `d767d80546bda68812666207795a4da915eadda26b8b382c9ca0321bee437e3a`.
+The read-only `npu_ppe` view counts reasons 00–1f and distinguishes missing
+station, unauthorized station, absent vif and absent backend at the 0f
+learning gate. Forwarding behavior is unchanged. All four rejection
+counters stayed zero in the following tests:
+
+| RAM candidate IPv4 P4 case | Received Mbit/s | CPU | Data BND samples |
+| --- | ---: | ---: | --- |
+| 5 GHz WAN download, 60 s | 725.82 | 5.65% | 8 in all five |
+| 5 GHz WAN download, kick at 25 s, 90 s | 801.09 | 5.43% | 8 in all five |
+| 5 GHz WAN download after fresh association, 45 s | 941.22 | 6.11% | 8 in all five |
+| 5 GHz WAN upload, 40 s | 259.68 | 4.82% | 8 in all five |
+| 2.4 GHz WAN download, 30 s | 165.68 | 1.52% | 8 in all five |
+| 2.4 GHz WAN upload, 30 s | 162.00 | 1.60% | 8 in all five |
+| 5 GHz WAN download after AP reload, 60 s | 900.65 | 6.07% | 8 in all five |
+
+In the 90-second kick test, throughput recovered to about 780 Mbit/s six
+reported intervals after the kick's low interval, reached 943 Mbit/s,
+then briefly dropped again before settling around 938 Mbit/s. Full
+binding persisted in every captured snapshot. Rate-reached events were
+delivered to the backend (`learn=93` by the first snapshot), with all
+station/backend gates zero. This session did not reproduce the missing
+direction. Final P7 was IQ 2 in every completed test, with no frozen
+queue observed. Raw evidence uses `mutex-diag-*` prefixes. Runs with
+unassigned source addresses or attempted traffic before AP reload
+finished failed before a transfer and are excluded from the table.
+
+The phone was absent from these RAM sessions after the first recovery
+initramfs DHCP startup failed. This batch therefore covers wireless/WAN
+and reassociation; the candidate still needs a long fully bound
+Wi-Fi-to-Wi-Fi run with the phone. The lifecycle helper now restarts
+dnsmasq after interface readiness and verifies UDP port 67, addressing
+the DNS-only early-start process. The diagnostic session was restored
+to NAND using SSH reboot and a volatile U-Boot reset; the completed
+lifecycle is recorded in `npu-ram-board-1796237994382753000/`.
+
+The next diagnostic RAM cold boot (`93cacdf2-d72e-4e1a-8608-c0e003c15df9`)
+started DHCP successfully before the Mac joined. Its first completed
+WAN IPv4 reverse P4 transfer measured 738.59 Mbit/s, 6.43% CPU and eight
+data BND entries in all five snapshots. The four-minute sampler completed
+120 rows over 244.66 seconds, with peak IQ 2. Files use
+`mutex-diag-cold2-*` and `mutex-diag-cold-p7.csv`. An attempted same-Mac
+IPv6 bridge transfer was locally routed and is excluded from wireless
+results. A further independent mt76 build adds patch 138's selectable
+UNB-slot reason counters to correlate a future missing direction with
+its own packet reasons, rather than only global reason totals.
+
+Patch 138's module was independently built and tested in another RAM
+session. Module SHA256:
+`5aa93965062d4f6f98098b9b64e46c537249210b2ad4478736287462b175b5c6`.
+The initial watch selection was disabled (`0xffff`). Selecting the ICMP
+UNB slot `0x528` and sending five Mac-to-WAN-router pings produced one
+`watch_reason_0d` and four `watch_reason_0e` increments, with zero other
+watched reasons. Selection was returned to `0xffff`. This validates the
+per-slot observation path without changing hardware binding policy.
+The same boot's WAN reverse P4 test measured 940.34 Mbit/s, 5.13% CPU,
+eight data BND entries in all five snapshots and final P7 IQ 2. Evidence:
+`mutex-watch-*`. The diagnostic modules and mutex candidate were only
+loaded in RAM; the installed NAND firmware and module were retained.
