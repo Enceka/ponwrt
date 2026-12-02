@@ -33,6 +33,7 @@ def main():
     parser.add_argument('--port', type=int, default=5201)
     parser.add_argument('--streams', type=int, default=4)
     parser.add_argument('--seconds', type=int, default=30)
+    parser.add_argument('--omit', type=int, default=3)
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--kick-at', type=int)
     parser.add_argument('--authorize-cycle-at', type=int)
@@ -42,6 +43,8 @@ def main():
     args = parser.parse_args()
     if args.seconds < 12 or args.streams < 1:
         parser.error('use at least 12 seconds and one stream')
+    if args.omit < 0:
+        parser.error('omit must be nonnegative')
     for event_time in (args.kick_at, args.authorize_cycle_at):
         if event_time is not None and not 0 <= event_time < args.seconds:
             parser.error('event times must be within the transfer duration')
@@ -50,7 +53,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     command = ['iperf3', '-' + args.family, '-c', args.peer, '--bind-dev', args.interface,
                '-p', str(args.port), '-P', str(args.streams), '-t', str(args.seconds),
-               '-O', '3', '-J']
+               '-O', str(args.omit), '-J']
     if args.reverse:
         command.append('-R')
     if args.source:
@@ -89,7 +92,7 @@ def main():
             (args.output / f'snapshot-{len(samples)}.txt').write_text(text)
             samples.append(text)
             next_sample = now + min(28, max(5, args.seconds // 5))
-        if now - started > args.seconds + 40:
+        if now - started > args.seconds + args.omit + 40:
             process.kill()
             process.wait(timeout=5)
             output_stream.close()
@@ -107,21 +110,28 @@ def main():
         raise RuntimeError(data['error'])
     ports = [stream['local_port'] for stream in data['start']['connected']]
     observed = []
+    finished = []
+    unbound = []
     for text in samples:
-        slots = {}
+        slots = {state: set() for state in ('BND', 'FIN', 'UNB')}
         for line in text.splitlines():
-            if not re.match(r'^[0-9a-f]+ BND ', line):
+            match = re.match(r'^([0-9a-f]+) (BND|FIN|UNB) ', line)
+            if not match:
                 continue
             if any(re.search(rf':{port}(?:->|\s)', line) for port in ports) and f':{args.port}' in line:
-                slots[line.split()[0]] = line
-        observed.append(len(slots))
+                slots[match[2]].add(match[1])
+        observed.append(len(slots['BND']))
+        finished.append(len(slots['FIN']))
+        unbound.append(len(slots['UNB']))
     before = cpu_values(initial.splitlines()[1])
     after = cpu_values(final.splitlines()[1])
     delta = [new - old for old, new in zip(before, after)]
     result = dict(peer=args.peer, reverse=args.reverse, seconds=args.seconds,
+                  omit_seconds=args.omit,
                   streams=args.streams, mbps=data['end']['sum_received']['bits_per_second'] / 1e6,
                   cpu_pct=100 * (1 - (delta[3] + delta[4]) / sum(delta)),
-                  data_bnd_slots=observed, expected_bnd_slots=args.streams * 2,
+                  data_bnd_slots=observed, data_fin_slots=finished,
+                  data_unb_slots=unbound, expected_bnd_slots=args.streams * 2,
                   same_boot=initial.splitlines()[0] == final.splitlines()[0],
                   final_p7=final.splitlines()[2], kick_sent=kicked,
                   authorization_cycled=authorization_cycled)

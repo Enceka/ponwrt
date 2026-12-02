@@ -77,6 +77,12 @@ assertion. `--kick-at SECONDS` deauthenticates the selected Mac during a
 transfer; `kick.txt` records the event time. Avoid kicking the phone when
 its foreground iperf server would stop after disconnection.
 
+`--omit 0` includes startup in the reported throughput, useful for an idle
+SQM burst regression. The default remains three omitted seconds. Results
+also count actual data-direction FIN and UNB slots alongside BND slots,
+so a transition out of BND can be inspected separately from initial
+learning failure. Full raw snapshots are retained for that diagnosis.
+
 With mt76 patch 138, write the missing direction's UNB slot index (for
 example `0x123`) to `mt76/npu_ppe_watch_hash`. `npu_ppe` then reports
 `watch_hash` and cumulative `watch_reason_00` through `watch_reason_1f`.
