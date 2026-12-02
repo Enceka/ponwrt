@@ -1,0 +1,117 @@
+"""Run one iperf transfer with actual data-direction PPE and P7 evidence."""
+
+import argparse
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+
+SNAPSHOT = ('cat /proc/net/nf_flowtable_hw; cat /sys/kernel/debug/ppe/bind; '
+            'cat /sys/kernel/debug/ppe/entries; '
+            'cat /sys/kernel/debug/ieee80211/phy1/mt76/npu_rx; '
+            'cat /sys/kernel/debug/ieee80211/phy1/mt76/npu_ppe 2>/dev/null; '
+            'head -1 /proc/stat; devmem 0x1fb5016c; '
+            'devmem 0x1fb50818; devmem 0x1fb5081c')
+
+
+def board(ssh, command):
+    return subprocess.check_output([str(ssh), command], text=True, timeout=15)
+
+
+def cpu_values(text):
+    return list(map(int, text.strip().split()[1:]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ssh', type=Path, required=True)
+    parser.add_argument('--interface', default='en0')
+    parser.add_argument('--source')
+    parser.add_argument('--family', choices=('4', '6'), default='6')
+    parser.add_argument('--port', type=int, default=5201)
+    parser.add_argument('--streams', type=int, default=4)
+    parser.add_argument('--seconds', type=int, default=30)
+    parser.add_argument('--reverse', action='store_true')
+    parser.add_argument('--kick-at', type=int)
+    parser.add_argument('--station', default='66:e2:9f:68:af:00')
+    parser.add_argument('peer')
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    if args.seconds < 12 or args.streams < 1:
+        parser.error('use at least 12 seconds and one stream')
+    if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', args.station):
+        parser.error('invalid station address')
+    args.output.mkdir(parents=True, exist_ok=False)
+    command = ['iperf3', '-' + args.family, '-c', args.peer, '--bind-dev', args.interface,
+               '-p', str(args.port), '-P', str(args.streams), '-t', str(args.seconds),
+               '-O', '3', '-J']
+    if args.reverse:
+        command.append('-R')
+    if args.source:
+        command.extend(['-B', args.source])
+    initial = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat')
+    (args.output / 'initial.txt').write_text(initial)
+    output_stream = (args.output / 'iperf.json').open('w')
+    error_stream = (args.output / 'iperf.stderr').open('w')
+    process = subprocess.Popen(command, stdout=output_stream, stderr=error_stream, text=True)
+    started = time.monotonic()
+    next_sample = started + 5
+    kicked = False
+    samples = []
+    while process.poll() is None:
+        now = time.monotonic()
+        if args.kick_at is not None and not kicked and now - started >= args.kick_at:
+            kick = board(args.ssh, 'ubus call hostapd.phy1-ap0 del_client '
+                         "'{\"addr\":\"" + args.station +
+                         '\",\"reason\":3,\"deauth\":true,\"ban_time\":0}' + "'")
+            (args.output / 'kick.txt').write_text(
+                f'elapsed_seconds={time.monotonic() - started:.3f}\n' + kick)
+            kicked = True
+        if now >= next_sample:
+            text = board(args.ssh, SNAPSHOT)
+            (args.output / f'snapshot-{len(samples)}.txt').write_text(text)
+            samples.append(text)
+            next_sample = now + min(28, max(5, args.seconds // 5))
+        if now - started > args.seconds + 40:
+            process.kill()
+            process.wait(timeout=5)
+            output_stream.close()
+            error_stream.close()
+            raise RuntimeError('iperf transfer exceeded its timeout')
+        time.sleep(.2)
+    output_stream.close()
+    error_stream.close()
+    stdout = (args.output / 'iperf.json').read_text()
+    final = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat; '
+                  'devmem 0x1fb5016c; devmem 0x1fb50818; devmem 0x1fb5081c')
+    (args.output / 'final.txt').write_text(final)
+    data = json.loads(stdout)
+    if data.get('error'):
+        raise RuntimeError(data['error'])
+    ports = [stream['local_port'] for stream in data['start']['connected']]
+    observed = []
+    for text in samples:
+        slots = {}
+        for line in text.splitlines():
+            if not re.match(r'^[0-9a-f]+ BND ', line):
+                continue
+            if any(re.search(rf':{port}(?:->|\s)', line) for port in ports) and f':{args.port}' in line:
+                slots[line.split()[0]] = line
+        observed.append(len(slots))
+    before = cpu_values(initial.splitlines()[1])
+    after = cpu_values(final.splitlines()[1])
+    delta = [new - old for old, new in zip(before, after)]
+    result = dict(peer=args.peer, reverse=args.reverse, seconds=args.seconds,
+                  streams=args.streams, mbps=data['end']['sum_received']['bits_per_second'] / 1e6,
+                  cpu_pct=100 * (1 - (delta[3] + delta[4]) / sum(delta)),
+                  data_bnd_slots=observed, expected_bnd_slots=args.streams * 2,
+                  same_boot=initial.splitlines()[0] == final.splitlines()[0],
+                  final_p7=final.splitlines()[2], kick_sent=kicked)
+    (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps(result, indent=2), flush=True)
+
+
+if __name__ == '__main__':
+    main()
