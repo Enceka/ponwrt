@@ -140,7 +140,10 @@ static int meter_event(struct notifier_block *notifier, unsigned long event,
 	struct net_device *netdev = netdev_notifier_info_to_dev(data);
 
 	if (netdev == meter_dev && event == NETDEV_UNREGISTER) {
-		restore_meter();
+		if (restore_meter())
+			pr_err("airoha_sqm_switch: restore failed during conduit removal\n");
+		owned = false;
+		download_kbps = 0;
 		dev_put(meter_dev);
 		meter_dev = NULL;
 		meter_map = NULL;

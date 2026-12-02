@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=airoha-sqm-switch
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_MAINTAINER:=Enceka <enceka@yeah.net>
 PKG_LICENSE:=GPL-2.0-only
 
