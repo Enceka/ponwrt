@@ -471,3 +471,15 @@ The original `sqm-npu.wan.enabled=0` configuration was restored after
 testing, with CPU meter zero and global accounting `0x104`. Installed
 versions: `kmod-airoha-sqm-switch` 6.18.60-r2, `sqm-npu` 1-r2 and
 `luci-app-sqm-npu` 2.1.0-r4.
+
+A subsequent intentional reboot of the unchanged router image tested
+phone-first association after a complete startup. Boot ID:
+`7cb06221-3560-4e1a-8bc4-dff34a3f2421`. The Mac Wi-Fi remained off until
+the phone was associated; after joining, the phone had AID 1 and the Mac
+AID 2. The first IPv6 reverse P4 test measured 225.39 Mbit/s at 2.07% CPU;
+the forward test measured 491.12 Mbit/s at 1.79% CPU. Both had eight data
+BND slots. The lower reverse rate occurred with full binding and needs
+separate radio/traffic observation. Files `fullboot-phone-first-*` retain
+association, CPU, iperf and rule evidence. No missing direction appeared
+in this startup test. Installed SQM packages survived the reboot, with
+SQM disabled and its optional module unloaded as configured.
