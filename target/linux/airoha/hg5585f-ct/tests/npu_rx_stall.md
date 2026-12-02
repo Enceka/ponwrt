@@ -580,3 +580,76 @@ The same boot's WAN reverse P4 test measured 940.34 Mbit/s, 5.13% CPU,
 eight data BND entries in all five snapshots and final P7 IQ 2. Evidence:
 `mutex-watch-*`. The diagnostic modules and mutex candidate were only
 loaded in RAM; the installed NAND firmware and module were retained.
+
+### Reproduced authorization / RX BA mismatch and correction
+
+The next follow-up reproduced a specific cause of missing ACK-direction
+binding on the installed NAND system, boot
+`2a9efa46-f72d-40e0-9d73-b79fe281f3ae`. A baseline 60-second WAN reverse
+P4 transfer measured 938.77 Mbit/s, 5.43% CPU and eight data BND entries
+in every snapshot. The Mac had active RX BA on TIDs 0, 2 and 6.
+
+Using the standalone [sta_authorize.c](sta_authorize.c) nl80211 helper,
+the test revoked and restored only the Mac's controlled-port authorization.
+The station stayed associated and mac80211 retained all three RX BA
+agreements with the same dialog tokens. The existing mt7915 driver sent
+`WLAN_FUNC_SET_WAIT_DEL_STA` when authorization was revoked, clearing the
+NPU's station state. On authorization gain it only set `npu_authorized`;
+there was no BA replay or fresh negotiation.
+
+A **new** 45-second reverse P4 transfer then had exactly four data BND
+entries throughout: WAN-to-Mac bound, Mac-to-WAN ACK directions absent.
+It measured 919.19 Mbit/s and 8.14% CPU. The NPU `ppe_learn` count stayed
+at 18 rather than learning the new ACK directions. This reproduces the
+one-direction symptom without reboot or deauthentication. Evidence:
+`nand-auth-cycle.txt` and `nand-auth-down/`.
+
+With the station already authorized, writing `rx stop 0` to its mac80211
+`agg_status` requested a fresh TID 0 BA agreement. A new 40-second reverse
+P4 transfer then regained eight BND entries in all five snapshots,
+932.69 Mbit/s and 5.58% CPU (`nand-ba-recover-down/`). This is a recovery
+for the BA/binding mismatch; P7 stayed healthy throughout these tests.
+
+Patch 139, committed as `a62991a270`, requests asynchronous teardown of
+preexisting RX BA agreements when an NPU AP station becomes authorized.
+It covers both BA accepted before initial authorization and BA retained
+across a revoked/restored controlled port. The peer renegotiates with a
+current SSN through the authorized RX_START path. It avoids restoring a
+stale original SSN from a long-running agreement. Stations without an
+existing RX BA and non-NPU devices retain their current behavior.
+
+The patched module was independently built and booted in RAM with the
+**same queue/length NPU binary as NAND**, SHA256 `1647724e...`, to isolate
+the BA correction from the separate TDMA mutex candidate. Module SHA256:
+`3c88c75fc2996eee1cec88cfd5f9d1f210c186beb9dd8b651f3c563f82158a71`.
+RAM boot ID: `e9bf8fcf-6cbd-4452-a472-6784401675fe`.
+
+| Patched module regression | Received Mbit/s | CPU | Data BND |
+| --- | ---: | ---: | --- |
+| 5 GHz download, authorization cycle during 60 s | 819.61 | 3.97% | 8 in all five samples |
+| 5 GHz new download after authorization cycle, 45 s | 889.75 | 4.94% | 8 in all five samples |
+| 5 GHz new download after another cycle, 18 s | 874.14 | 5.11% | 8 in all four samples |
+| 5 GHz new upload after another cycle, 18 s | 267.29 | 4.12% | 8 in all four samples |
+| 2.4 GHz new download after authorization cycle, 30 s | 163.80 | 1.59% | 8 in all five samples |
+
+Immediate post-authorization `agg_status` showed the old RX BA removed;
+later snapshots showed newly negotiated RX BA dialog tokens. All learning
+gate rejection counters remained zero. P7 ended at IQ 2 throughout.
+The new-connection tests ensure that entries installed before the cycle
+cannot hide a missing learning path. Reproduction instructions are in
+[sta_authorize.md](sta_authorize.md); evidence uses `auth-ba-*` prefixes.
+
+The independently built `kmod-mt7915e` release 5 was then installed on
+the NAND system through apk, after a simulated transaction checked its
+kernel and mt76 dependencies. The packaged, stripped module SHA256 is
+`ddd8974ed9785acc96d2f58093c11f86475ae67a0f860fff34423c5c197f0222`.
+A normal reboot loaded it on boot
+`edeb804c-0f3a-40f3-a7d3-e83b459e50ed`; both radios, the new diagnostic
+view and the original NPU firmware SHA256 `1647724e...` were verified.
+The first 30-second WAN download measured 874.24 Mbit/s, 5.24% CPU and
+eight data BND entries throughout. A subsequent authorization cycle with
+the SQM 100 Mbit/s aggregate meters enabled retained eight BND entries
+in both upload and download tests. The 90-row P7 sampler covered 183.14
+seconds and peaked at IQ 2. The phone remained absent, so phone-based
+Wi-Fi-to-Wi-Fi regression after installing the BA correction is pending.
+The original disabled SQM configuration was restored after each test.
