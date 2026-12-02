@@ -671,3 +671,68 @@ on NAND boot `edeb804c-0f3a-40f3-a7d3-e83b459e50ed`: PID 14518, 360 rows
 at 10-second intervals, `/tmp/ba-fix-p7.csv` and `/tmp/ba-fix-p7.err`.
 Its live process and first row were checked. It performs no recovery or
 configuration changes. Fetch the CSV before any subsequent reboot.
+
+### Installed BA correction: phone matrix and one-hour observation
+
+The phone returned on 5 GHz with IPv4 `192.168.5.112` and IPv6
+`fdad:5fa7:2bd4:0:379a:54aa:3125:5d72`. On the same installed NAND boot,
+mt7915 release 5 and NPU `1647724e...`, the following 30-second tests ran
+after three omitted seconds. Up means Mac to phone; down means phone
+to Mac. No P7 freeze occurred and each test ended at IQ 2.
+
+| Family | Direction | Streams | Receive Mbit/s | CPU | Data BND |
+| --- | --- | ---: | ---: | ---: | --- |
+| IPv4 | Up | 1 | 377.58 | 3.07% | 2 throughout |
+| IPv4 | Up | 4 | 506.09 | 2.88% | 8 throughout |
+| IPv4 | Down | 1 | 366.77 | 2.79% | 2 throughout |
+| IPv4 | Down | 4 | 395.95 | 2.77% | 8 throughout |
+| IPv6 | Up | 1 | 411.27 | 3.02% | 2 throughout |
+| IPv6 | Up | 4 | 545.33 | 3.10% | 8 throughout |
+| IPv6 | Down | 1 | 337.89 | 3.29% | 2 throughout |
+| IPv6 | Down | 4 | 384.45 | 6.61% | 8,8,8,7,7; one FIN |
+
+The last test exposed an active-flow transition out of BND, after both
+directions initially bound. Its four TCP streams continued transferring.
+The missing entry was present as FIN at slot `0x1e0`, not UNB. This is
+recorded separately from the startup BA mismatch.
+
+A subsequent 900-second IPv6 reverse P4 transfer measured 416.65 Mbit/s
+and 4.61% CPU. The Mac's controlled-port authorization was cycled at
+wall-clock second 300 without reassociation. All eight data entries
+remained bound through that event. At about ten minutes, one phone-to-Mac
+entry (`0x1f78`, destination port 54974) changed to FIN and stayed there:
+22 snapshots with eight BND, followed by ten snapshots with seven BND
+and one FIN. No data UNB entry appeared. The same boot completed the
+transfer, and final P7 was IQ 2.
+
+The simultaneous AP tcpdump captured 20000 frames with zero kernel drops.
+It includes 19496 phone-to-Mac frames on port 54974, predominantly normal
+ACK/data and PSH/ACK packets. None of the 20000 captured packets had TCP
+FIN or RST set. Reason `0x10` in `npu_ppe` rose to roughly two million
+while that data direction remained FIN. The 98K host learning gate only
+calls the backend for reason `0x0f`, so subsequent data in FIN state does
+not revalidate the installed software flow. A bounded, opt-in revalidation
+candidate is being tested separately; the installed release 5 is retained.
+
+The one-hour sampler completed all 360 rows over 3611.59 seconds, covering
+the phone matrix, the 15-minute reverse transfer and SQM tests. Maximum
+sampled P7 IQ was 13, with no frozen IQ=128. CSV and empty error log were
+retrieved before the next RAM boot. Raw evidence:
+`auth-ba-hour.csv`, `ba-fix-w2w-v*`, `ba-fix-w2w-long.pcap` and
+`ba-fix-w2w-long-packet-events.json` in the investigation directory.
+
+The attempted Mac switch to the 2.4 GHz SSID failed in `networksetup`
+while retaining the old 5 GHz association. That run is excluded from
+cross-band results. Future cross-band tests must check the AP station
+interface after joining before starting traffic.
+
+SQM upload idle credit was traced to the QDMA byte-bucket exponent using
+KiB units. Commits `aa369bba9f` and `162d0d787e` provide an independent
+runtime module and SQM integration. After 30 seconds idle, configured
+40/100/200 Mbit/s upload/download measured 37.65/37.50, 94.05/93.65 and
+183.89/184.61 Mbit/s, with eight data BND entries throughout. A 100 Mbit/s
+upload with no omitted startup interval measured 92.42 Mbit/s over 25
+seconds. Installed packages are `sqm-npu` release 4 and the QDMA correction
+module release 2; both SQM modules were unloaded and the original disabled
+configuration restored. See the QDMA module README for full provenance,
+guard checks and register evidence. No kernel or whole image was rebuilt.
