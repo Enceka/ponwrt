@@ -80,10 +80,13 @@ def replay(image, total, header, guarded, selector=1, debug=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('firmware', type=Path)
+    parser.add_argument('--candidate', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     image = args.firmware.read_bytes()
     patched = GENERATOR_MODULE.guard(image)
+    if args.candidate:
+        patched = args.candidate.read_bytes()
     count = 0
     for selector in (0, 1):
         for debug in (False, True):
@@ -92,7 +95,7 @@ def main():
                                      header + 15, header + 62, header + 1516, 2048,
                                      4095, 4096, 65534, 65535}):
                     stock = replay(image, total, header, False, selector, debug)
-                    guarded = replay(image, total, header, True, selector, debug)
+                    guarded = replay(patched, total, header, False, selector, debug)
                     if total > header + 2:
                         assert guarded == stock, (total, header, stock, guarded)
                         assert stock[0] == max(60, total - header - 2)
