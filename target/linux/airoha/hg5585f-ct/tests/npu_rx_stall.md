@@ -1,5 +1,24 @@
 # MT7916 NPU RX / PSE P7 stall investigation
 
+## Current correction status
+
+- Installed NPU `1647724e...` combines the TDMA length guard
+  (`67e8e909dd`) and ordered dual-core queue handoff (`e4a79eeba0`).
+  Completed observations include a one-hour P7 sampler and 15/20-minute
+  Wi-Fi-to-Wi-Fi transfers without the frozen IQ=128 condition.
+- Installed mt76 release 5 includes patch 139 (`a62991a270`), which
+  renegotiates existing RX BA agreements after authorization. The
+  controlled-port regression now retains both PPE directions.
+- TDMA enqueue mutex candidate `c2ac0920...` (`a2f25a35a4`) remains
+  default-disabled and is validated through RAM sessions separately.
+- Active TCP flows can enter hardware FIN while continuing to transfer.
+  Exact conntrack withdrawal recovered the tested flow within 3.4 seconds.
+  Patch 998-03 (`4e4d161aff`) corrects cached FIN state at recommit in
+  source; the installed kernel has not been rebuilt or replaced.
+- A 2.4 GHz IPv4 reverse transfer stopped despite eight BND entries and
+  normal P7. Repeat this connection-level case separately from the
+  shared P7 freeze; its following IPv6 transfer completed normally.
+
 ## History
 
 On 2026-12-02, cross-band traffic from a Mac on 2.4 GHz to a phone on
@@ -803,3 +822,122 @@ separate INVALID commit intact and does not widen the receive reason gate.
 The patch was checked against the existing kernel source without rebuilding
 the kernel. A complete receive/backend runtime correction remains pending;
 the installed kernel and mt7915 release 5 are retained.
+
+The RAM transfer completed all 1200 seconds at 421.53 Mbit/s and 4.78%
+CPU. Of its 43 data snapshots, 33 had eight BND entries and ten had
+seven BND plus one FIN; none had UNB. After the targeted withdrawal,
+the remaining snapshots retained full binding. The concurrent P7 sampler
+completed 180 rows over 905.76 seconds, with peak IQ 14 and an empty
+error log. Final P7 was IQ 2 on the same boot. Evidence:
+`fin-ram-recovery-live/transfer/` and `fin-ram-p7.csv`.
+
+### Verified cross-band matrix with the installed BA correction
+
+The Mac joined `Lmpo` on 2.4 GHz, with its station verified on
+`phy0-ap0`, before each 45-second P4 test with three omitted seconds.
+The phone remained on 5 GHz. All five snapshots in every test had
+eight data BND entries, zero FIN and zero UNB. The controlled port was
+cycled on the 2.4 GHz interface before each reverse transfer.
+
+| Family | Direction | Receive Mbit/s | CPU | Final P7 IQ |
+| --- | --- | ---: | ---: | ---: |
+| IPv4 | Mac 2.4 GHz to phone 5 GHz | 156.26 | 5.75% | 2 |
+| IPv4 | Phone 5 GHz to Mac 2.4 GHz | 6.87 | 1.48% | 2 |
+| IPv6 | Mac 2.4 GHz to phone 5 GHz | 149.17 | 6.18% | 2 |
+| IPv6 | Phone 5 GHz to Mac 2.4 GHz | 150.23 | 1.70% | 2 |
+
+The IPv4 reverse transfer stopped delivering data after about two
+reported seconds; its remaining intervals were zero. All four sockets
+used the correct Mac 2.4 GHz address, `192.168.5.136`. Both directions
+stayed bound throughout and P7 continued normally. The following IPv6
+transfers completed on the same association. Investigate this
+connection-level stall separately from the frozen shared P7 queue.
+The Mac was restored to `Lnpo_5G`, and its station was checked on
+`phy1-ap0`. Raw evidence uses `ba-fix-cross-band-verified-*` prefixes.
+
+The RAM lifecycle then restored NAND boot
+`a4328b71-24a0-46b7-8f78-a9de1a6558f1`. Both radios, installed mt7915
+release 5 (`ddd8974e...`), NPU `1647724e...` and disabled
+`sqm-npu.wan.enabled=0` were verified. Neither SQM module was loaded.
+The failed receive candidate was absent from the installed module.
+
+### Per-connection FIN recovery helper
+
+[`npu_fin_recover.py`](npu_fin_recover.py) resolves either packet
+direction to the current conntrack **original** tuple. It requires a
+matching hardware FIN entry and both installed software directions,
+with no closing, dying or teardown flag. NAT, nonzero zones, ambiguous
+connections and closing TCP states are rejected. Its default operation
+only records a recovery plan; `--withdraw` deletes that exact TCP
+conntrack and observes both directions returning to BND for up to
+15 seconds. It performs no station reset, global flush or periodic action.
+
+```sh
+python3 npu_fin_recover.py --ssh /path/to/router-ssh \
+  --source-port DATA_SOURCE_PORT --destination-port DATA_DESTINATION_PORT \
+  DATA_SOURCE_IP DATA_DESTINATION_IP /path/to/new-evidence-directory
+# Repeat with --withdraw and a new evidence directory to apply the plan.
+python3 -m unittest npu_fin_recover_test.py
+```
+
+The supplied addresses/ports describe the observed data direction;
+the helper selects the original tuple itself. Evidence includes the
+conntrack and software/hardware tables, boot identity, P7 and exact
+deletion command. This helper covers an individual flow in FIN; shared
+P7 queue recovery continues through the separate firmware investigation.
+
+### TDMA mutex candidate: completed phone-to-Mac long transfer
+
+RAM boot `b079c9cc-6c72-4bff-9925-1393b9f18235` combines the opt-in
+enqueue mutex NPU `c2ac0920...` with mt7915 release 5, unstripped module
+SHA256 `3c88c75fc2996eee1cec88cfd5f9d1f210c186beb9dd8b651f3c563f82158a71`.
+The recovery kernel bytes remain `3dbb2b8d...`; NAND is disabled in the
+temporary device tree. The failed FIN-revalidation module is absent.
+
+The phone-to-Mac 5 GHz IPv6 P4 transfer completed 1200 measured seconds
+after three omitted seconds, receiving **530.05 Mbit/s at 2.54% CPU**.
+All 43 snapshots contained eight distinct data BND entries and zero FIN
+or UNB. Cycling the Mac controlled port at wall-clock second 300 retained
+full binding. The boot remained unchanged and final P7 was IQ 2.
+
+The simultaneous sampler completed 240 rows over 1209.75 seconds, with
+peak P7 IQ 14 and an empty error log. Evidence is under
+`mutex-ba-phone-v6-down-long/` and `mutex-ba-p7.csv`. This adds the
+previously missing long Wi-Fi-to-Wi-Fi runtime case for the mutex
+candidate. It remains a default-disabled RAM experiment.
+
+The same boot then completed the following cross-band tests, all with
+zero omitted seconds. The Mac's 2.4 GHz association and address were
+checked before starting. Each snapshot retained two BND entries for P1
+or eight for P4, with zero FIN/UNB. All measured zero-data durations were
+zero and final P7 was IQ 2.
+
+| Family | Direction | Streams | Seconds | Receive Mbit/s | CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| IPv4 | Phone 5 GHz to Mac 2.4 GHz | 4 | 40 | 157.31 | 5.05% |
+| IPv4 | Phone 5 GHz to Mac 2.4 GHz, authorization cycle at 15 s | 4 | 60 | 154.65 | 5.51% |
+| IPv4 | Phone 5 GHz to Mac 2.4 GHz | 1 | 45 | 162.16 | 5.72% |
+| IPv4 | Mac 2.4 GHz to phone 5 GHz | 4 | 30 | 159.70 | 9.83% |
+| IPv6 | Phone 5 GHz to Mac 2.4 GHz | 4 | 30 | 158.94 | 5.98% |
+
+The earlier IPv4 connection stall did not recur in this batch. After
+restoring the Mac to 5 GHz, an IPv4 Mac-to-phone P4 transfer completed
+60 seconds at 539.40 Mbit/s and 4.47% CPU, again with eight BND entries,
+zero FIN/UNB and zero measured data outage. Raw files use
+`mutex-cross-band-*` and `mutex-ba-phone-v4-up-p4/` prefixes.
+
+The next reverse test was interrupted at the user's request to pause
+pure wireless testing. Its directory is marked `interrupted.txt` and
+excluded from completed results; the planned subsequent IPv6 test was
+not started. Traffic and the read-only capture were stopped before the
+lifecycle helper restored NAND boot
+`3664a17d-8162-439c-9553-31bae17be341`. Installed mt7915 `ddd8974e...`,
+NPU `1647724e...`, disabled SQM, absent SQM modules and final P7 IQ 2
+were checked. Mac-to-router and router-to-Mac Wi-Fi pings both passed
+3/3. No RAM session remains active.
+
+Pure wireless tests are paused. Further single-client work can cover
+Wi-Fi-to-wired FIN recovery, startup/reauthorization and hardware SQM.
+The separate `wifi/offload-fixes` branch collects the five wireless
+corrections and their independent checks on baseline `4f95ae0c10`;
+its `WIRELESS_OFFLOAD_FIXES.md` records deployment status and dependencies.
