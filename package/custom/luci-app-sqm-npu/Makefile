@@ -4,7 +4,7 @@ LUCI_TITLE:=LuCI support for the Airoha flowtable SQM
 LUCI_DESCRIPTION:=Dashboard and settings for sqm-npu: QDMA HTB/ETS shaping, Q0-Q7 weights, OAF application classification, MAC behavior charts and scheduled MAC policies
 LUCI_DEPENDS:=@TARGET_airoha +luci-base +sqm-npu
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 define Package/luci-app-sqm-npu/postinst
 [ -n "$${IPKG_INSTROOT}" ] || { \

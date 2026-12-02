@@ -3013,8 +3013,14 @@ return view.extend({
 		o.datatype = 'range(0,2500000)';
 		o.default = '0';
 
+		o = s.taboption('basic', form.ListValue, 'download_backend', '下行硬件整形位置',
+			'交换机 CPU 出口模式覆盖无线和 lan1，要求 WAN 为 DSA 端口、其他 DSA 用户端口无链路，并安装 kmod-airoha-sqm-switch；当前仅支持 HG5585F CT，固定速率，需关闭自动调速。');
+		o.value('lan-ports', '各 LAN 端口的 QDMA 通道');
+		o.value('switch-cpu', '交换机 CPU 出口总下行（无线和 lan1）');
+		o.default = 'lan-ports';
+
 		o = s.taboption('basic', form.Value, 'download', _('Download limit (kbit/s)'),
-			'建议填写运营商实测下行带宽的 92%–96%（例如 1000Mbps 下行填 940000）。下行整形作用于 lan2–lan4 各自的 QDMA 通道，lan1 为独立 GDM 端口，不整形。');
+			'建议填写运营商实测下行带宽的 92%–96%（例如 1000Mbps 下行填 940000）。默认作用于 lan2–lan4 各自的 QDMA 通道；交换机 CPU 出口模式作用于经过交换机进入路由器的总下行，最大 1000000 kbit/s。');
 		o.datatype = 'range(0,2500000)';
 		o.default = '0';
 
