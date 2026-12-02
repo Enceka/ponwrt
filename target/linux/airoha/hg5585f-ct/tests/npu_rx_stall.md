@@ -653,3 +653,21 @@ in both upload and download tests. The 90-row P7 sampler covered 183.14
 seconds and peaked at IQ 2. The phone remained absent, so phone-based
 Wi-Fi-to-Wi-Fi regression after installing the BA correction is pending.
 The original disabled SQM configuration was restored after each test.
+
+A subsequent SQM regression captured an independent QDMA upload issue:
+its stored token balance exceeds the configured bucket after activation
+and grows again while idle. At a 100 Mbit/s limit, one upload averaged
+120.67 Mbit/s over 20 measured seconds before settling near 94 Mbit/s.
+Manual one-shot priming recovered the expected short-run rate and
+retained all eight BND slots, but waiting eight seconds after priming
+reproduced a 114.37 Mbit/s average over a 25-second upload. The production
+SQM hook experiment was removed, release 2 restored and the optional
+experimental QDMA package removed from the router. Details and evidence
+are in [the QDMA experiment](../../../../../package/kernel/airoha-sqm-qdma/README.md).
+
+After restoring the original SQM disabled configuration and unloading
+both SQM test modules, a new one-hour read-only P7 observation was started
+on NAND boot `edeb804c-0f3a-40f3-a7d3-e83b459e50ed`: PID 14518, 360 rows
+at 10-second intervals, `/tmp/ba-fix-p7.csv` and `/tmp/ba-fix-p7.err`.
+Its live process and first row were checked. It performs no recovery or
+configuration changes. Fetch the CSV before any subsequent reboot.
