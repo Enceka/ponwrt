@@ -1,0 +1,130 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: serialize ingress meter parameter access
+
+Share flow_offload_mutex between RX-ring rate configuration and the
+per-flow meter backend. Both use the same indirect ingress command/data
+registers. Add bounded accessors for group0 IDs outside RX rings and the
+no-meter sentinel, with 64-bit balance restoration and write readback.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3535,21 +3535,58 @@
+ 
+ static int airoha_qdma_set_rl_param(struct airoha_qdma *qdma, int queue_id,
+ 				    u32 addr, enum trtcm_param_type param,
+-				    u32 val)
++				    u64 value)
+ {
+ 	u32 idx = QDMA_METER_IDX(queue_id), group = QDMA_METER_GROUP(queue_id);
+ 	u32 config = RATE_LIMIT_PARAM_RW_MASK |
+ 		     FIELD_PREP(RATE_LIMIT_PARAM_TYPE_MASK, param) |
+ 		     FIELD_PREP(RATE_LIMIT_METER_GROUP_MASK, group) |
+ 		     FIELD_PREP(RATE_LIMIT_PARAM_INDEX_MASK, idx);
+-
+-	airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), val);
++	u32 status;
++
++	airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), lower_32_bits(value));
++	airoha_qdma_wr(qdma, REG_TRTCM_DATA_HIGH(addr), upper_32_bits(value));
+ 	airoha_qdma_wr(qdma, REG_TRTCM_CFG_PARAM(addr), config);
+ 
+-	return read_poll_timeout(airoha_qdma_rr, val,
+-				 val & RATE_LIMIT_PARAM_RW_DONE_MASK,
++	return read_poll_timeout(airoha_qdma_rr, status,
++				 status & RATE_LIMIT_PARAM_RW_DONE_MASK,
+ 				 USEC_PER_MSEC, 10 * USEC_PER_MSEC, true,
+ 				 qdma, REG_TRTCM_CFG_PARAM(addr));
++}
++
++int airoha_qdma_meter_read(struct airoha_qdma *qdma, unsigned int index,
++			   unsigned int type, u64 *value)
++{
++	u32 low, high;
++	int error;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (index < AIROHA_NUM_RX_RING || index >= 127 || type > 3)
++		return -EINVAL;
++	error = airoha_qdma_get_rl_param(qdma, index, REG_INGRESS_TRTCM_CFG,
++					 type, &low, &high);
++	if (!error)
++		*value = (u64)high << 32 | low;
++	return error;
++}
++
++int airoha_qdma_meter_write(struct airoha_qdma *qdma, unsigned int index,
++			    unsigned int type, u64 value)
++{
++	u64 readback;
++	int error;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (index < AIROHA_NUM_RX_RING || index >= 127 || type > 3)
++		return -EINVAL;
++	error = airoha_qdma_set_rl_param(qdma, index, REG_INGRESS_TRTCM_CFG,
++					 type, value);
++	if (error)
++		return error;
++	error = airoha_qdma_meter_read(qdma, index, type, &readback);
++	if (error)
++		return error;
++	return value == readback ? 0 : -EIO;
+ }
+ 
+ static int airoha_qdma_set_rl_config(struct airoha_qdma *qdma, int queue_id,
+@@ -3847,25 +3884,23 @@
+ 				    enum trtcm_unit_type unit_type)
+ {
+ 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+-	int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+-		int err;
+-
+-		if (!qdma->q_rx[i].ndesc)
++	int index, error = 0;
++
++	mutex_lock(&flow_offload_mutex);
++	for (index = 0; index < ARRAY_SIZE(qdma->q_rx); index++) {
++		if (!qdma->q_rx[index].ndesc)
+ 			continue;
+ 
+-		err = airoha_qdma_init_rl_config(qdma, i, !!rate, unit_type);
+-		if (err)
+-			return err;
+-
+-		err = airoha_qdma_set_rl_token_bucket(qdma, i, rate,
+-						      bucket_size);
+-		if (err)
+-			return err;
+-	}
+-
+-	return 0;
++		error = airoha_qdma_init_rl_config(qdma, index, !!rate, unit_type);
++		if (error)
++			break;
++		error = airoha_qdma_set_rl_token_bucket(qdma, index, rate, bucket_size);
++		if (error)
++			break;
++	}
++	mutex_unlock(&flow_offload_mutex);
++
++	return error;
+ }
+ 
+ static int airoha_tc_matchall_act_validate(struct tc_cls_matchall_offload *f)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -853,6 +853,11 @@
+ 					 lockdep_is_held(&flow_offload_mutex));
+ }
+ 
++int airoha_qdma_meter_read(struct airoha_qdma *qdma, unsigned int index,
++			   unsigned int type, u64 *value);
++int airoha_qdma_meter_write(struct airoha_qdma *qdma, unsigned int index,
++			    unsigned int type, u64 value);
++
+ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev);
+ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev);
