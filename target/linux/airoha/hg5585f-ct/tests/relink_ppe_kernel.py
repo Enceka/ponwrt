@@ -1,4 +1,4 @@
-"""Relink a pinned RAM kernel with one replacement PPE object and frozen initramfs."""
+"""Relink a pinned RAM kernel with replacement PPE/Ethernet objects and frozen initramfs."""
 
 import argparse
 import hashlib
@@ -27,16 +27,18 @@ def saved_command(path):
 def run(args):
     kernel = args.kernel.resolve()
     output = args.output.resolve()
-    replacement = args.ppe_object.resolve()
     baseline = (kernel / 'arch/arm64/boot/Image').read_bytes()
     initramfs = (kernel / 'usr/initramfs_data.cpio').read_bytes()
     if digest(baseline) != BASELINE_IMAGE or digest(initramfs) != INITRAMFS:
         raise ValueError('kernel Image and initramfs must match the pinned recovery build')
-    replacement_data = replacement.read_bytes()
-    if (replacement_data[:6] != b'\x7fELF\x02\x01' or
-            replacement_data[18:20] != b'\xb7\x00'):
-        raise ValueError('expected a little-endian AArch64 PPE object')
-    object_path = kernel / 'drivers/net/ethernet/airoha/airoha_ppe.o'
+    replacements = {'airoha_ppe.o': args.ppe_object.resolve().read_bytes()}
+    if args.eth_object:
+        replacements['airoha_eth.o'] = args.eth_object.resolve().read_bytes()
+    for name, data in replacements.items():
+        if (data[:6] != b'\x7fELF\x02\x01' or data[16:20] != b'\x01\x00\xb7\x00'):
+            raise ValueError(f'expected a little-endian AArch64 relocatable object: {name}')
+    object_paths = {name: kernel / 'drivers/net/ethernet/airoha' / name
+                    for name in replacements}
     link = shlex.split(saved_command(kernel / '.vmlinux.unstripped.cmd').split(';', 1)[0])
     if link[0] != 'scripts/link-vmlinux.sh' or len(link) != 5 or not link[1].endswith('ld'):
         raise ValueError('unexpected saved kernel link command')
@@ -60,7 +62,7 @@ def run(args):
                '-I./include -I./arch/arm64/include/uapi '
                '-I./arch/arm64/include/generated/uapi -I./include/uapi '
                '-I./include/generated/uapi -include ./include/linux/kconfig.h')
-    protected = [object_path, kernel / 'System.map', kernel / 'vmlinux.map',
+    protected = [*object_paths.values(), kernel / 'System.map', kernel / 'vmlinux.map',
                  kernel / '.tmp_vmlinux.nm-sort'] + list(kernel.glob('.tmp_vmlinux[0-9]*'))
     protected = list(dict.fromkeys(protected))
     before = {path: digest(path.read_bytes()) for path in protected if path.exists()}
@@ -80,7 +82,8 @@ def run(args):
                 for label in ('baseline', 'candidate'):
                     print(f'relinking {label}', flush=True)
                     if label == 'candidate':
-                        object_path.write_bytes(replacement_data)
+                        for name, data in replacements.items():
+                            object_paths[name].write_bytes(data)
                     name = f'vmlinux.ppe-{label}'
                     command = link[:-1] + [name]
                     subprocess.run(command, cwd=kernel, env=env, stdout=log,
@@ -122,7 +125,9 @@ def run(args):
                     initramfs_size=len(initramfs), initramfs_offset=candidate.find(initramfs),
                     baseline_initramfs_offset=baseline.find(initramfs),
                     candidate_image_sha256=digest(candidate), candidate_image_size=len(candidate),
-                    ppe_object_sha256=digest(replacement_data), source_commit=args.source_commit,
+                    ppe_object_sha256=digest(replacements['airoha_ppe.o']),
+                    replacement_objects={name: digest(data) for name, data in replacements.items()},
+                    source_commit=args.source_commit,
                     baseline_relink_identical=True, initramfs_unchanged=True,
                     build_tree_restored=True, seconds=time.monotonic() - started)
     (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -133,6 +138,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--toolchain', type=Path, required=True)
     parser.add_argument('--source-commit', required=True)
+    parser.add_argument('--eth-object', type=Path)
     parser.add_argument('kernel', type=Path)
     parser.add_argument('ppe_object', type=Path)
     parser.add_argument('output', type=Path)

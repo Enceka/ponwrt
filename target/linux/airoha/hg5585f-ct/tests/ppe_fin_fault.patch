@@ -51,13 +51,11 @@ No arbitrary register or memory access is exposed.
  int airoha_ppe_init(struct airoha_eth *eth)
  {
  	int foe_size, err, ppe_num_stats_entries;
-@@ -2410,6 +2424,9 @@
+@@ -2410,3 +2424,7 @@
  	err = airoha_ppe_debugfs_init(ppe);
++#ifdef AIROHA_PPE_FIN_TEST
++	if (!err)
++		airoha_ppe_test_fin_create(ppe);
++#endif
  	if (err)
  		goto error_l2_flow_table_destroy;
-+#ifdef AIROHA_PPE_FIN_TEST
-+	airoha_ppe_test_fin_create(ppe);
-+#endif
- 
- 	return 0;
- 
