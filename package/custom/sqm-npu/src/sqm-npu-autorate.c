@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -69,6 +70,7 @@ struct port_set {
 	char names[MAX_PORTS][32];
 	int tx_fds[MAX_PORTS];
 	int count;
+	bool switch_download;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -302,13 +304,14 @@ static uint16_t icmp_checksum(const void *data, size_t len)
 	return htons((uint16_t)~sum);
 }
 
-static void init_port_set(struct port_set *ps, const char *csv)
+static void init_port_set(struct port_set *ps, const char *csv, bool switch_download)
 {
 	char buf[256];
 	char *save = NULL;
 	char *tok;
 
 	memset(ps, 0, sizeof(*ps));
+	ps->switch_download = switch_download;
 	for (int i = 0; i < MAX_PORTS; i++)
 		ps->tx_fds[i] = -1;
 
@@ -324,7 +327,8 @@ static void init_port_set(struct port_set *ps, const char *csv)
 
 		snprintf(ps->names[idx], sizeof(ps->names[idx]), "%s", tok);
 		snprintf(sys_path, sizeof(sys_path),
-			 "/sys/class/net/%s/statistics/tx_bytes", tok);
+			 "/sys/class/net/%s/statistics/%s_bytes", tok,
+			 switch_download ? "rx" : "tx");
 		ps->tx_fds[idx] = open(sys_path, O_RDONLY | O_CLOEXEC);
 		ps->count++;
 	}
@@ -370,6 +374,9 @@ static int write_qos_rate(const struct port_set *ps,
 
 	if (ps->count <= 0 || target_kbps == 0)
 		return -1;
+	if (ps->switch_download &&
+	    (sqm_qos_switch_rate(&current_kbps) < 0 || !current_kbps))
+		return -1;
 
 	force_edge = (target_kbps != current_kbps) &&
 		     ((base_kbps > 0U && target_kbps == base_kbps) ||
@@ -385,7 +392,9 @@ static int write_qos_rate(const struct port_set *ps,
 			return 0;
 	}
 
-	/* One meter per QDMA channel: the port rate is the only knob. */
+	if (ps->switch_download)
+		return sqm_qos_switch_download(ps->names[0], target_kbps) == 0 ? 1 : -1;
+
 	for (int i = 0; i < ps->count; i++) {
 		if (sqm_qos_set_rate(ps->names[i], target_kbps) == 0)
 			any_ok = true;
@@ -705,6 +714,14 @@ int main(int argc, char **argv)
 	uint32_t ds_bt_pct = argc > 11 ? (uint32_t)strtoul(argv[11], NULL, 10) : 65U;
 	uint32_t ds_bulk_pct = argc > 12 ? (uint32_t)strtoul(argv[12], NULL, 10) : 100U;
 	/* argv[13], the queue 0 cap percentage, has no QDMA counterpart. */
+	const char *download_backend = argc > 14 ? argv[14] : "lan-ports";
+	bool switch_download = !strcmp(download_backend, "switch-cpu");
+	if (strcmp(download_backend, "lan-ports") && !switch_download)
+		return 1;
+	if (switch_download && (base_down > 1000000U ||
+	    (base_down && (base_down < 64U || !strcmp(lan_arg, "none") ||
+			   !if_nametoindex(lan_arg)))))
+		return 1;
 
 	struct in_addr reflectors[MAX_REFLECTORS];
 	int refl_cnt = 0, refl_idx = 0;
@@ -741,8 +758,8 @@ int main(int argc, char **argv)
 	if (refl_cnt == 0)
 		return 0;
 
-	init_port_set(&wan_ports, wan_arg);
-	init_port_set(&lan_ports, lan_arg);
+	init_port_set(&wan_ports, wan_arg, false);
+	init_port_set(&lan_ports, lan_arg, switch_download);
 	icmp_fd = open_icmp_socket(&icmp_raw);
 	uint64_t last_sock_retry_ns = monotonic_ns();
 
@@ -750,6 +767,22 @@ int main(int argc, char **argv)
 	uint32_t max_up = (uint32_t)(((uint64_t)base_up * (uint64_t)max_pct) / 100ULL);
 	uint32_t min_down = (uint32_t)(((uint64_t)base_down * (uint64_t)min_pct) / 100ULL);
 	uint32_t max_down = (uint32_t)(((uint64_t)base_down * (uint64_t)max_pct) / 100ULL);
+	if (switch_download && base_down) {
+		if (min_down < 64U)
+			min_down = 64U;
+		if (max_down > 1000000U)
+			max_down = 1000000U;
+		if (max_down < 64U)
+			max_down = 64U;
+		uint32_t initial_rate;
+		if (sqm_qos_switch_rate(&initial_rate) < 0 || initial_rate != base_down) {
+			close_port_set(&wan_ports);
+			close_port_set(&lan_ports);
+			if (icmp_fd >= 0)
+				close(icmp_fd);
+			return 1;
+		}
+	}
 	uint32_t cur_up = base_up, cur_down = base_down;
 	uint32_t applied_up = base_up, applied_down = base_down;
 	uint32_t applied_plcr_up = base_up, applied_plcr_down = base_down;

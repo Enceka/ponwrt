@@ -18,7 +18,7 @@ an aggregate download limit for those paths while retaining PPE offload.
 - All other DSA user ports must have no carrier. LAN1 uses a separate GDM
   and can stay connected. Other active switch ports would share the
   download bucket with WAN traffic.
-- A fixed limit of 64 through 1000000 kbit/s, or zero to disable.
+- A limit of 64 through 1000000 kbit/s, or zero to disable.
 
 The module checks the topology before enabling the meter. A carrier-up
 event on another switch user port restores the saved meter and clears the
@@ -86,10 +86,16 @@ directory `build/npu-stall-20261202.Q3ylhm/`, named
 Runtime guard checks rejected rates `1`, `63`, `1000001`, `-1` and
 `garbage` while retaining the previous 100000 kbit/s setting. An invalid
 WAN index (`wan_port=99`) failed module initialization. Apply with
-`autorate=1` failed, and apply/status with autorate disabled reported the
+`autorate=1` failed in that earlier release, and apply/status with autorate disabled reported the
 configured 200000 kbit/s rate. Both stop and unloading an active module
 restored CPU port meter `0x00000000` and accounting `0x00000104`.
 Details are in `sqm-guard-results.json` in the same evidence directory.
+
+Userspace release 5 adds autorate support without changing this module.
+It reads WAN receive counters, programs this meter for download changes,
+and stops writing when the meter has been disabled. Loss, loaded-delay,
+increase, idle-recovery and disabled-meter runtime checks are recorded in
+[the SQM README](../../custom/sqm-npu/README.md).
 
 ## Scope
 

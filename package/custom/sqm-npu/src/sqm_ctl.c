@@ -4254,9 +4254,8 @@ static int cmd_apply_policy(bool notify_procd)
 	uint32_t download = zc_uci_get_u32(wan, "download", 0);
 	const char *download_backend = zc_uci_get(wan, "download_backend", "lan-ports");
 	bool switch_download = !strcmp(download_backend, "switch-cpu");
-	if ((strcmp(download_backend, "lan-ports") && !switch_download) ||
-	    (switch_download && zc_uci_get_bool(wan, "autorate", false))) {
-		fprintf(stderr, "sqm-npu-ctl: invalid download backend or unsupported switch autorate\n");
+	if (strcmp(download_backend, "lan-ports") && !switch_download) {
+		fprintf(stderr, "sqm-npu-ctl: invalid download backend\n");
 		zc_uci_free(&doc);
 		return 1;
 	}
@@ -4633,6 +4632,8 @@ static int cmd_apply_policy(bool notify_procd)
 				strncat(lan_csv, ",", sizeof(lan_csv) - strlen(lan_csv) - 1U);
 			strncat(lan_csv, lan_ports[i], sizeof(lan_csv) - strlen(lan_csv) - 1U);
 		}
+		if (switch_download && zc_valid_ifname(wan_phys))
+			snprintf(lan_csv, sizeof(lan_csv), "%s", wan_phys);
 		const char *raw_refl = zc_uci_get(wan, "autorate_reflectors",
 						  "223.5.5.5 119.29.29.29 114.114.114.114");
 		char refl_work[256], refl_clean[256] = "";
@@ -4679,7 +4680,7 @@ static int cmd_apply_policy(bool notify_procd)
 				ar_q0_pct = 100U;
 		FILE *af = fopen(ar_path, "w");
 		if (af) {
-			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n",
+			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%s\n",
 				safe_wan_phys,
 				(download > 0 && lan_csv[0]) ? lan_csv : "none",
 				upload, download,
@@ -4688,7 +4689,8 @@ static int cmd_apply_policy(bool notify_procd)
 				zc_uci_get_u32(wan, "autorate_dec_ms", 12U),
 				min_pct,
 				max_pct,
-				ds_mode, ds_bt_pct, ds_bulk_pct, ar_q0_pct);
+				ds_mode, ds_bt_pct, ds_bulk_pct, ar_q0_pct,
+				download_backend);
 			fclose(af);
 		}
 	} else {
