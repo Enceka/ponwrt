@@ -266,3 +266,50 @@ APs restored, the Mac authorized on 5 GHz, SQM disabled, helper modules
 absent, mt7915 r5 (`ddd8974ed978`) and NPU `1647724e5886`. P7 read IQ 2/OQ 0
 and TDMA1 context/consumer both read `0x50`. The final record is
 `native-police-nand-restored.txt`.
+
+## 2026-12-03 phases 1–3: application policies, congestion and latency
+
+All results below used RAM kernels and temporary runtime policies; the new
+kernel changes were not flashed to NAND. Pure Wi-Fi-to-Wi-Fi testing remains
+paused. Rates are measured TCP throughput in Mbit/s, not configured line rates.
+
+Phase 1 classified TCP/5431 as `app:5001`, sharing the application bucket
+across two connections. The same downstream sockets measured
+94.21 / 188.23 / 923.33 / 94.09 Mbit/s for 100M / 200M / removed / restored
+100M policies. Unclassified TCP/5439 concurrently reached 840.32 Mbit/s,
+confirming selector isolation. Upstream four-stage results were
+94.15 / 188.39 / 227.25 / 94.05 Mbit/s; the uncapped upstream result is
+specific to that run. Stop removed application rules and released meters.
+
+The 4K SRAM congestion fix (`998-08`) uses the SDK SRAM fast-path profile
+scaled for 4096 descriptors, replacing inherited channel/queue minima 22/2
+while retaining the 16K profile. RAM LAN1-to-WAN controls reduced
+retransmissions by 82%; a 60-second no-SQM Wi-Fi-to-WAN run had no stalls.
+The final relink combined native `998-02` with `998-08`, without a helper:
+channel 3 exponent was natively 7. After 30 seconds idle, a 60-second upload
+with `--omit 0` received 94.11 Mbit/s, with first-five-second sender rates
+96.36 / 95.17 / 94.47 / 94.57 / 93.11 Mbit/s and 1,800 retransmissions.
+It showed no initial burst or zero-throughput interval.
+
+The 100M QDMA shaper queues packets: the 60-second P4 test had no stalls.
+The 100M `app:5001` ingress policer drops excess traffic without a queue:
+P2/P4 runs had 16/19-second stalls. These are distinct mechanisms and
+acceptance outcomes. With 100M WRR8 upstream scheduling, placing bulk
+traffic in `q4` and ICMP in `q0` reduced measured ping loss from
+1.2%–2.17% to 0%, and p95 from 15.47 ms to 7.64–8.14 ms.
+Downstream WED egress remains fixed to `q0`; the application 100M policy
+measured p95 6.86 ms versus 15.44 ms for `switch-cpu`. These observations
+cover the tested workloads, rather than a general AQM guarantee.
+
+Evidence under `build/npu-stall-20261202.Q3ylhm/`:
+
+- `phase1-sqm-app/`: classification, shared buckets, live replacement,
+  unclassified control, stop cleanup and initial latency controls.
+- `phase2-v4-nat-stall/`: individual TCP stalls and SRAM threshold controls.
+- `phase3-qdma-aqm/`: queued shaper versus ingress policer, WRR isolation.
+- `phase3-fix-sram4k/`: final 4K fix, native idle-start relink, no-SQM
+  controls and downstream latency comparisons (`results.json`/`results.txt`).
+
+The final recorded NAND restoration is boot
+`222cb09f-7d6a-42d6-9f4e-41b5f2aac303`, in
+`phase3-fix-sram4k/nand-restored.txt`: both APs restored and SQM disabled.
