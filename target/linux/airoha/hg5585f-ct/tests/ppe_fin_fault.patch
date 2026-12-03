@@ -1,0 +1,63 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] tests: attach RAM-only PPE FIN fault injection
+
+Apply after 998-03 and 998-04, compile only the PPE object with
+-DAIROHA_PPE_FIN_TEST and this test directory on the include path.
+The helper is absent from normal builds. It exposes one write-only
+debugfs file only on HG5585F CT with its NAND controller disabled.
+
+The input is a hexadecimal slot plus decimal source/destination ports.
+Under the driver's PPE lock, require a bound TCP five-tuple entry and
+the matching installed L4 software flow. Commit FIN and mirror that
+state into its cache to reproduce the observed statistics-poll state.
+No arbitrary register or memory access is exposed.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -26,6 +26,10 @@
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++#ifdef AIROHA_PPE_FIN_TEST
++static atomic64_t airoha_ppe_test_fin_rebind = ATOMIC64_INIT(0);
++#endif
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -1246,7 +1250,13 @@
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					 AIROHA_FOE_STATE_BIND);
++#ifdef AIROHA_PPE_FIN_TEST
++		if (!airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan) &&
++		    fin_relearn)
++			atomic64_inc(&airoha_ppe_test_fin_rebind);
++#else
+ 		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
++#endif
+ 		commit_done = true;
+ 		e->hash = hash;
+ 	}
+@@ -2348,6 +2358,10 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++#ifdef AIROHA_PPE_FIN_TEST
++#include "ppe_fin_fault.h"
++#endif
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err, ppe_num_stats_entries;
+@@ -2410,6 +2424,9 @@
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
++#ifdef AIROHA_PPE_FIN_TEST
++	airoha_ppe_test_fin_create(ppe);
++#endif
+ 
+ 	return 0;
+ 

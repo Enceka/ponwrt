@@ -3,7 +3,9 @@
 These helpers attach an NPU binary and optional `mt7915e.ko` to an existing
 recovery FIT. They retain the kernel and its built-in initramfs byte for
 byte, add a separate uncompressed newc archive, and update the device tree
-and FIT hashes. They do not compile a kernel or write a flash partition.
+and FIT hashes. The default path retains the original kernel. The optional
+PPE relink path below replaces one compiled object while retaining the
+original embedded root filesystem. Neither path writes a flash partition.
 
 `prepare_npu_ram.py` pins the existing recovery FIT SHA256
 `2b6c25629c2aeced9693b18bd6c762ca080b31f91428e3ecd48e66a9e7bc7102`.
@@ -105,3 +107,52 @@ to another of its own IPv6 addresses locally even with `--bind-dev`.
 
 The scripts access only the named P7/TDMA registers and NPU instruction
 addresses. Do not dump the switch's whole debugfs register map.
+
+## PPE backend relink for a RAM experiment
+
+`relink_ppe_kernel.py` uses the existing kernel's saved link command and
+thin archive. It first relinks the unmodified objects and requires the
+resulting ARM64 Image to match the pinned recovery kernel byte for byte.
+It then temporarily replaces only `airoha_ppe.o`, relinks the candidate,
+and restores the original object, symbol maps and intermediate kallsyms
+files. The original `.config`, Image, version object and complete embedded
+initramfs are checked unchanged. No root filesystem or image target runs.
+
+Run in the Linux build VM, with a PPE object compiled from patches 998-03
+and 998-04 using the saved `.airoha_ppe.o.cmd` flags:
+
+```sh
+python3 relink_ppe_kernel.py --toolchain TOOLCHAIN_BIN \
+  --source-commit COMMIT KERNEL_DIR REPLACEMENT_PPE_OBJECT NEW_OUTPUT_DIR
+```
+
+Pass `NEW_OUTPUT_DIR/Image.candidate` and `manifest.json` to
+`prepare_npu_ram.py` with `--kernel-image` and `--kernel-manifest`.
+Preparation checks the original kernel, candidate hash, ARM64 header,
+size bounds, baseline identity and complete embedded initramfs again.
+Its manifest distinguishes `kernel_unchanged=false` from
+`initramfs_unchanged=true`. The same boot/restore helper handles this FIT.
+
+For deterministic FIN reproduction only, apply `ppe_fin_fault.patch`
+after 998-03/04 and compile the PPE object with `-DAIROHA_PPE_FIN_TEST`
+and this test directory on the include path. Normal builds omit the
+helper. HG5585F CT with its NAND controller disabled gets write-only
+`ppe/test_fin` and read-only `ppe/test_fin_rebind`. Injection requires
+CAP_NET_ADMIN, a bound TCP five-tuple entry, exact ports, and a matching
+installed software L4 flow under the PPE lock. Input is hexadecimal slot,
+decimal source port and decimal destination port. It commits FIN and
+mirrors FIN into the cached template, reproducing the observed poll state.
+
+Start an upload with one wireless client and a wired peer, then run
+`npu_fin_fault_run.py --ssh SSH --source ADDRESS --destination ADDRESS
+--port PORT NEW_OUTPUT_DIR`. It records default-off behavior, enables
+the opt-in caller, repeats injection, and checks BND recovery plus the
+backend commit counter. It restores the original caller parameter.
+This instrumented kernel is a temporary test attachment, not a NAND
+deployment artifact. See [npu_fin_backend.md](npu_fin_backend.md) for results.
+
+Transfer results include `stream_outages` for each data port as well as
+the aggregate zero-data interval. One stalled stream must be investigated
+even when other streams keep the aggregate moving. SSH loss or interruption
+terminates the helper's owned iperf process and marks the evidence directory
+`interrupted.txt`; such a run has no successful result record.

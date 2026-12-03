@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import stat
 import struct
@@ -53,6 +54,40 @@ def replace_hashes(node):
                                      else hashlib.new(algorithm, data).digest())
 
 
+def relinked_kernel(args, original):
+    from relink_ppe_kernel import BASELINE_IMAGE, INITRAMFS
+
+    manifest_data = args.kernel_manifest.read_bytes()
+    manifest = json.loads(manifest_data)
+    before = lzma.decompress(original)
+    after = args.kernel_image.read_bytes()
+    if (digest(before) != BASELINE_IMAGE or
+            manifest.get('baseline_image_sha256') != BASELINE_IMAGE or
+            manifest.get('initramfs_sha256') != INITRAMFS or
+            not manifest.get('baseline_relink_identical') or
+            not manifest.get('build_tree_restored') or
+            not manifest.get('initramfs_unchanged')):
+        raise ValueError('kernel relink must reproduce the pinned baseline and retain initramfs')
+    if (digest(after) != manifest.get('candidate_image_sha256') or
+            len(after) != manifest.get('candidate_image_size') or
+            after[56:60] != b'ARM\x64' or len(after) > len(before) + 65536):
+        raise ValueError('unexpected candidate ARM64 Image')
+    original_offset = manifest['baseline_initramfs_offset']
+    candidate_offset = manifest['initramfs_offset']
+    size = manifest['initramfs_size']
+    if (size <= 0 or original_offset < 0 or candidate_offset < 0 or
+            original_offset + size > len(before) or candidate_offset + size > len(after)):
+        raise ValueError('invalid initramfs bounds')
+    initramfs = before[original_offset:original_offset + size]
+    if (digest(initramfs) != INITRAMFS or
+            after[candidate_offset:candidate_offset + size] != initramfs):
+        raise ValueError('candidate changed the original complete initramfs')
+    return lzma.compress(after, format=lzma.FORMAT_ALONE), dict(
+        kernel_image_sha256=digest(after), initramfs_sha256=INITRAMFS,
+        kernel_relink_manifest_sha256=digest(manifest_data),
+        ppe_source_commit=manifest['source_commit'])
+
+
 def prepare(args):
     sys.path.insert(0, str(args.image_library.resolve()))
     from tools import image
@@ -73,6 +108,14 @@ def prepare(args):
     image.verify_fit_hashes(fit)
     images = fit.root.child('images')
     kernel = images.child('kernel-1').properties['data']
+    original_kernel = kernel
+    kernel_details = {}
+    if getattr(args, 'kernel_image', None):
+        if images.child('kernel-1').properties['compression'] != b'lzma\0':
+            raise ValueError('the pinned kernel must use LZMA compression')
+        kernel, kernel_details = relinked_kernel(args, kernel)
+        images.child('kernel-1').properties['data'] = kernel
+        replace_hashes(images.child('kernel-1'))
     fdt = images.child('fdt-1')
     tree = image.Fit(fdt.properties['data'])
     chosen = tree.root.child('chosen')
@@ -152,14 +195,16 @@ def prepare(args):
     checked = image.Fit(output)
     image.verify_fit_hashes(checked)
     if checked.root.child('images').child('kernel-1').properties['data'] != kernel:
-        raise ValueError('kernel or its built-in initramfs changed')
+        raise ValueError('prepared kernel does not match the checked input')
     descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, 'wb') as stream:
         stream.write(output)
     manifest = dict(recovery_sha256=digest(source), kernel_sha256=digest(kernel),
                     firmware_sha256=digest(firmware), eeprom_sha256=digest(eeprom),
                     ramdisk_sha256=digest(archive), fit_sha256=digest(output),
-                    fit_size=len(output), nand_disabled=True, kernel_unchanged=True)
+                    fit_size=len(output), nand_disabled=True,
+                    kernel_unchanged=kernel == original_kernel, initramfs_unchanged=True,
+                    **kernel_details)
     if args.mt7915_module:
         manifest['mt7915_module_sha256'] = digest(module)
     args.output.with_suffix('.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -173,7 +218,12 @@ if __name__ == '__main__':
     parser.add_argument('--eeprom', type=Path, required=True)
     parser.add_argument('--mac', required=True)
     parser.add_argument('--mt7915-module', type=Path)
+    parser.add_argument('--kernel-image', type=Path)
+    parser.add_argument('--kernel-manifest', type=Path)
     parser.add_argument('recovery', type=Path)
     parser.add_argument('firmware', type=Path)
     parser.add_argument('output', type=Path)
-    prepare(parser.parse_args())
+    arguments = parser.parse_args()
+    if bool(arguments.kernel_image) != bool(arguments.kernel_manifest):
+        parser.error('--kernel-image and --kernel-manifest must be supplied together')
+    prepare(arguments)
