@@ -55,7 +55,7 @@ ingress GEM values. Both normal and UBSan runs passed.
 
 ## Deployment and remaining runtime work
 
-These source patches are not installed on the router. NAND retains
+These source patches are not installed on NAND. NAND retains
 mt7915 release 5 and the original 6.18.60 kernel. Its backend has no
 reason-aware callback, so a caller-only replacement would report
 `fin_supported=0` and skip recovery. Source package release 6 distinguishes
@@ -70,14 +70,82 @@ The module, APK and build log are in workspace evidence
 on NAND. The kernel build tree retains its original PPE source/object;
 the mt76 build tree now matches the release 6 package source.
 
-Automatic BND recovery still needs a runtime test with both the backend
-and caller, an active data flow that enters FIN, and evidence that the
-original conntrack and TCP transfer survive the transition. Include real
-FIN/RST teardown, slot reuse and missing software-flow cases. The
-existing `npu_fin_recover.py` remains available for an exact individual
-conntrack withdrawal on the installed kernel.
+The RAM runtime tests below exercise both backend and caller without
+withdrawing conntrack. Natural long-lived FIN, real RST/half-close races,
+slot reuse and missing software-flow cases remain further acceptance
+work. The existing `npu_fin_recover.py` remains available for an exact
+individual conntrack withdrawal on the installed kernel.
 
 This correction targets active TCP FIN entries. P7 queue recovery and
 the default-disabled TDMA mutex experiment have their own runtime
 evidence in [npu_rx_stall.md](npu_rx_stall.md). Pure wireless testing is
 paused; further FIN and SQM work can use one Wi-Fi client and a wired peer.
+
+## RAM runtime validation, 2026-12-03
+
+The existing kernel build Image matched the decompressed pinned recovery
+kernel. Relinking its unmodified objects reproduced that Image byte for
+byte. `relink_ppe_kernel.py` then replaced only the PPE object containing
+998-03/04 and a test-only fault injector. The original 41,280,512-byte
+embedded initramfs remained byte-identical. The build tree was restored
+after each relink. `prepare_npu_ram.py` attached installed NPU `1647724e...`
+and mt7915 r6, disabled NAND, and updated FIT hashes. This uses no whole
+firmware build or flash write. Preparation rejected altered baseline,
+candidate hash, initramfs bounds and initramfs size in five negative checks.
+
+First RAM boot `cbd564f7-30f0-4cda-866f-9746055aa833` recovered one
+IPv4 NAT upload direction nine times in 0.378–0.521 seconds and an IPv6
+bridge upload direction nine times in 0.223–0.396 seconds. Original
+conntrack tuples and TCP data ports persisted. These are observed BND
+transitions, with more precise backend attribution added in the next boot.
+
+Second RAM boot `d476cdea-0dcb-4ac3-8385-806e9511c330` counted successful
+commits at the guarded backend. Its test-only `test_fin` interface requires
+a bound TCP entry, exact ports and the matching installed L4 software
+flow while holding the driver's lock. It sets FIN in hardware and the
+cached template, reproducing the diagnosed statistics-poll state.
+
+| Data direction | Repeated recoveries | Observed BND time | Successful guarded commits |
+| --- | ---: | ---: | ---: |
+| Mac Wi-Fi IPv6 to LAN1 wired | 5 | 0.211–0.338 s | 0 → 5 |
+| Mac Wi-Fi IPv4 NAT to WAN wired | 5 | 0.214–0.376 s | 5 → 10 |
+
+The caller's default-off controls returned to BND through normal hardware
+aging/learning after 1.39 seconds for IPv4 and 2.23 seconds for IPv6 in
+this run. Thus the injected condition also has a normal recovery path;
+the new backend's own commit counter identifies the enabled recovery.
+Original conntrack/software-flow tuples and data ports remain present in
+the before/after evidence; no conntrack delete or station reset was used
+during these injections.
+
+During wired-to-Wi-Fi IPv6 data, injecting FIN in the Wi-Fi ACK direction
+left the guarded commit count at 5 through all 16 observations, despite
+reason-aware submissions. FIN appeared in the initial samples and BND
+returned through normal learning; the payload-only callback did not bind
+ACK-only traffic. After each completed transfer, its conntrack and PPE
+entries disappeared normally; the final count remained 10.
+
+The second boot completed these single-client P4 transfers, each with
+three omitted seconds. Every scheduled snapshot contained eight BND,
+zero FIN/UNB, and every stream reported zero data outage:
+
+| Path | Seconds | Receive Mbit/s | Router CPU |
+| --- | ---: | ---: | ---: |
+| Wi-Fi to LAN1 wired, IPv6, including payload fault injection | 180 | 1538.54 | 1.52% |
+| LAN1 wired to Wi-Fi, IPv6, including ACK-only fault injection | 240 | 1381.95 | 3.43% |
+| Wi-Fi to WAN wired, IPv4 NAT, including payload fault injection | 120 | 141.62 | 3.66% |
+| LAN1 wired to Wi-Fi, IPv6, authorization cycle at 20 s | 60 | 1287.91 | 3.07% |
+
+The IPv4 upload overlapped the IPv6 reverse run and serves as a functional
+recovery test, not an isolated performance measurement. P7 ended at IQ 2
+for every completed run. No phone or second wireless client was used.
+Evidence is under workspace `build/npu-stall-20261202.Q3ylhm/`, with
+`fin-count-*`, `fin-backend-*`, `fin-kernel-fault*` prefixes.
+
+One earlier 600-second IPv4 run with the caller restored to default-off
+recorded a separate stream stopping for 350 seconds; other streams kept
+aggregate throughput moving. The injected stream also had a 19-second
+maximum zero-data interval later in that run. P7 remained IQ 2. The runner
+now reports per-stream outages so this case remains visible. That run's
+aggregate zero-outage value is insufficient as a stream-health criterion;
+its raw intervals and `fin-backend-v4-up2/` evidence are retained.

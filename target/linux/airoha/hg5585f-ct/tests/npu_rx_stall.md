@@ -16,7 +16,9 @@
   Patch 998-03 (`4e4d161aff`) corrects cached FIN state at recommit in
   source. Patches 998-04 and mt76 140 add guarded, opt-in reason-aware
   revalidation, with separately compiled objects and packet parser tests.
-  Runtime automatic recovery is pending; the installed kernel is retained.
+  A RAM-only kernel relink now validates ten guarded backend commits after
+  targeted FIN injection across IPv4 NAT and IPv6 bridge flows. NAND
+  retains its installed kernel; natural long-duration FIN remains open.
 - A 2.4 GHz IPv4 reverse transfer stopped despite eight BND entries and
   normal P7. Repeat this connection-level case separately from the
   shared P7 freeze; its following IPv6 transfer completed normally.
@@ -982,3 +984,33 @@ disabled SQM (`sqm-npu.wan.enabled=0`). No kernel, firmware image or
 package was replaced by this source validation. The original aggregate
 SQM correction remains installed and its verified rates are documented
 in `package/kernel/airoha-sqm-qdma/README.md`.
+
+### Guarded FIN backend runtime verification
+
+The RAM relink procedure and full results are in
+[npu_fin_backend.md](npu_fin_backend.md). Boot
+`d476cdea-0dcb-4ac3-8385-806e9511c330` combined only the rebuilt PPE object,
+mt7915 r6 and installed NPU `1647724e...`. The complete original embedded
+initramfs was retained, NAND was disabled, and a test-only exact-slot FIN
+injection interface was available under the driver's PPE lock.
+
+Five IPv6 payload recoveries added exactly five guarded backend commits,
+and five IPv4 NAT payload recoveries added five more. Observed BND
+transitions took 0.211–0.376 seconds. An ACK-only FIN injection added no
+guarded commits despite reason-aware submissions. Completed connections
+subsequently cleared their PPE and conntrack entries. Single-client
+IPv6 upload/download and controlled-port cycling retained all eight BND
+entries, zero FIN/UNB and zero per-stream data outage in scheduled samples.
+No second wireless device was used.
+
+An earlier 600-second IPv4 run also exposed one stream stopping while
+others continued. The runner now records per-stream outages and terminates
+its owned iperf process if SSH observation fails. Preserve that failure
+as a separate connection-level investigation; its P7 remained IQ 2.
+
+Both RAM lifecycles restored NAND successfully. The final installed boot
+is `c04b0ddf-872d-4097-836c-33a9beeef30d`, mt7915 remains
+`ddd8974e...`, NPU remains `1647724e...`, SQM remains disabled with its
+modules unloaded, and P7 is IQ 2. The Mac is authorized on 5 GHz with
+Wi-Fi `.100` and wired LAN1 `.120`. No runtime FIN candidate was installed
+on NAND, and no RAM session remains active.
