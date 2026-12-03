@@ -61,6 +61,8 @@ switch cleanup failures are returned to the caller.
 The switch backend is an aggregate rate limit. Per-host/application
 hardware policing and WED queue prioritization remain separate work; see
 the module README for the current hardware limitations and measurements.
+The verified native per-flow meter fields, SDK sources and integration
+checks are recorded in [NATIVE_METERS.md](NATIVE_METERS.md).
 
 ## Autorate validation, 2026-12-03
 
