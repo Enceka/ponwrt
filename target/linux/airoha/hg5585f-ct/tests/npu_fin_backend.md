@@ -174,3 +174,57 @@ An earlier attempt in `fin-natural-v6-up900/` lost its host command sessions
 during conversation continuation after connection observation 101 and
 scheduled snapshot 21. It has no final iperf event and is explicitly marked
 interrupted; it is excluded from completed throughput measurements.
+
+## IPv4 connection stall follow-up
+
+RAM boot `baf53401-42e6-48c4-a485-631c1c3c553e` repeated the natural IPv4
+NAT upload with the counted backend and `npu_fin_relearn=Y`. All tests
+used the Mac's physical interfaces: Wi-Fi `en0` at `192.168.5.100`, LAN1
+`en6` at `192.168.5.120`, and the WAN peer socket on `en4` at
+`192.168.6.231`. These are separate physical paths on the same Mac.
+No phone traffic or Wi-Fi-to-Wi-Fi test was started.
+
+| P4 data path | Measured seconds | Receive Mbit/s | CPU | Longest per-stream outage |
+| --- | ---: | ---: | ---: | ---: |
+| Wi-Fi to WAN, IPv4 NAT, no rate cap | 600 | 240.48 | 3.06% | 34.00 s |
+| LAN1 to WAN, IPv4 NAT, no rate cap | 180 | 781.23 | 0.51% | 0 s |
+| Wi-Fi to LAN1, IPv4 bridge | 120 | 1583.92 | 1.25% | 0 s |
+| Wi-Fi to WAN, IPv4 NAT, corrected QDMA 100000 kbit/s | 240 | 94.11 | 4.57% | 224.00 s |
+
+The 600-second NAT run produced four live captures. Three data connections
+paused for 19.0, 24.0 and 34.0 seconds; one of them paused twice. Their
+iperf sender `snd_cwnd` reached zero, while the corresponding entries
+remained BND and P7 stayed at IQ 2. All 22 scheduled snapshots contained
+eight BND entries, zero FIN and zero UNB for the tested data connections.
+The backend guarded-commit and mt76 FIN-submit counters remained zero.
+Each affected connection resumed without a driver reset or conntrack
+delete. The run recorded 198843 retransmissions across its measured
+intervals. Raw evidence is `fin-natural-v4-stream600-retry/`.
+
+The wired NAT control recorded 421952 retransmissions over 180 seconds,
+but retained nonzero sender congestion windows and eight BND entries with
+no outage. The IPv4 bridge control recorded only 288 retransmissions and
+retained eight BND entries with no outage. Their raw directories are
+`fin-natural-wired-v4-control/` and `fin-natural-wifi-v4-bridge/`.
+
+The QDMA comparison used an offloaded HTB class for WAN channel 3 and the
+release 2 bucket correction. It changed no SQM classifier policy. One
+connection's sender window reached zero near measured second 16 and the
+stream stayed idle until the transfer ended. Its PPE pair eventually
+aged out, reducing scheduled BND counts from eight to six. FIN counts
+remained zero and P7 stayed at IQ 2. Aggregate throughput continued near
+the configured rate through the other three streams. The offloaded HTB
+class was removed after the run. This connection stall remains open;
+the payload-FIN recovery and aggregate rate limit address separate
+conditions. Evidence is `fin-natural-v4-qdma100/` and the matching
+`*-before.txt`, `*-after.txt` and `*-counters.txt` captures.
+
+The runner now retains each stream's retransmission total, minimum sender
+congestion window and time spent with a zero window in `stream_tcp_metrics`.
+Unavailable TCP metrics remain null. A live alert includes the last data
+interval and the stalled interval, preserving the window transition next
+to its TCP/PPE evidence. Seven runner tests pass. Next diagnosis should
+capture actual sender data and receiver ACK sequence/window fields during
+the pause, and compare exact-flow withdrawal while that socket is still
+open. Mac packet capture currently requires a privileged BPF open; the
+attempted unprivileged capture returned permission denied.
