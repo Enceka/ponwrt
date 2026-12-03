@@ -14,7 +14,9 @@
 - Active TCP flows can enter hardware FIN while continuing to transfer.
   Exact conntrack withdrawal recovered the tested flow within 3.4 seconds.
   Patch 998-03 (`4e4d161aff`) corrects cached FIN state at recommit in
-  source; the installed kernel has not been rebuilt or replaced.
+  source. Patches 998-04 and mt76 140 add guarded, opt-in reason-aware
+  revalidation, with separately compiled objects and packet parser tests.
+  Runtime automatic recovery is pending; the installed kernel is retained.
 - A 2.4 GHz IPv4 reverse transfer stopped despite eight BND entries and
   normal P7. Repeat this connection-level case separately from the
   shared P7 freeze; its following IPv6 transfer completed normally.
@@ -941,3 +943,34 @@ Wi-Fi-to-wired FIN recovery, startup/reauthorization and hardware SQM.
 The separate `wifi/offload-fixes` branch collects the five wireless
 corrections and their independent checks on baseline `4f95ae0c10`;
 its `WIRELESS_OFFLOAD_FIXES.md` records deployment status and dependencies.
+
+### Single Wi-Fi client to wired WAN: NAND authorization regression
+
+The installed NAND boot `3664a17d-8162-439c-9553-31bae17be341` completed
+an IPv4 wired-WAN-to-Mac-5-GHz P4 transfer for 600 measured seconds after
+three omitted seconds. The wired peer was bound to `en4` at
+`192.168.6.231:55914`; the Mac Wi-Fi sockets used `en0`,
+`192.168.5.100`, with the peer route through the router. This uses one
+wireless client and continues the pause on pure wireless tests.
+
+Receive throughput was **939.94 Mbit/s at 5.35% CPU**. The Mac controlled
+port was revoked and authorized at elapsed second 120.32. All 22 snapshots
+retained eight data BND entries, zero FIN and zero UNB. Measured total and
+longest data outages were both zero. The 22 P7 samples had peak IQ 2;
+final P7 was also IQ 2 and the boot did not change. Evidence is under
+`single-client-wan-fin-baseline/`.
+
+This run did not produce a live FIN event. The new guarded backend and
+mt76 caller are source candidates, documented with their independent
+checks and runtime acceptance cases in [npu_fin_backend.md](npu_fin_backend.md).
+Both source patches applied with zero fuzz, reproduced the compiled source
+and passed strict checkpatch without adding signatures. Separate PPE and
+mt7915 NPU object compilation and 4045 actual C parser evaluations passed,
+including a UBSan run. Build-tree sources and objects were restored to
+their prior versions; candidate objects are in `fin-guarded-source/`.
+
+The router retains installed mt7915 release 5, NPU `1647724e...` and
+disabled SQM (`sqm-npu.wan.enabled=0`). No kernel, firmware image or
+package was replaced by this source validation. The original aggregate
+SQM correction remains installed and its verified rates are documented
+in `package/kernel/airoha-sqm-qdma/README.md`.
