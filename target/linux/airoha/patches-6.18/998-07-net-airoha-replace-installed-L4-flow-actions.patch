@@ -1,0 +1,74 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: replace installed L4 flow actions
+
+SQM sends FLOW_CLS_REPLACE when an installed flow's policy changes. The
+driver currently returns EEXIST and leaves the original actions active.
+Validate and allocate the candidate before changing the installed flow,
+then swap its cookie index and replace the learning template under the
+PPE lock. Release the old policer after invalidating its hardware entry.
+
+Keep native L2 replacement outside this path: its subflow lifecycle needs
+a separate update implementation.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1411,7 +1411,7 @@
+ 					   struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+-	struct airoha_flow_table_entry *e;
++	struct airoha_flow_table_entry *e, *previous;
+ 	struct airoha_gdm_dev *egress_dev;
+ 	struct airoha_flow_data data = {};
+ 	struct net_device *odev = NULL;
+@@ -1426,6 +1426,5 @@
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
+-		return -EEXIST;
++	previous = rhashtable_lookup(&eth->flow_table, &f->cookie,
++				     airoha_flow_table_params);
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+ 		return -EOPNOTSUPP;
+@@ -1623,6 +1622,15 @@
+ 			return err;
+ 	}
+ 
++	if (previous &&
++	    (previous->type != FLOW_TYPE_L4 ||
++	     FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1) ==
++	     PPE_PKT_TYPE_BRIDGE)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "replacement requires an L4 flow");
++		return -EOPNOTSUPP;
++	}
++
+ 	e = kzalloc(sizeof(*e), GFP_KERNEL);
+ 	if (!e)
+ 		return -ENOMEM;
+@@ -1642,6 +1651,24 @@
+ 		}
+ 	}
+ 
++	if (previous) {
++		u32 hash = airoha_ppe_foe_get_entry_hash(eth->ppe, &e->data);
++
++		err = rhashtable_replace_fast(&eth->flow_table, &previous->node,
++					      &e->node, airoha_flow_table_params);
++		if (err)
++			goto free_entry;
++		e->type = FLOW_TYPE_L4;
++		e->hash = 0xffff;
++		spin_lock_bh(&ppe_lock);
++		airoha_ppe_foe_remove_flow(eth->ppe, previous);
++		hlist_add_head(&e->list, &eth->ppe->foe_flow[hash]);
++		spin_unlock_bh(&ppe_lock);
++		airoha_ppe_meter_put(previous);
++		kfree(previous);
++		return 0;
++	}
++
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+ 	if (err)
+ 		goto free_entry;
