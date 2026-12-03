@@ -100,6 +100,10 @@ static int airoha_ppe_test_fin_count(void *data, u64 *value)
 DEFINE_DEBUGFS_ATTRIBUTE(airoha_ppe_test_fin_count_fops,
 			 airoha_ppe_test_fin_count, NULL, "%llu\n");
 
+#ifdef AIROHA_PPE_METER_TEST
+#include "ppe_native_meter.h"
+#endif
+
 static void airoha_ppe_test_fin_create(struct airoha_ppe *ppe)
 {
 	if (airoha_ppe_test_fin_ram_only(ppe)) {
@@ -107,5 +111,9 @@ static void airoha_ppe_test_fin_create(struct airoha_ppe *ppe)
 				    &airoha_ppe_test_fin_fops);
 		debugfs_create_file("test_fin_rebind", 0400, ppe->debugfs_dir, ppe,
 				    &airoha_ppe_test_fin_count_fops);
+#ifdef AIROHA_PPE_METER_TEST
+		debugfs_create_file("test_meter", 0600, ppe->debugfs_dir, ppe,
+				    &airoha_test_meter_fops);
+#endif
 	}
 }
