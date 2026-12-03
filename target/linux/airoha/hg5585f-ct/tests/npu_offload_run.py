@@ -24,6 +24,27 @@ def cpu_values(text):
     return list(map(int, text.strip().split()[1:]))
 
 
+def stream_outages(data):
+    streams = {stream['socket']: dict(local_port=stream['local_port'],
+               zero_data_seconds=0, longest_zero_data_seconds=0)
+               for stream in data['start']['connected']}
+    consecutive = {socket_id: 0 for socket_id in streams}
+    for interval in data['intervals']:
+        for stream in interval['streams']:
+            if stream.get('omitted', interval['sum'].get('omitted', False)):
+                continue
+            socket_id = stream['socket']
+            if stream['bytes']:
+                consecutive[socket_id] = 0
+                continue
+            duration = stream['seconds']
+            consecutive[socket_id] += duration
+            streams[socket_id]['zero_data_seconds'] += duration
+            streams[socket_id]['longest_zero_data_seconds'] = max(
+                streams[socket_id]['longest_zero_data_seconds'], consecutive[socket_id])
+    return list(streams.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ssh', type=Path, required=True)
@@ -74,40 +95,49 @@ def main():
     kicked = False
     authorization_cycled = False
     samples = []
-    while process.poll() is None:
-        now = time.monotonic()
-        if (args.authorize_cycle_at is not None and not authorization_cycled and
-                now - started >= args.authorize_cycle_at):
-            command = f'/tmp/sta_authorize {args.station_interface} {args.station}'
-            event = board(args.ssh, f'trap "{command} on" EXIT; '
-                          f'{command} off && {command} on || exit 1; '
-                          f'cat /sys/kernel/debug/ieee80211/{phy}/'
-                          f'netdev:{args.station_interface}/'
-                          f'stations/{args.station}/agg_status')
-            (args.output / 'authorize-cycle.txt').write_text(
-                f'elapsed_seconds={time.monotonic() - started:.3f}\n' + event)
-            authorization_cycled = True
-        if args.kick_at is not None and not kicked and now - started >= args.kick_at:
-            kick = board(args.ssh, f'ubus call hostapd.{args.station_interface} del_client '
-                         "'{\"addr\":\"" + args.station +
-                         '\",\"reason\":3,\"deauth\":true,\"ban_time\":0}' + "'")
-            (args.output / 'kick.txt').write_text(
-                f'elapsed_seconds={time.monotonic() - started:.3f}\n' + kick)
-            kicked = True
-        if now >= next_sample:
-            text = board(args.ssh, SNAPSHOT + '; ' + station_command + ' 2>&1 || :')
-            (args.output / f'snapshot-{len(samples)}.txt').write_text(text)
-            samples.append(text)
-            next_sample = now + min(28, max(5, args.seconds // 5))
-        if now - started > args.seconds + args.omit + 40:
-            process.kill()
-            process.wait(timeout=5)
-            output_stream.close()
-            error_stream.close()
-            raise RuntimeError('iperf transfer exceeded its timeout')
-        time.sleep(.2)
-    output_stream.close()
-    error_stream.close()
+    try:
+        while process.poll() is None:
+            now = time.monotonic()
+            if (args.authorize_cycle_at is not None and not authorization_cycled and
+                    now - started >= args.authorize_cycle_at):
+                command = f'/tmp/sta_authorize {args.station_interface} {args.station}'
+                event = board(args.ssh, f'trap "{command} on" EXIT; '
+                              f'{command} off && {command} on || exit 1; '
+                              f'cat /sys/kernel/debug/ieee80211/{phy}/'
+                              f'netdev:{args.station_interface}/'
+                              f'stations/{args.station}/agg_status')
+                (args.output / 'authorize-cycle.txt').write_text(
+                    f'elapsed_seconds={time.monotonic() - started:.3f}\n' + event)
+                authorization_cycled = True
+            if args.kick_at is not None and not kicked and now - started >= args.kick_at:
+                kick = board(args.ssh, f'ubus call hostapd.{args.station_interface} del_client '
+                             "'{\"addr\":\"" + args.station +
+                             '\",\"reason\":3,\"deauth\":true,\"ban_time\":0}' + "'")
+                (args.output / 'kick.txt').write_text(
+                    f'elapsed_seconds={time.monotonic() - started:.3f}\n' + kick)
+                kicked = True
+            if now >= next_sample:
+                text = board(args.ssh, SNAPSHOT + '; ' + station_command + ' 2>&1 || :')
+                (args.output / f'snapshot-{len(samples)}.txt').write_text(text)
+                samples.append(text)
+                next_sample = now + min(28, max(5, args.seconds // 5))
+            if now - started > args.seconds + args.omit + 40:
+                raise RuntimeError('iperf transfer exceeded its timeout')
+            time.sleep(.2)
+    except BaseException as error:
+        (args.output / 'interrupted.txt').write_text(
+            f'elapsed_seconds={time.monotonic() - started:.3f}\n{type(error).__name__}: {error}\n')
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        output_stream.close()
+        error_stream.close()
     stdout = (args.output / 'iperf.json').read_text()
     final = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat; '
                   'devmem 0x1fb5016c; devmem 0x1fb50818; devmem 0x1fb5081c')
@@ -158,7 +188,8 @@ def main():
                   final_p7=final.splitlines()[2], kick_sent=kicked,
                   authorization_cycled=authorization_cycled,
                   zero_data_seconds=zero_seconds,
-                  longest_zero_data_seconds=longest_zero_seconds)
+                  longest_zero_data_seconds=longest_zero_seconds,
+                  stream_outages=stream_outages(data))
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2), flush=True)
 
