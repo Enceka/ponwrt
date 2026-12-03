@@ -34,6 +34,12 @@ wuziwei import. Enabling bridge hairpin offload exposed the affected
 Wi-Fi-to-Wi-Fi path. Keep `multicast_to_unicast` out of image defaults
 while testing the firmware correction.
 
+The current 5 GHz test configuration has UCI `multicast_to_unicast=1`
+with `isolate` unset. Runtime hostapd reports `ap_isolate=1`; the AP bridge
+port reports `hairpin_mode=1`, `multicast_to_unicast=1`, `isolated=0`.
+This suppresses internal AP station forwarding and permits client traffic
+through the bridge hairpin/PPE path. The option is not an image default.
+
 ## Captured failure
 
 The live stall had these stable register values:
