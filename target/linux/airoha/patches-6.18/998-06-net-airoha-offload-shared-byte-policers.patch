@@ -1,0 +1,139 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: airoha: offload shared byte policers through native meters
+
+Map one indexed DROP/PIPE byte policer to an AN7581 QDMA ingress bucket.
+Share by QDMA bank and action index, preserve RX-ring meters and global
+mode/ticks, and release after the final installed flow is removed. Keep
+failed restoration or SRAM invalidation resources quarantined until PPE
+teardown instead of reassigning their hardware IDs.
+
+The native selector and register interface are documented from
+lotusmomo/airoha_sdk 32b5aa356c2406edef8806aaf75451ff0a5286f2. The
+implementation is original project code. RAM experiments validated DSA
+WAN/WED on QDMA0 and dedicated LAN1/GDM2 on QDMA1.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1046,9 +1046,13 @@
+ 	return err;
+ }
+ 
++#include "airoha_ppe_meter.h"
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
++	int error;
++
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	hlist_del_init(&e->list);
+@@ -1056,7 +1060,9 @@
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					  AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
++		error = airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
++		if (error && e->meter)
++			e->meter->quarantined = true;
+ 		e->hash = 0xffff;
+ 	}
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+@@ -1090,6 +1096,7 @@
+ 		airoha_ppe_foe_remove_flow(ppe, e);
+ 
+ 	spin_unlock_bh(&ppe_lock);
++	airoha_ppe_meter_put(e);
+ }
+ 
+ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev)
+@@ -1390,6 +1397,7 @@
+ 	struct airoha_gdm_dev *egress_dev;
+ 	struct airoha_flow_data data = {};
+ 	struct net_device *odev = NULL;
++	const struct flow_action_entry *police = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
+ 	u32 priority = 0;
+@@ -1474,6 +1482,14 @@
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
+ 			priority = act->priority;
++			break;
++		case FLOW_ACTION_POLICE:
++			if (police || airoha_ppe_meter_validate(act)) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "requires one indexed byte policer with DROP/PIPE");
++				return -EOPNOTSUPP;
++			}
++			police = act;
+ 			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+@@ -1596,6 +1612,14 @@
+ 	e->cookie = f->cookie;
+ 	e->egress_dev = egress_dev;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
++	if (police) {
++		err = airoha_ppe_meter_get(eth->ppe, e, police);
++		if (err) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "native byte policer allocation or programming failed");
++			goto free_entry;
++		}
++	}
+ 
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+ 	if (err)
+@@ -1611,6 +1635,7 @@
+ remove_foe_entry:
+ 	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
+ free_entry:
++	airoha_ppe_meter_put(e);
+ 	kfree(e);
+ 
+ 	return err;
+@@ -2255,6 +2280,7 @@
+ 	ppe->eth = eth;
+ 	eth->ppe = ppe;
+ 	INIT_LIST_HEAD(&ppe->wed_block_cb_list);
++	INIT_LIST_HEAD(&ppe->meters);
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+@@ -2300,6 +2326,8 @@
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
++	debugfs_create_file("meters", 0400, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_meters_fops);
+ 
+ 	return 0;
+ 
+@@ -2336,6 +2364,7 @@
+ 		airoha_ppe_an7581_hw_deinit(eth);
+ 	}
+ 
++	airoha_ppe_meter_cleanup(ppe);
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -577,6 +577,7 @@
+ 	 */
+ 	struct airoha_gdm_dev *egress_dev;
+ 	struct list_head gc_node;
++	struct airoha_ppe_meter *meter;
+ 
+ 	/* Must be last --ends in a flexible-array member. */
+ 	struct airoha_foe_entry data;
+@@ -740,6 +741,7 @@
+ 
+ 	struct dentry *debugfs_dir;
+ 	bool hw_initialized;
++	struct list_head meters;
+ };
+ 
+ struct airoha_eth_soc_data {
