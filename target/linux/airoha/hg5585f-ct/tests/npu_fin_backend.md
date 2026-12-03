@@ -58,7 +58,17 @@ ingress GEM values. Both normal and UBSan runs passed.
 These source patches are not installed on the router. NAND retains
 mt7915 release 5 and the original 6.18.60 kernel. Its backend has no
 reason-aware callback, so a caller-only replacement would report
-`fin_supported=0` and skip recovery. No package release was bumped.
+`fin_supported=0` and skip recovery. Source package release 6 distinguishes
+the opt-in caller from installed release 5.
+
+The normal `package/kernel/mt76/compile` target also completed for release
+6, applying patch 140 and compiling/linking the mt76 modules without a
+kernel or image build. The stripped candidate mt7915 module SHA256 is
+`116259294431e13c086f9bd9d5decd1db2f874799271b38e02b02d38f1211695`.
+The module, APK and build log are in workspace evidence
+`build/npu-stall-20261202.Q3ylhm/fin-guarded-source/`. It is not installed
+on NAND. The kernel build tree retains its original PPE source/object;
+the mt76 build tree now matches the release 6 package source.
 
 Automatic BND recovery still needs a runtime test with both the backend
 and caller, an active data flow that enters FIN, and evidence that the

@@ -966,8 +966,10 @@ checks and runtime acceptance cases in [npu_fin_backend.md](npu_fin_backend.md).
 Both source patches applied with zero fuzz, reproduced the compiled source
 and passed strict checkpatch without adding signatures. Separate PPE and
 mt7915 NPU object compilation and 4045 actual C parser evaluations passed,
-including a UBSan run. Build-tree sources and objects were restored to
-their prior versions; candidate objects are in `fin-guarded-source/`.
+including a UBSan run. The kernel source/object was restored after the
+independent check. The normal mt76 package target then built release 6
+with the default-off caller; candidate objects, module, APK and build log
+are in `fin-guarded-source/`. NAND retains release 5.
 
 The router retains installed mt7915 release 5, NPU `1647724e...` and
 disabled SQM (`sqm-npu.wan.enabled=0`). No kernel, firmware image or
