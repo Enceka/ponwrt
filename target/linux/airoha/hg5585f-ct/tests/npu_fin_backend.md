@@ -158,3 +158,19 @@ PPE, receive-reason and P7 captures in `stall-NNN.*`. Another capture is
 armed after that stream transfers data again. Omitted intervals do not
 trigger alerts. Completed streaming output is also assembled into the
 usual `iperf.json`; interrupted runs keep their raw interval evidence.
+
+## Natural long connection follow-up
+
+RAM boot `03587dfc-180e-41ea-9c8b-017362392a5e` used the same counted
+backend and mt7915 r6, with `npu_fin_relearn=Y`. A 600-second IPv6 P4
+Wi-Fi-to-LAN1 transfer plus three omitted seconds measured 1538.56 Mbit/s
+and 1.00% router CPU. All 22 snapshots had eight BND entries and zero
+FIN/UNB, all four streams had zero zero-data intervals, and no live stall
+capture fired. P7 ended at IQ 2. Backend commits and FIN submissions both
+remained zero: this run exercised uninterrupted normal forwarding.
+Evidence is `fin-natural-v6-stream600/` in the workspace evidence directory.
+
+An earlier attempt in `fin-natural-v6-up900/` lost its host command sessions
+during conversation continuation after connection observation 101 and
+scheduled snapshot 21. It has no final iperf event and is explicitly marked
+interrupted; it is excluded from completed throughput measurements.
