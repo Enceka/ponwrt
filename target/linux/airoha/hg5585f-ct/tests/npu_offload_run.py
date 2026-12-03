@@ -16,6 +16,53 @@ SNAPSHOT = ('cat /proc/net/nf_flowtable_hw; cat /sys/kernel/debug/ppe/bind; '
             'devmem 0x1fb50818; devmem 0x1fb5081c')
 
 
+class LiveStreams:
+    def __init__(self, threshold):
+        self.threshold = threshold
+        self.data = dict(intervals=[])
+        self.consecutive = {}
+        self.reported = set()
+        self.pending = ''
+
+    def consume(self, text):
+        self.pending += text
+        lines = self.pending.split('\n')
+        self.pending = lines.pop()
+        alerts = []
+        for line in lines:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            value = event['data']
+            if event['event'] == 'start':
+                self.data['start'] = value
+            elif event['event'] == 'end':
+                self.data['end'] = value
+            elif event['event'] == 'error':
+                self.data['error'] = value
+            elif event['event'] == 'interval':
+                self.data['intervals'].append(value)
+                for stream in value['streams']:
+                    socket_id = stream['socket']
+                    if stream.get('omitted', value['sum'].get('omitted', False)):
+                        continue
+                    if stream['bytes']:
+                        self.consecutive[socket_id] = 0
+                        self.reported.discard(socket_id)
+                        continue
+                    self.consecutive[socket_id] = (
+                        self.consecutive.get(socket_id, 0) + stream['seconds'])
+                    if (self.consecutive[socket_id] >= self.threshold and
+                            socket_id not in self.reported):
+                        ports = {item['socket']: item['local_port']
+                                 for item in self.data['start']['connected']}
+                        alerts.append(dict(socket=socket_id, local_port=ports[socket_id],
+                                           zero_seconds=self.consecutive[socket_id],
+                                           interval_end=stream['end']))
+                        self.reported.add(socket_id)
+        return alerts
+
+
 def board(ssh, command):
     return subprocess.check_output([str(ssh), command], text=True, timeout=15)
 
@@ -55,6 +102,9 @@ def main():
     parser.add_argument('--streams', type=int, default=4)
     parser.add_argument('--seconds', type=int, default=30)
     parser.add_argument('--omit', type=int, default=3)
+    parser.add_argument('--stall-seconds', type=float,
+                        help='capture TCP/PPE evidence after a per-stream zero-data interval; '
+                             'requires iperf3 --json-stream')
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--kick-at', type=int)
     parser.add_argument('--authorize-cycle-at', type=int)
@@ -67,6 +117,8 @@ def main():
         parser.error('use at least 12 seconds and one stream')
     if args.omit < 0:
         parser.error('omit must be nonnegative')
+    if args.stall_seconds is not None and not 0 < args.stall_seconds <= args.seconds:
+        parser.error('stall threshold must be positive and within the transfer duration')
     for event_time in (args.kick_at, args.authorize_cycle_at):
         if event_time is not None and not 0 <= event_time < args.seconds:
             parser.error('event times must be within the transfer duration')
@@ -87,7 +139,13 @@ def main():
         command.extend(['-B', args.source])
     initial = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat')
     (args.output / 'initial.txt').write_text(initial)
-    output_stream = (args.output / 'iperf.json').open('w')
+    monitor = LiveStreams(args.stall_seconds) if args.stall_seconds is not None else None
+    output_path = args.output / ('iperf-stream.jsonl' if monitor else 'iperf.json')
+    if monitor:
+        command.remove('-J')
+        command.extend(['--json-stream', '--forceflush'])
+    output_stream = output_path.open('w')
+    live_reader = output_path.open() if monitor else None
     error_stream = (args.output / 'iperf.stderr').open('w')
     process = subprocess.Popen(command, stdout=output_stream, stderr=error_stream, text=True)
     started = time.monotonic()
@@ -95,8 +153,30 @@ def main():
     kicked = False
     authorization_cycled = False
     samples = []
+    stalls = []
+
+    def observe_intervals():
+        if not monitor:
+            return
+        for alert in monitor.consume(live_reader.read()):
+            alert['elapsed_seconds'] = time.monotonic() - started
+            prefix = args.output / f'stall-{len(stalls):03d}'
+            prefix.with_suffix('.json').write_text(json.dumps(alert, indent=2) + '\n')
+            tcp = subprocess.check_output(['netstat', '-anv', '-p', 'tcp'], text=True,
+                                          timeout=10)
+            prefix.with_suffix('.tcp.txt').write_text('\n'.join(
+                line for line in tcp.splitlines()
+                if f'.{args.port} ' in line and 'iperf3:' in line) + '\n')
+            evidence = board(args.ssh, SNAPSHOT + '; conntrack -L -p tcp 2>/dev/null; '
+                             'echo FIN_REBINDS; '
+                             'cat /sys/kernel/debug/ppe/test_fin_rebind 2>/dev/null || :')
+            prefix.with_suffix('.board.txt').write_text(evidence)
+            stalls.append(alert)
+            print(json.dumps(dict(stall=alert)), flush=True)
+
     try:
         while process.poll() is None:
+            observe_intervals()
             now = time.monotonic()
             if (args.authorize_cycle_at is not None and not authorization_cycled and
                     now - started >= args.authorize_cycle_at):
@@ -124,6 +204,7 @@ def main():
             if now - started > args.seconds + args.omit + 40:
                 raise RuntimeError('iperf transfer exceeded its timeout')
             time.sleep(.2)
+        observe_intervals()
     except BaseException as error:
         (args.output / 'interrupted.txt').write_text(
             f'elapsed_seconds={time.monotonic() - started:.3f}\n{type(error).__name__}: {error}\n')
@@ -138,6 +219,15 @@ def main():
                 process.wait(timeout=5)
         output_stream.close()
         error_stream.close()
+        if live_reader:
+            live_reader.close()
+    if monitor:
+        with output_path.open() as finished:
+            monitor = LiveStreams(args.stall_seconds)
+            monitor.consume(finished.read())
+        if monitor.pending.strip() or 'end' not in monitor.data:
+            raise ValueError('iperf streaming output is incomplete')
+        (args.output / 'iperf.json').write_text(json.dumps(monitor.data) + '\n')
     stdout = (args.output / 'iperf.json').read_text()
     final = board(args.ssh, 'cat /proc/sys/kernel/random/boot_id; head -1 /proc/stat; '
                   'devmem 0x1fb5016c; devmem 0x1fb50818; devmem 0x1fb5081c')
@@ -189,6 +279,7 @@ def main():
                   authorization_cycled=authorization_cycled,
                   zero_data_seconds=zero_seconds,
                   longest_zero_data_seconds=longest_zero_seconds,
+                  live_stalls=stalls,
                   stream_outages=stream_outages(data))
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2), flush=True)

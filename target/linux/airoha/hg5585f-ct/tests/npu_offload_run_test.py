@@ -4,10 +4,38 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from npu_offload_run import main, stream_outages
+import json
+
+from npu_offload_run import LiveStreams, main, stream_outages
 
 
 class StreamOutagesTest(unittest.TestCase):
+    def test_live_stall_captures_once_until_data_resumes(self):
+        monitor = LiveStreams(2)
+        start = json.dumps(dict(event='start', data=dict(connected=[
+            dict(socket=4, local_port=10000), dict(socket=6, local_port=10001)]))) + '\n'
+        self.assertEqual(monitor.consume(start[:10]), [])
+        self.assertEqual(monitor.consume(start[10:]), [])
+        alerts = []
+        for index, first_bytes in enumerate([0, 0, 0, 1, 0, 0]):
+            interval = dict(sum=dict(omitted=False), streams=[
+                dict(socket=4, bytes=first_bytes, seconds=1, end=index + 1),
+                dict(socket=6, bytes=10, seconds=1, end=index + 1)])
+            alerts.extend(monitor.consume(json.dumps(dict(event='interval', data=interval)) + '\n'))
+        self.assertEqual([alert['interval_end'] for alert in alerts], [2, 6])
+        self.assertEqual([alert['local_port'] for alert in alerts], [10000, 10000])
+        self.assertEqual(len(monitor.data['intervals']), 6)
+
+    def test_live_omitted_intervals_do_not_trigger_and_errors_are_retained(self):
+        monitor = LiveStreams(1)
+        interval = dict(sum=dict(omitted=True), streams=[
+            dict(socket=4, bytes=0, seconds=3, end=3)])
+        self.assertEqual(monitor.consume(json.dumps(dict(event='interval', data=interval)) + '\n'), [])
+        monitor.consume(json.dumps(dict(event='error', data='connection failed')) + '\n' +
+                        json.dumps(dict(event='end', data={}))+ '\n')
+        self.assertEqual(monitor.data['error'], 'connection failed')
+        self.assertEqual(monitor.data['end'], {})
+
     def test_one_stream_stops_while_another_transfers(self):
         data = dict(start=dict(connected=[dict(socket=4, local_port=10000),
                                           dict(socket=6, local_port=10001)]), intervals=[])

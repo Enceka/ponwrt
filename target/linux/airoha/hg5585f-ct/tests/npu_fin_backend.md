@@ -149,3 +149,12 @@ maximum zero-data interval later in that run. P7 remained IQ 2. The runner
 now reports per-stream outages so this case remains visible. That run's
 aggregate zero-outage value is insufficient as a stream-health criterion;
 its raw intervals and `fin-backend-v4-up2/` evidence are retained.
+
+For subsequent long runs, add `--stall-seconds 3` to `npu_offload_run.py`.
+This requires iperf3's `--json-stream` support and keeps each interval in
+`iperf-stream.jsonl` while the transfer is running. A stream that sends
+zero bytes for the threshold triggers immediate TCP socket, conntrack,
+PPE, receive-reason and P7 captures in `stall-NNN.*`. Another capture is
+armed after that stream transfers data again. Omitted intervals do not
+trigger alerts. Completed streaming output is also assembled into the
+usual `iperf.json`; interrupted runs keep their raw interval evidence.
