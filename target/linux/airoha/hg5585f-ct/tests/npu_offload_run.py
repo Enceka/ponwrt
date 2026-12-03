@@ -22,6 +22,7 @@ class LiveStreams:
         self.data = dict(intervals=[])
         self.consecutive = {}
         self.reported = set()
+        self.last_data = {}
         self.pending = ''
 
     def consume(self, text):
@@ -49,6 +50,7 @@ class LiveStreams:
                     if stream['bytes']:
                         self.consecutive[socket_id] = 0
                         self.reported.discard(socket_id)
+                        self.last_data[socket_id] = stream.copy()
                         continue
                     self.consecutive[socket_id] = (
                         self.consecutive.get(socket_id, 0) + stream['seconds'])
@@ -58,7 +60,9 @@ class LiveStreams:
                                  for item in self.data['start']['connected']}
                         alerts.append(dict(socket=socket_id, local_port=ports[socket_id],
                                            zero_seconds=self.consecutive[socket_id],
-                                           interval_end=stream['end']))
+                                           interval_end=stream['end'],
+                                           last_data_interval=self.last_data.get(socket_id),
+                                           stalled_interval=stream.copy()))
                         self.reported.add(socket_id)
         return alerts
 
@@ -90,6 +94,26 @@ def stream_outages(data):
             streams[socket_id]['longest_zero_data_seconds'] = max(
                 streams[socket_id]['longest_zero_data_seconds'], consecutive[socket_id])
     return list(streams.values())
+
+
+def stream_tcp_metrics(data):
+    results = []
+    for connection in data['start']['connected']:
+        intervals = [stream for interval in data['intervals']
+                     for stream in interval['streams']
+                     if stream['socket'] == connection['socket'] and not
+                     stream.get('omitted', interval['sum'].get('omitted', False))]
+        windows = [stream['snd_cwnd'] for stream in intervals
+                   if stream.get('snd_cwnd', -1) >= 0]
+        retransmits = [stream['retransmits'] for stream in intervals
+                       if stream.get('retransmits', -1) >= 0]
+        results.append(dict(
+            local_port=connection['local_port'],
+            retransmits=sum(retransmits) if retransmits else None,
+            min_snd_cwnd=min(windows) if windows else None,
+            zero_snd_cwnd_seconds=sum(stream['seconds'] for stream in intervals
+                                     if stream.get('snd_cwnd') == 0)))
+    return results
 
 
 def main():
@@ -280,6 +304,7 @@ def main():
                   zero_data_seconds=zero_seconds,
                   longest_zero_data_seconds=longest_zero_seconds,
                   live_stalls=stalls,
+                  stream_tcp_metrics=stream_tcp_metrics(data),
                   stream_outages=stream_outages(data))
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2), flush=True)

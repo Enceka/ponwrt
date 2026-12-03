@@ -6,7 +6,7 @@ import tempfile
 
 import json
 
-from npu_offload_run import LiveStreams, main, stream_outages
+from npu_offload_run import LiveStreams, main, stream_outages, stream_tcp_metrics
 
 
 class StreamOutagesTest(unittest.TestCase):
@@ -25,6 +25,32 @@ class StreamOutagesTest(unittest.TestCase):
         self.assertEqual([alert['interval_end'] for alert in alerts], [2, 6])
         self.assertEqual([alert['local_port'] for alert in alerts], [10000, 10000])
         self.assertEqual(len(monitor.data['intervals']), 6)
+        self.assertIsNone(alerts[0]['last_data_interval'])
+        self.assertEqual(alerts[1]['last_data_interval']['end'], 4)
+        self.assertEqual(alerts[1]['stalled_interval']['bytes'], 0)
+
+    def test_tcp_metrics_exclude_omit_and_preserve_missing_values(self):
+        data = dict(start=dict(connected=[dict(socket=4, local_port=10000),
+                                          dict(socket=6, local_port=10001)]), intervals=[])
+        for duration, window, retransmits, omitted in [
+                (3, 0, 100, True), (1, 10000, 5, False),
+                (2, 0, 0, False), (.5, 12000, 2, False)]:
+            data['intervals'].append(dict(sum=dict(omitted=omitted), streams=[
+                dict(socket=4, seconds=duration, snd_cwnd=window, retransmits=retransmits),
+                dict(socket=6, seconds=duration)]))
+        self.assertEqual(stream_tcp_metrics(data), [
+            dict(local_port=10000, retransmits=7, min_snd_cwnd=0, zero_snd_cwnd_seconds=2),
+            dict(local_port=10001, retransmits=None, min_snd_cwnd=None,
+                 zero_snd_cwnd_seconds=0)])
+
+    def test_tcp_metrics_ignore_negative_unavailable_and_stream_omit(self):
+        data = dict(start=dict(connected=[dict(socket=4, local_port=10000)]),
+                    intervals=[dict(sum=dict(omitted=False), streams=[
+                        dict(socket=4, seconds=1, snd_cwnd=-1, retransmits=-1),
+                        dict(socket=4, seconds=3, snd_cwnd=0, retransmits=20, omitted=True)])])
+        self.assertEqual(stream_tcp_metrics(data), [
+            dict(local_port=10000, retransmits=None, min_snd_cwnd=None,
+                 zero_snd_cwnd_seconds=0)])
 
     def test_live_omitted_intervals_do_not_trigger_and_errors_are_retained(self):
         monitor = LiveStreams(1)
