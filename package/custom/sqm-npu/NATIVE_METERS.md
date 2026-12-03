@@ -1,11 +1,10 @@
 # AN7581 native per-flow meter integration
 
-RAM tests now demonstrate a QDMA ingress meter selected by the PPE entry's
-`ts_id` on both IPv4 WAN upload and WED download. Two connections can share
-one aggregate bucket, and removing it restores forwarding speed on the
-existing sockets. The production per-host/application backend still needs
-the action parser and meter lifecycle integration. `sqm-npu` does not yet
-enable this backend. The aggregate WAN channel shaper and switch CPU-port
+The PPE driver now translates indexed SQM byte policers to shared QDMA
+ingress meters selected by `ts_id`. RAM validation covers IPv4 WAN upload,
+WED download, LAN1/QDMA1 download, IPv6 bridge traffic, live rate changes,
+station reconnect and SQM stop. The installed NAND kernel still uses its
+previous driver. The aggregate WAN channel shaper and switch CPU-port
 meter are implemented separately.
 
 ## Primary source
@@ -59,23 +58,20 @@ it should not be used to select the EN7581 implementation.
 ## Integration and acceptance
 
 `997-04` emits SQM `FLOW_ACTION_POLICE` with an indexed shared action,
-drop on exceed and pipe on conform. The current PPE action parser rejects
-that action. Add the policer only after its hardware selector is validated
-on one exact bound flow. Required steps are:
+drop on exceed and pipe on conform. `998-05` serializes its indirect meter
+access with existing RX-ring meter programming. `998-06` validates the
+action and allocates group0 IDs 32..126, keyed by QDMA bank and action
+index. It saves and restores all four parameters, preserves global mode
+and ticks, and quarantines failed rollback or SRAM invalidation resources.
+The allocator accepts one byte policer, requires an IPv4 HNAPT or IPv6
+five-tuple entry and rejects unsupported action semantics.
 
-1. Reserve an unused group0 meter, save its state and read back programming.
-   Encode the byte rate with 64-bit arithmetic and the EN7581 bucket unit.
-   Preserve global mode/tick settings and existing RX-ring meters.
-2. Attach its ID to an exact IPv4/IPv6 flow and compare meter-off, two
-   different rates, and meter removal. Test upload and WED download
-   separately; current WAN uses a DSA port on QDMA0, so vendor LAN/WAN
-   direction names need mapping to this board's actual path.
-3. Verify that two connections sharing one action share its aggregate cap,
-   and that an unrelated action remains independent. Then implement the
-   production action parser, allocation, reference counting, rollback and
-   deletion under the existing driver synchronization.
-4. Verify continued BND forwarding, station reconnect, flow expiry/reuse,
-   action update and removal, plus teardown while traffic is active.
+`998-07` implements replacement of installed L4 actions. It validates and
+allocates the candidate before replacing the cookie index, invalidates the
+old hardware entry and swaps learning templates under `ppe_lock`, then
+releases the old meter. Previously an existing cookie returned `EEXIST`,
+so policy changes kept the original hardware actions. Native L2 rule
+replacement remains outside this implementation.
 
 PPE queue IDs for WED currently remain zero. Meter selection and WED queue
 scheduling should be tested independently. Hardware rate policing still
@@ -196,3 +192,77 @@ were restored, the Mac was authorized on 5 GHz, P7 was IQ 2/OQ 0,
 `sqm-npu.wan.enabled=0`, and the SQM helper modules were absent. Installed
 mt7915 remained r5, SHA256 prefix `ddd8974ed978`, and NPU remained
 `1647724e5886`. Evidence: `native-meter-nand-restored.txt`.
+
+## Production action RAM validation, 2026-12-03
+
+Only `airoha_eth.o` and `airoha_ppe.o` were replaced in a relink of the
+pinned recovery kernel. Baseline relinking reproduced the original Image
+byte for byte; the complete 41,280,512-byte initramfs was retained, and the
+VM's original objects and build outputs were restored. The RAM device tree
+disabled NAND. NPU SHA256 remained `1647724e5886`; mt7915 r6 was used in RAM.
+No whole firmware build or NAND installation was performed.
+
+The first candidate established real `sqm-npu-ctl host-limit` allocation
+and shared 100M upload/download. Its live 200M update remained at 94M,
+and readding a deleted cap left existing sockets uncapped. This exposed
+the driver's existing-cookie `EEXIST` path. These failed update results
+are retained as `native-police-v4-down*` evidence.
+
+The corrected candidate includes `998-07`, Image SHA256
+`f618e4beccb0bc043f65196152d64465dd37ee190bf3f0ed10e958a82d83b795`,
+FIT SHA256 `7c1eed0d4ed159b9bc7937fdeac01cdceeff0f97370f8a57cd761de64750ff0f`.
+The following measurements used real SQM policy commands. Each selected
+pair of TCP connections shared one meter per direction; the table gives
+application throughput in Mbit/s.
+
+| Path | Setting / event | Result |
+| --- | --- | ---: |
+| WAN to Wi-Fi, IPv4 P2, same sockets | 100M | 94.05 |
+| Same transfer | update to 200M | 188.26 |
+| Same transfer | remove host cap | 937.22 |
+| Same transfer | readd 100M | 93.61 |
+| WAN to LAN1, IPv4 P2 | 100M, QDMA1 egress | 94.10 |
+| Wi-Fi to LAN1, link-local IPv6 P2 | 100M, QDMA1 egress | 92.84 |
+| LAN1 to Wi-Fi, link-local IPv6 P2 | after station reconnect, 100M | 91.46 |
+| Same IPv6 transfer | SQM stopped during traffic | 1371.33 |
+
+The 100-second IPv4 update run retained four data BND entries at all five
+scheduled snapshots, with no zero-data intervals. Settled snapshots show
+the new action generations and meter IDs, then selector 127 after removal,
+and a new 100M generation after readdition. The 90-second IPv6 download
+deauthenticated the Mac at 15 seconds and stopped SQM at 50 seconds. All
+five scheduled snapshots retained four BND entries; its per-second output
+contained no zero-data intervals. The meter list was empty after stop.
+All completed physical-path tests ended with P7 IQ 2/OQ 0.
+
+The separate 65-second IPv4 upload update run retained four BND entries
+throughout. One connection paused for 4.00 seconds while its peer continued;
+the aggregate transfer had no zero interval or eight-second stall alert.
+This remains part of the previously observed IPv4 TCP/NAT congestion issue.
+An initial global-ULA IPv6 attempt stayed on the Mac's local path and is
+excluded; the accepted IPv6 runs used interface-scoped link-local peers
+and had actual router PPE entries.
+
+The seven native allocator tests compile the production header and cover
+sharing, both banks, IPv6 field selection, conflicting profiles, all five
+programming steps with partial-write rollback, failed restoration,
+invalidation quarantine, exhaustion/reuse, foreign enabled IDs, read and
+allocation failures, and encoding bounds. They pass with UBSan. All 38
+tests in the directory pass in the Linux VM, including 4,045 FIN packet
+parser evaluations. Both driver objects compile with `-Werror`; the three
+patches and overlay header pass strict checkpatch, with missing signoff
+checks omitted according to the project's authorship policy.
+
+Workspace evidence is under `build/npu-stall-20261202.Q3ylhm/`:
+`native-police-v2-*`, `native-police-production-stages.json`,
+`police-relinked-v2/manifest.json` and `native-police-v2-final-stop.txt`.
+Pure Wi-Fi-to-Wi-Fi testing remains paused. Remaining acceptance includes
+per-application classification policies, prolonged fault observation and
+latency/AQM behavior. No new image defaults enable these experiments.
+
+Both production RAM lifecycles exited through the checked NAND restore
+path. At 13:34 CST, boot `91e58447-f3e6-4ece-ad32-f42f7c9e676d` had both
+APs restored, the Mac authorized on 5 GHz, SQM disabled, helper modules
+absent, mt7915 r5 (`ddd8974ed978`) and NPU `1647724e5886`. P7 read IQ 2/OQ 0
+and TDMA1 context/consumer both read `0x50`. The final record is
+`native-police-nand-restored.txt`.
