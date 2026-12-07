@@ -80,7 +80,7 @@ via a bounded uncached SHM lock while audit mode is active.
 +	struct airoha_npu *npu;
 +	int i;
 +
-+	if (!READ_ONCE(ppe->audit_sram_sync))
++	if (!READ_ONCE(ppe->eth->qdma[0].npu_rx16_owned))
 +		return NULL;
 +
 +	rcu_read_lock();
@@ -153,6 +153,7 @@ via a bounded uncached SHM lock while audit mode is active.
 +		return type != PPE_PKT_TYPE_BRIDGE;
 +
 +	if (type == PPE_PKT_TYPE_IPV4_HNAPT ||
++	    type == PPE_PKT_TYPE_IPV4_ROUTE_5T ||
 +	    type == PPE_PKT_TYPE_IPV4_DSLITE)
 +		return airoha_ppe_audit_port_match(e->ipv4.orig_tuple.dest_port);
 +	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
@@ -294,7 +295,7 @@ via a bounded uncached SHM lock while audit mode is active.
 +		return -ENODEV;
 +
 +	spin_lock_bh(&ppe_lock);
-+	prev = ppe->audit_dpi_mode;
++	prev = READ_ONCE(ppe->audit_dpi_mode);
 +	if (mode != AIROHA_PPE_AUDIT_DPI_OFF) {
 +		if (!ppe->audit_qsel_saved) {
 +			ppe->audit_saved_cdm1_qsel6 =
@@ -319,6 +320,12 @@ via a bounded uncached SHM lock while audit mode is active.
 +	}
 +
 +	WRITE_ONCE(ppe->audit_dpi_mode, AIROHA_PPE_AUDIT_DPI_OFF);
++	spin_unlock_bh(&ppe_lock);
++
++	if (prev != AIROHA_PPE_AUDIT_DPI_OFF)
++		airoha_ppe_clear_all_dpi(ppe);
++
++	spin_lock_bh(&ppe_lock);
 +	if (ppe->audit_qsel_saved) {
 +		airoha_fe_wr(eth, REG_CDM_CRSN_QSEL(1, CRSN_27 >> 2),
 +			     ppe->audit_saved_cdm1_qsel6);
@@ -327,10 +334,6 @@ via a bounded uncached SHM lock while audit mode is active.
 +		ppe->audit_qsel_saved = false;
 +	}
 +	spin_unlock_bh(&ppe_lock);
-+
-+	if (prev != AIROHA_PPE_AUDIT_DPI_OFF)
-+		airoha_ppe_clear_all_dpi(ppe);
-+	WRITE_ONCE(ppe->audit_sram_sync, false);
 +	return 0;
  }
  
