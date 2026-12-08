@@ -6,6 +6,8 @@ STOP=10
 CLI=/usr/sbin/airoha-npu-audit
 RULES=/var/run/airoha-npu-audit.rules
 SETTINGS=/var/run/airoha-npu-audit.settings
+OAF_DB=/etc/airoha-npu-audit/oaf.db
+OAF_CFG=/etc/airoha-npu-audit/custom_oaf.cfg
 
 load_settings() {
 	config_load airoha_npu_audit
@@ -49,7 +51,8 @@ start() {
 	generate_rules || return 1
 	"$CLI" start --dpi-mode "$dpi_mode" --port-scan "$port_scan" \
 		--fanout "$fanout" --flow-flood "$flow_flood" \
-		--max-sample-pkts "$samples" --rules "$RULES" || return 1
+		--max-sample-pkts "$samples" --rules "$RULES" \
+		--oaf-db "$OAF_DB" --oaf-cfg "$OAF_CFG" || return 1
 	printf '%s\n' "$settings" > "$SETTINGS"
 }
 
@@ -67,7 +70,8 @@ reload() {
 	if [ -r "$SETTINGS" ] && [ "$(cat "$SETTINGS")" = "$settings" ] &&
 		"$CLI" status --json | grep -q '"running":true'; then
 		generate_rules || return 1
-		"$CLI" rules-load "$RULES"
+		"$CLI" rules-load "$RULES" || return 1
+		"$CLI" oaf-load --oaf-db "$OAF_DB" --oaf-cfg "$OAF_CFG"
 	else
 		start
 	fi

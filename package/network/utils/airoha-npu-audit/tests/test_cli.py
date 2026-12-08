@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import zlib
 
 
 def main():
@@ -19,7 +20,8 @@ def main():
         binary = root / 'cli'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Os', '-Wall', '-Wextra', '-Werror',
                         f'-DDEBUGFS_ROOT="{root}"', f'-DAUDIT_LOCK="{root}/lock"',
-                        f'-I{abi}', str(package / 'src/airoha-npu-audit.c'), '-o', str(binary)], check=True)
+                        f'-I{abi}', str(package / 'src/airoha-npu-audit.c'), str(package / 'src/oaf.c'),
+                        '-o', str(binary)], check=True)
 
         def run(*args, success=True):
             result = subprocess.run([str(binary), *args], capture_output=True, text=True)
@@ -27,8 +29,8 @@ def main():
             return result.stdout
 
         assert json.loads(run('status', '--json')) == {'available': False, 'running': False}
-        memory = bytearray(0x58340)
-        struct.pack_into('<16I', memory, 0, 0x4e505541, 2, 0, 8, 20, 30, 128, 5000,
+        memory = bytearray(0x100000)
+        struct.pack_into('<16I', memory, 0, 0x4e505541, 3, 0, 8, 20, 30, 128, 5000,
                          2, 2, 10, 20, 30, 40, 0, 0)
         struct.pack_into('<16I', memory, 0x100, 2, 0, 512, 0, 1, 0, 128, 0, 1, 64, 0, 1, 0, 128, 0, 0)
         struct.pack_into('<12I', memory, 0x200, 0xc0a80578, 22, 22, 22, 1, 10, 0, 1, 0, 0, 0, 0)
@@ -90,10 +92,65 @@ def main():
         cleared = (aux / 'shm').read_bytes()
         assert struct.unpack_from('<II', cleared, 0x4f010) == (4, 0)
         assert cleared[0x50000:0x51e00] == bytes(7680)
+        test_oaf(root, aux / 'shm', run)
         for args in [('snapshot', '--limit', '513'), ('start', '--dpi-mode', '3'),
                      ('start', '--port-scan', '256'), ('stop', '--json')]:
             run(*args, success=False)
         print('PASS: absent interface, JSON escaping/IPv6/rings/risk, rule encoding/generations/validation, options')
+
+
+def test_oaf(root, shm, run):
+    cfg, overlay, db, invalid = (root / path for path in ('custom.cfg', 'overlay.cfg', 'oaf.db', 'bad.db'))
+    cfg.write_bytes(('#class 游戏 @game\r\n'
+                     '7 示例:[tcp;;;a.test;;][tcp;;100-200;;;00:33|0f:ff][] @tag\r\n'
+                     '7 示例:[tcp;;;a.test;;][udp;;200;;;10:ff][tcp;;;;/path;]\r\n').encode())
+    result = json.loads(run('compile-db', str(cfg), str(db)))
+    assert (result['cats'], result['apps'], result['rules'], result['skipped_rules']) == (1, 1, 3, 2)
+    image = db.read_bytes()
+    assert image[:4] == b'OAFD' and result['bytes'] == len(image)
+    assert result['crc32'] == zlib.crc32(image[64:])
+    overlay.write_text('#class 游戏\n7 示例:[tcp;;;a.test;;][tcp;;;*.b.test;;]\n'
+                       '#class 其他\n8 新应用:[udp;100;200-201;;;]\n')
+    loaded = json.loads(run('oaf-load', '--db', str(db), '--cfg', str(overlay)))
+    assert (loaded['cats'], loaded['apps'], loaded['rules'], loaded['gen']) == (2, 2, 5, 2)
+    assert loaded['has_db'] and loaded['has_cfg']
+    with shm.open('r+b') as file:
+        file.seek(0xC0000)
+        file.write(struct.pack('<IHHIHH', 1, 0, 0, 1, 1, 1))
+        file.seek(0xC2000)
+        file.write(struct.pack('<4I', 1, 1, 2, 2))
+        file.write(struct.pack('<I', 1))
+        file.seek(0xC2090)
+        file.write(struct.pack('<I', 1200))
+        file.seek(0xC2190)
+        file.write(struct.pack('<HHIII', 0, 0, 1, 1200, 0))
+        file.seek(0xC2590)
+        file.write(struct.pack('<IHHIIIHHII', 0xc0a80578, 0, 0, 1, 1200, 0xc0a80578, 65535, 65535, 1, 30))
+    data = json.loads(run('snapshot'))
+    assert data['events'][0]['app_id'] == 0
+    assert data['events'][1]['app_name'] == '示例' and data['events'][1]['cat_name'] == '游戏'
+    assert data['categories'][0]['bytes'] == 1200 and data['top_apps'][0]['name'] == '示例'
+    assert data['sankey_edges'][0]['app_id'] == 7 and data['sankey_edges'][1]['app_idx'] == 65535
+    original = shm.read_bytes()
+    bad_bounds = bytearray(image)
+    struct.pack_into('<I', bad_bounds, 48, 0xffffffff)
+    bad_index = bytearray(image)
+    struct.pack_into('<H', bad_index, 64 + 40 + 48, 1024)
+    struct.pack_into('<I', bad_index, 12, zlib.crc32(bad_index[64:]))
+    for bad in (image[:24], image[:-1] + bytes([image[-1] ^ 1]), bad_bounds, bad_index):
+        invalid.write_bytes(bad)
+        run('oaf-load', '--db', str(invalid), '--cfg', str(overlay), success=False)
+        assert shm.read_bytes() == original
+    cfg.write_text('broken config\n')
+    run('compile-db', str(cfg), str(db), success=False)
+    assert db.read_bytes() == image
+    assert json.loads(run('oaf-clear'))['gen'] == 4
+    stale = json.loads(run('snapshot'))
+    assert not stale['oaf']['loaded'] and not stale['sankey_edges'] and stale['events'][1]['app_id'] == 0
+    cfg.write_text('')
+    empty = json.loads(run('oaf-load', '--db', str(root / 'missing.db'), '--cfg', str(cfg)))
+    assert empty == dict(ok=True, has_db=False, has_cfg=False, cats=0, apps=0, rules=0, bytes=64, gen=6)
+    print('PASS: OAF CRLF, continuation, overlay/dedup, CRC/bounds, UTF-8, stale generations and empty imports')
 
 
 if __name__ == '__main__':
