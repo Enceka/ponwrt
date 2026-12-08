@@ -204,7 +204,7 @@ define Device/fiberhome_hg5585f-ct
   DEVICE_MODEL := HG5585F
   DEVICE_VARIANT := CT
   DEVICE_DTS := an7581-fiberhome-hg5585f-ct
-  DEVICE_PACKAGES += kmod-phy-maxlinear
+  DEVICE_PACKAGES += kmod-phy-maxlinear airoha-npu-audit
   SUPPORTED_DEVICES += fiberhome,hg5585f-ct-usb-sfp
   $(call Device/fiberhome_hg5585f-images)
 endef

@@ -1,0 +1,74 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+
+CLI=/usr/sbin/airoha-npu-audit
+RULES=/var/run/airoha-npu-audit.rules
+SETTINGS=/var/run/airoha-npu-audit.settings
+
+load_settings() {
+	config_load airoha_npu_audit
+	config_get_bool enabled global enabled 0
+	config_get dpi_mode global dpi_mode 1
+	config_get port_scan global port_scan_thresh 20
+	config_get fanout global fanout_thresh 30
+	config_get flow_flood global flow_flood_thresh 128
+	config_get samples global max_sample_pkts 8
+	settings="$dpi_mode $port_scan $fanout $flow_flood $samples"
+}
+
+append_rule() {
+	local section="$1" rule_enabled type severity value
+	config_get_bool rule_enabled "$section" enabled 0
+	[ "$rule_enabled" = 1 ] || return 0
+	config_get type "$section" type
+	config_get severity "$section" severity med
+	config_get value "$section" value
+	case "$type" in suffix|exact|ip|port) ;; *) rule_error=1; return ;; esac
+	case "$severity" in low|med|high|1|2|3) ;; *) rule_error=1; return ;; esac
+	case "$value" in ''|*[![:graph:]]*|*'#'*) rule_error=1; return ;; esac
+	printf '%s %s %s\n' "$type" "$severity" "$value" >> "$rules_tmp" || rule_error=1
+}
+
+generate_rules() {
+	local rules_tmp rule_error=0
+	umask 077
+	rules_tmp=$(mktemp "${RULES}.XXXXXX") || return 1
+	config_foreach append_rule rule
+	if [ "$rule_error" != 0 ]; then
+		rm -f "$rules_tmp"
+		return 1
+	fi
+	mv -f "$rules_tmp" "$RULES"
+}
+
+start() {
+	load_settings
+	[ "$enabled" = 1 ] || return 0
+	generate_rules || return 1
+	"$CLI" start --dpi-mode "$dpi_mode" --port-scan "$port_scan" \
+		--fanout "$fanout" --flow-flood "$flow_flood" \
+		--max-sample-pkts "$samples" --rules "$RULES" || return 1
+	printf '%s\n' "$settings" > "$SETTINGS"
+}
+
+stop() {
+	"$CLI" stop || return 1
+	rm -f "$SETTINGS"
+}
+
+reload() {
+	load_settings
+	if [ "$enabled" != 1 ]; then
+		stop
+		return $?
+	fi
+	if [ -r "$SETTINGS" ] && [ "$(cat "$SETTINGS")" = "$settings" ] &&
+		"$CLI" status --json | grep -q '"running":true'; then
+		generate_rules || return 1
+		"$CLI" rules-load "$RULES"
+	else
+		start
+	fi
+}
