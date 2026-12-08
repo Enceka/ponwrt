@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 NPU_AUDIT_MAGIC = 0x4E505541
+NPU_AUDIT_ABI_VERSION = 3
 
 OFF_HDR = 0x00000
 OFF_LOCK = 0x00040
@@ -23,6 +24,9 @@ OFF_CORE6 = 0x4F000
 OFF_RULES = 0x50000
 OFF_RULE_HITS = 0x54000
 OFF_RISK = 0x58000
+OFF_OAF_DB = 0x60000
+OFF_EVENT_CLASS = 0xC0000
+OFF_OAF_TELEM = 0xC2000
 
 MAX_CLIENTS = 64
 ALERT_CAP = 128
@@ -36,7 +40,8 @@ STATS_FMT = '<24I4I4I4I4I4I'
 RINGS_FMT = '<16I'
 CLIENT_FMT = '<12I'
 ALERT_FMT = '<10I6I'
-L7_FMT = '<IIHHBBBBHBBI4I4IHHHH96s'
+L7_FMT_V2 = '<IIHHBBBBHBBI4I4IHHHH96s'
+L7_FMT = '<IIHHBBBBHBBI4I4IHHHH80s16s'
 CORE6_FMT = '<16I'
 RULE_FMT = '<4I4I88s'
 RULE_HIT_FMT = '<8I80s'
@@ -138,8 +143,8 @@ def load_rules(tgt, path):
     entries = json.loads(path.read_text())
     table = encode_rules(entries)
     current = decode_shm(tgt.read_shm())
-    if current['hdr']['magic'] != NPU_AUDIT_MAGIC or current['hdr']['version'] != 2:
-        raise ValueError('Rule loading requires a running ABI v2 auditor')
+    if current['hdr']['magic'] != NPU_AUDIT_MAGIC or current['hdr']['version'] not in (2, NPU_AUDIT_ABI_VERSION):
+        raise ValueError('Rule loading requires a running ABI v2/v3 auditor')
     generation = (current['core6']['rules_gen'] + 1) | 1
     tgt.write_shm(OFF_CORE6 + 16, struct.pack('<II', generation & 0xffffffff, 0))
     tgt.write_shm(OFF_RULES, table)
@@ -263,11 +268,15 @@ def decode_shm(buf):
         lw = rings['l7_write_idx']
         start_l = max(0, lw - L7_CAP)
         for idx in range(start_l, lw):
-            ef = struct.unpack_from(L7_FMT, buf, OFF_L7 + (idx % L7_CAP) * 160)
-            if ef[0] == 0:
+            abi_v3 = hdr['version'] == NPU_AUDIT_ABI_VERSION
+            ef = struct.unpack_from(L7_FMT if abi_v3 else L7_FMT_V2, buf, OFF_L7 + (idx % L7_CAP) * 160)
+            if ef[0] != idx + 1:
                 continue
             ip_ver = ef[9]
-            host_len = min(ef[23], 95)
+            host_len = min(ef[23], len(ef[24]))
+            payload_len = (ef[11] >> 8) & 31 if abi_v3 else 0
+            if payload_len > 16:
+                payload_len = 0
             host = ef[24][:host_len].split(b'\x00', 1)[0].decode('ascii', 'replace')
             events.append(
                 {
@@ -289,6 +298,8 @@ def decode_shm(buf):
                     'dst_port': ef[21],
                     'aux': ef[22],
                     'host': host,
+                    'payload_head_len': payload_len,
+                    'payload_head': ef[25][:payload_len].hex() if abi_v3 else '',
                 }
             )
 

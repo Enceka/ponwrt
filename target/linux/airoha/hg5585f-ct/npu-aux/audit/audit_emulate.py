@@ -9,9 +9,10 @@ from pathlib import Path
 from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV32, UC_HOOK_CODE, UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 from unicorn.riscv_const import UC_RISCV_REG_A0, UC_RISCV_REG_A1, UC_RISCV_REG_A2, UC_RISCV_REG_PC, UC_RISCV_REG_RA, UC_RISCV_REG_SP, UC_RISCV_REG_X0
 
-from npu_audit_cli import (decode_shm, encode_rules, NPU_AUDIT_MAGIC, OFF_CORE6,
+from npu_audit_cli import (decode_shm, encode_rules, NPU_AUDIT_MAGIC, NPU_AUDIT_ABI_VERSION, OFF_CORE6,
                            OFF_RINGS, OFF_CLIENTS, OFF_L7, OFF_ALERTS, OFF_LOCK,
-                           OFF_RULES, OFF_RULE_HITS, OFF_RISK, L7_FMT)
+                           OFF_RULES, OFF_RULE_HITS, OFF_RISK, OFF_OAF_DB,
+                           OFF_OAF_TELEM, OFF_EVENT_CLASS, L7_FMT)
 
 
 def build_tls_packet(sni=b'tls.example.com'):
@@ -34,7 +35,7 @@ def build_rfc_quic_packet():
     return b'\0' * 12 + b'\x08\x00' + ip + udp
 
 
-def emulate_core5(binary_path, quic=False):
+def emulate_core5(binary_path, quic=False, upgrade=False):
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     for base, size in [
         (0x84400000, 0x40000),
@@ -58,7 +59,7 @@ def emulate_core5(binary_path, quic=False):
     wr32(0x1FB54E00, 0x84620000)
     wr32(0x1FB54E04, (32 << 16) | 256)
     wr32(0x1FB54E08, 255)
-    wr32(0x1FB54E0C, 1)
+    wr32(0x1FB54E0C, 2 if upgrade else 1)
     # Setup PPE1 TB_BASE (foe_dma = 0x9A300000, TB_BASE = 0x9A440000)
     wr32(0x1FB50E20, 0x9A440000)
 
@@ -72,13 +73,21 @@ def emulate_core5(binary_path, quic=False):
 
     # Inject completed TLS ClientHello packet at desc[0]
     pkt = build_rfc_quic_packet() if quic else build_tls_packet(b'audit.test.local')
-    mu.mem_write(0x44628000, pkt)
-    desc0 = struct.pack('<8I', 0, 0x80000000 | len(pkt), 0x84628000, 1, 0, (24 << 21) | (0x1B << 16) | 0x100, 0, 0)
-    mu.mem_write(0x44620000, desc0)
+    packets = [pkt]
+    if upgrade:
+        sample = bytearray(pkt[:54])
+        sample[16:18] = (44).to_bytes(2, 'big')
+        packets.insert(0, bytes(sample) + b'\x33\x66\x00\x0a')
+    for index, packet in enumerate(packets):
+        address = 0x84628000 + index * 2048
+        mu.mem_write(address - 0x40000000, packet)
+        descriptor = struct.pack('<8I', 0, 0x80000000 | len(packet), address, index + 1, 0,
+                                 (24 << 21) | (0x1B << 16) | 0x100, 0, 0)
+        mu.mem_write(0x44620000 + index * 32, descriptor)
 
     pending_ctrl = [None]
     def on_write(_uc, _access, addr, _size, val, _data):
-        if addr == 0x44520000 + OFF_RINGS and val == 1:
+        if addr == 0x44520000 + OFF_RINGS and val == len(packets):
             wr32(0x44401040 + 20, 2)
         if addr == 0x1FB50F1C:
             if (val & 3) == 1:
@@ -117,18 +126,24 @@ def emulate_core5(binary_path, quic=False):
     shm = bytes(mu.mem_read(0x44520000, 0x58400))
     d = decode_shm(shm)
     assert d['hdr']['magic'] == NPU_AUDIT_MAGIC
-    assert d['stats']['rx16_crsn_dpi'] == 1
+    assert d['stats']['rx16_crsn_dpi'] == len(packets)
     assert d['stats']['l7_quic' if quic else 'l7_tls'] == 1
     assert d['stats']['dpi_clears_sram'] == 1
     assert (foe_sram[10] & 0x80) == 0
-    assert d['events'][0]['host'] == ('example.com' if quic else 'audit.test.local')
+    event = d['events'][-1]
+    assert event['host'] == ('example.com' if quic else 'audit.test.local')
     if quic:
-        assert d['events'][0]['l7'] == 'QUIC_SNI' and d['events'][0]['flags'] == 1
-    assert rd32(0x1FB54E08) == 0  # RX_CPU_IDX advanced 255 -> 0
-    print('Unicorn Core 5 PASS:', d['events'][0], 'stack bytes=', 0x84414000 - minimum_sp[0])
+        assert event['l7'] == 'QUIC_SNI' and event['flags'] & 1
+    if upgrade:
+        assert d['events'][0]['l7'] == 'SAMPLE' and event['l7'] == 'TLS_SNI'
+        assert d['events'][0]['payload_head'] == '3366000a' and not d['events'][0]['dpi_cleared']
+    assert event['payload_head_len'] == 16
+    assert rd32(0x1FB54E08) == len(packets) - 1
+    print('Unicorn Core 5 PASS:', 'sample then upgrade' if upgrade else event,
+          'stack bytes=', 0x84414000 - minimum_sp[0])
 
 
-def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False):
+def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False, hot_reload=False):
     machine = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     machine.mem_map(0x84400000, 0x40000)
     machine.mem_map(0x44400000, 0x200000)
@@ -154,7 +169,7 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False)
     def read32(address):
         return struct.unpack('<I', machine.mem_read(address, 4))[0]
     write32(base, 0 if missing_header else NPU_AUDIT_MAGIC)
-    write32(base + 4, 2)
+    write32(base + 4, NPU_AUDIT_ABI_VERSION)
     lock = bytes.fromhex('123456789abcdef00123456789abcdef')
     machine.mem_write(base + OFF_LOCK, lock)
     write32(base + OFF_RINGS + 32, 1)
@@ -168,8 +183,15 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False)
     start = producer - 512 if overrun else 0
     event = struct.pack(L7_FMT, start + 1, 17, 0, 1, 0, 0, 17, 6, 1200, 4, 1, 1,
                         0xC0A80578, 0, 0, 0, 0x01010101, 0, 0, 0, 54321, 443, 1,
-                        len(b'api.example.com'), b'api.example.com')
+                        len(b'api.example.com'), b'api.example.com', b'')
     machine.mem_write(base + OFF_L7 + (start % 512) * 160, event)
+    pattern = b'example.com'
+    rule = struct.pack('<HBB4HIHBB8B', 0, 6, 1, 0, 0, 0, 0, 0, len(pattern), 0, 0, *([0] * 8))
+    image = (struct.pack('<16I', 0x4446414f, 1, 0, 0, 180 + len(pattern), 2, 1, 1, 1,
+                         64, 104, 152, 180, len(pattern), 2, 0) + bytes(40 + 48) + rule + pattern)
+    machine.mem_write(base + OFF_OAF_DB, image)
+    if hot_reload:
+        write32(base + OFF_OAF_DB + 20, 1)
     write32(base + OFF_RINGS, producer)
     alert_producer = 131 if overrun else 1
     alert_start = alert_producer - 128 if overrun else 0
@@ -181,6 +203,9 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False)
         (base + OFF_RINGS + 44, base + OFF_RINGS + 64),
         (base + OFF_RULE_HITS, base + OFF_RULE_HITS + 128 * 112),
         (base + OFF_RISK, base + OFF_RISK + 832),
+        (base + OFF_EVENT_CLASS, base + OFF_EVENT_CLASS + 512 * 8),
+        (base + OFF_OAF_TELEM, base + OFF_OAF_TELEM + 3476),
+        (base + 0xC3000, base + 0xC6000),
         (base + OFF_RULES + 24, base + OFF_RULES + 28),
         (base + OFF_RULES + 144, base + OFF_RULES + 148),
         (stack_top - 0x4000, stack_top),
@@ -190,6 +215,22 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False)
     def on_block(_machine, _address, _size, _data):
         if (read32(base + OFF_CORE6 + 28) == alert_producer and
                 (not decay or read32(base + OFF_CORE6 + 4) >= 2100)):
+            if hot_reload:
+                generation = read32(base + OFF_OAF_DB + 20)
+                event_seq = read32(base + OFF_EVENT_CLASS)
+                counters = struct.unpack('<4I', machine.mem_read(base + OFF_OAF_TELEM, 16))
+                seq = read32(base + OFF_OAF_TELEM + 3472)
+                if generation == 1:
+                    assert event_seq == 0 and counters == (0, 0, 0, 0)
+                    write32(base + OFF_OAF_DB + 20, 2)
+                    return
+                if generation == 2:
+                    if not seq & 1 and event_seq == 1 and counters == (1, 0, 2, 1):
+                        empty = struct.pack('<16I', 0x4446414f, 1, 0, 0, 64, 4, 0, 0, 0, 64, 64, 64, 64, 0, 0, 0)
+                        machine.mem_write(base + OFF_OAF_DB, empty)
+                    return
+                if seq & 1 or event_seq or counters != (0, 0, 4, 0):
+                    return
             write32(slot + 20, 2)
     machine.hook_add(UC_HOOK_MEM_WRITE, on_write)
     machine.hook_add(UC_HOOK_BLOCK, on_block)
@@ -215,12 +256,17 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False)
         assert decoded['risk']['port_scan'][0] == 1
         assert decoded['core6']['l7_cursor'] == producer
         assert decoded['core6']['alert_cursor'] == alert_producer
+        expected_class = (0, 65535, 65535) if hot_reload else (start + 1, 0, 0)
+        expected_telem = (0, 0, 4, 0) if hot_reload else (1, 0, 2, 1)
+        assert struct.unpack('<IHH', machine.mem_read(base + OFF_EVENT_CLASS + (start % 512) * 8, 8)) == expected_class
+        assert struct.unpack('<4I', machine.mem_read(base + OFF_OAF_TELEM, 16)) == expected_telem
         if decay:
             assert decoded['core6']['core6_heartbeat'] >= 2100
             assert decoded['hdr']['core5_heartbeat'] == 0
     print('Unicorn Core 6 PASS:', 'missing header' if missing_header else
           ('independent clock/decay across cycle wrap' if decay else
-           ('overrun recovery' if overrun else 'rules/hits/risk/lock isolation')))
+           ('overrun recovery' if overrun else
+            ('odd-generation deferral and hot clear' if hot_reload else 'rules/hits/risk/lock isolation'))))
 
 
 if __name__ == '__main__':
@@ -229,7 +275,9 @@ if __name__ == '__main__':
     binary = ap.parse_args().binary
     emulate_core5(binary)
     emulate_core5(binary, quic=True)
+    emulate_core5(binary, upgrade=True)
     emulate_core6(binary)
     emulate_core6(binary, overrun=True)
     emulate_core6(binary, missing_header=True)
     emulate_core6(binary, decay=True)
+    emulate_core6(binary, hot_reload=True)

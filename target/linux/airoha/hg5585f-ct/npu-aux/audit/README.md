@@ -2,7 +2,7 @@
 
 Unified RV32IMC bare-metal traffic behavior auditor running on idle NPU cores
 4, 5 and 6 (`exp/npu-idle-cores`) with zero ARM64 CPU packet inspection.
-ABI v2 keeps the original header at 64 bytes and adds dedicated Core 6 regions.
+ABI v3 retains the original 64-byte header and adds external OAF classification on Core 6.
 
 ## Architecture
 
@@ -58,7 +58,7 @@ malformed or incomplete Initial packets retain QUIC_INIT labels (`quic-v1`,
 `quic-v2`, `quic-draft`). Successfully parsed names receive QUIC_SNI and
 `NPU_AUDIT_L7_FLAG_SNI_DECRYPTED`.
 
-## ABI v2 SHM Layout
+## ABI v3 SHM Layout
 
 All offsets are relative to physical `0x84520000` / uncached `0x44520000`.
 The ABI header asserts every structure size and adjacent region boundary.
@@ -80,6 +80,26 @@ The ABI header asserts every structure size and adjacent region boundary.
 | `0x50000` | 7680 | 64 watchlist rules, 120 bytes each |
 | `0x54000` | 14336 | 128 rule hits, 112 bytes each |
 | `0x58000` | 832 | Risk: 64 byte scores, four arrays of 64 uint16 counters, 64 uint32 decay timestamps |
+| `0x60000` | 393216 | External OAFD database (Linux publishes odd/even generations) |
+| `0xC0000` | 4096 | 512 event classification records (Core 6) |
+| `0xC2000` | 3476 | Category, top app and client/app Sankey counters (Core 6) |
+| `0xC3000` | 12288 | Full per-app counters for top-app ranking (Core 6) |
+| `0xD0000` | 67584 | 512 bounded plaintext HTTP targets (Core 5) |
+
+The L7 event stride is still 160 bytes: `host[80]` is followed by a 16-byte
+payload prefix with its length in `flags[12:8]`. Core 5 can publish a SAMPLE
+and later a hostname event for the same flow. The HTTP target uses the same
+ring slot and publication sequence as the corresponding HTTP event.
+
+OAFD v1 stores its 64-byte header, categories, apps, 28-byte rules and
+string pool consecutively. Pattern offsets are relative to the string pool;
+HTTP URL rules append the case-sensitive request-target substring directly
+after the optional host pattern. Hostnames prefer exact matches, then the
+longest dotted suffix, then wildcard matches. An HTTP rule that also checks
+the request target outranks its host-only equivalent. Host-only TCP selectors
+also apply to decrypted QUIC SNI. Core 6 retries an interrupted match after a
+generation change and clears old labels and telemetry before using new app
+indices. The rule database and watchlist are never embedded in the image.
 
 Rule fields are eight uint32 words (`enabled`, `type`, `severity`, `port`,
 `ip`, `mask`, `match_count`, `reserved`) followed by an 88-byte domain.

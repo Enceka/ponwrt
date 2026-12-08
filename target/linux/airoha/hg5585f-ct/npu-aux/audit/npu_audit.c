@@ -51,15 +51,18 @@ struct parsed_pkt {
 	uint8_t ip_ver;
 	uint8_t proto_l4;
 	uint8_t l7_type;
-	uint8_t pad;
+	uint8_t payload_head_len;
 	uint32_t src_ip[4];
 	uint32_t dst_ip[4];
 	uint16_t src_port;
 	uint16_t dst_port;
 	uint16_t aux_u16;
 	uint16_t host_len;
+	uint16_t target_off;
+	uint16_t target_len;
 	uint32_t flags;
-	char host[96];
+	char host[80];
+	uint8_t payload_head[16];
 };
 
 #ifndef NPU_AUDIT_HOST_TEST
@@ -574,7 +577,8 @@ static uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
 }
 
 static uint16_t parse_http_host(const volatile uint8_t *p, uint32_t len,
-				char *out, uint32_t cap)
+				char *out, uint32_t cap, uint16_t *target_off,
+				uint16_t *target_len)
 {
 	uint32_t w0;
 
@@ -588,6 +592,17 @@ static uint16_t parse_http_host(const volatile uint8_t *p, uint32_t len,
 		return 0;
 
 	uint32_t scan_lim = len > 512 ? 512 : len;
+	uint32_t target = 0, end = 0;
+	while (target < scan_lim && p[target] > ' ') target++;
+	if (target < scan_lim && p[target] == ' ') {
+		end = ++target;
+		while (end < scan_lim && p[end] > ' ') end++;
+		if (end < scan_lim && p[end] == ' ' && end + 6U < scan_lim &&
+		    rd_be32(p + end + 1U) == 0x48545450U && p[end + 5U] == '/' && end > target) {
+			*target_off = (uint16_t)target;
+			*target_len = (uint16_t)(end - target > NPU_AUDIT_HTTP_TARGET_MAX ? NPU_AUDIT_HTTP_TARGET_MAX : end - target);
+		}
+	}
 	for (uint32_t i = 4; i + 7 < scan_lim; i++) {
 		if (p[i] == 0x0a &&
 		    ascii_lower(p[i + 1]) == 'h' &&
@@ -657,6 +672,16 @@ static uint16_t parse_dns_qname(const volatile uint8_t *p, uint32_t len,
 
 /* ---------- L2/L3/L4 + L7 Packet Decoder ---------- */
 
+static void capture_payload_head(struct parsed_pkt *out, const volatile uint8_t *payload,
+				 uint32_t length)
+{
+	if (length > sizeof(out->payload_head))
+		length = sizeof(out->payload_head);
+	out->payload_head_len = (uint8_t)length;
+	for (uint32_t index = 0; index < length; index++)
+		out->payload_head[index] = payload[index];
+}
+
 static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 			struct parsed_pkt *out)
 {
@@ -670,7 +695,9 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 	out->dst_port = 0;
 	out->aux_u16 = 0;
 	out->host_len = 0;
+	out->target_len = 0;
 	out->flags = 0;
+	out->payload_head_len = 0;
 	out->host[0] = 0;
 	for (uint32_t i = 0; i < 4; i++) {
 		out->src_ip[i] = 0;
@@ -734,6 +761,8 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 		out->proto_l4 = pkt[off + 9];
 		out->src_ip[0] = rd_be32(pkt + off + 12);
 		out->dst_ip[0] = rd_be32(pkt + off + 16);
+		if (rd_be16(pkt + off + 6) & 0x1fffU)
+			return 1;
 		l4_off = off + ihl;
 	} else if (etype == 0x86dd) {
 		if (off + 40 > len)
@@ -766,18 +795,21 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 		app_off = l4_off + doff;
 		app_len = l3_end - app_off;
 		if (app_len > 0) {
-				uint16_t n = parse_tls_sni(pkt + app_off, app_len,
+			capture_payload_head(out, pkt + app_off, app_len);
+			uint16_t n = parse_tls_sni(pkt + app_off, app_len,
 						   out->host, sizeof(out->host));
 			if (n > 0) {
 				out->l7_type = NPU_AUDIT_L7_TLS_SNI;
 				out->host_len = n;
 				return 1;
 			}
+			uint16_t target_off = 0;
 			n = parse_http_host(pkt + app_off, app_len,
-					    out->host, sizeof(out->host));
-			if (n > 0) {
+					    out->host, sizeof(out->host), &target_off, &out->target_len);
+			if (n > 0 || out->target_len) {
 				out->l7_type = NPU_AUDIT_L7_HTTP_HOST;
 				out->host_len = n;
+				out->target_off = (uint16_t)(app_off + target_off);
 				return 1;
 			}
 		}
@@ -793,6 +825,7 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 			app_len = l3_end - (l4_off + 8);
 		app_off = l4_off + 8;
 		if (app_len > 0) {
+			capture_payload_head(out, pkt + app_off, app_len);
 			if (out->dst_port == 53 || out->src_port == 53) {
 				uint16_t qtype = 0;
 				uint16_t n = parse_dns_qname(pkt + app_off, app_len,
@@ -967,7 +1000,8 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 			  volatile struct npu_audit_l7_event *ev_ring,
 			  uint32_t ts_ms, uint16_t qdma_id, uint16_t foe_hash,
 			  uint8_t crsn, uint8_t sport, uint16_t pkt_len,
-			  uint8_t dpi_cleared, const struct parsed_pkt *pkt)
+			  uint8_t dpi_cleared, const struct parsed_pkt *pkt,
+			  const volatile uint8_t *buffer)
 {
 	uint32_t widx = rings->l7_write_idx;
 	uint32_t slot_idx = widx % NPU_AUDIT_L7_CAP;
@@ -988,7 +1022,7 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	ev->pkt_len = pkt_len;
 	ev->ip_ver = pkt->ip_ver;
 	ev->dpi_cleared = dpi_cleared;
-	ev->flags = pkt->flags;
+	ev->flags = pkt->flags | ((uint32_t)pkt->payload_head_len << NPU_AUDIT_L7_FLAG_PLEN_SHIFT);
 	for (uint32_t i = 0; i < 4; i++) {
 		ev->src_ip[i] = pkt->src_ip[i];
 		ev->dst_ip[i] = pkt->dst_ip[i];
@@ -997,9 +1031,19 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	ev->dst_port = pkt->dst_port;
 	ev->aux_u16 = pkt->aux_u16;
 	ev->host_len = pkt->host_len;
-	for (uint32_t i = 0; i < 96; i++)
-		ev->host[i] = pkt->host[i];
+	for (uint32_t i = 0; i < sizeof(ev->host); i++)
+		ev->host[i] = i < pkt->host_len ? pkt->host[i] : 0;
+	for (uint32_t i = 0; i < sizeof(ev->payload_head); i++)
+		ev->payload_head[i] = i < pkt->payload_head_len ? pkt->payload_head[i] : 0;
+	if (pkt->l7_type == NPU_AUDIT_L7_HTTP_HOST) {
+		volatile struct npu_audit_http_target *targets = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_HTTP_TARGETS);
+		volatile struct npu_audit_http_target *target = &targets[slot_idx];
+		target->len = pkt->target_len;
+		for (uint32_t index = 0; index < pkt->target_len; index++)
+			target->text[index] = (char)buffer[pkt->target_off + index];
+	}
 
+	mem_fence();
 	ev->seq = widx + 1U;
 	mem_fence();
 	rings->l7_write_idx = widx + 1U;
@@ -1067,9 +1111,9 @@ static uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
 				state = foe_pkt_cnt[foe_hash];
 			}
 
-			uint8_t cnt = state & 0x7fU;
-			uint8_t emitted = state & 0x80U;
-			if (cnt < 0x7fU)
+			uint8_t cnt = state & NPU_AUDIT_MAX_SAMPLE_PKTS;
+			uint8_t emitted = state & 0xc0U;
+			if (cnt < NPU_AUDIT_MAX_SAMPLE_PKTS)
 				cnt++;
 
 			uint8_t cleared = 0;
@@ -1090,25 +1134,20 @@ static uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
 				else if (pkt.l7_type == NPU_AUDIT_L7_QUIC_INIT ||
 					 pkt.l7_type == NPU_AUDIT_L7_QUIC_SNI)
 					stats->l7_quic++;
-				if (!emitted) {
+				if (!(emitted & 0x80U)) {
 					emit_l7_event(rings, ev_ring, ts_ms, qdma_id,
 						      foe_hash, crsn, sport,
-						      (uint16_t)pkt_len, cleared, &pkt);
-					emitted = 0x80U;
+							      (uint16_t)pkt_len, cleared, &pkt, buf);
+					emitted |= 0x80U;
 				}
 			} else {
 				stats->l7_other++;
-				if (parsed && !emitted && cnt == 1U &&
-				    (pkt.dst_port == 53 || pkt.dst_port == 80 ||
-				     pkt.dst_port == 443 || pkt.dst_port == 8080 ||
-				     pkt.dst_port == 8443)) {
-					/* Keep waiting up to max_sample_pkts for L7 payload */
-				} else if (parsed && !emitted && cleared) {
+				if (parsed && !emitted && pkt.payload_head_len) {
 					pkt.l7_type = NPU_AUDIT_L7_SAMPLE;
 					emit_l7_event(rings, ev_ring, ts_ms, qdma_id,
 						      foe_hash, crsn, sport,
-						      (uint16_t)pkt_len, cleared, &pkt);
-					emitted = 0x80U;
+							      (uint16_t)pkt_len, cleared, &pkt, buf);
+					emitted |= 0x40U;
 				}
 			}
 
@@ -1178,6 +1217,7 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULE_HITS), (NPU_AUDIT_RULE_HIT_CAP * sizeof(struct npu_audit_rule_hit)) / 4U);
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RISK), sizeof(struct npu_audit_risk) / 4U);
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULES), (NPU_AUDIT_MAX_RULES * sizeof(struct npu_audit_rule)) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_DB), sizeof(struct npu_oaf_db_hdr) / 4U);
 		hdr->version = NPU_AUDIT_ABI_VERSION;
 		hdr->max_sample_pkts = NPU_AUDIT_DEF_MAX_SAMPLE_PKTS;
 		hdr->port_scan_thresh = NPU_AUDIT_DEF_PORT_SCAN_THRESH;
@@ -1242,7 +1282,7 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		}
 
 		uint32_t max_pkts = hdr->max_sample_pkts;
-		if (max_pkts == 0 || max_pkts > 64U)
+		if (max_pkts == 0 || max_pkts > NPU_AUDIT_MAX_SAMPLE_PKTS)
 			max_pkts = NPU_AUDIT_DEF_MAX_SAMPLE_PKTS;
 
 		poll_rx16_ring(&q0, 0, ts_ms, max_pkts, foe_dram_base, lock,
@@ -1676,7 +1716,8 @@ static int c6_rule_match(const struct npu_audit_rule *r,
 		return ev->ip_ver == 4U && ((ev->dst_ip[0] & r->mask) == (r->ip & r->mask));
 	if (r->type == NPU_AUDIT_RULE_DST_PORT)
 		return ev->dst_port == (uint16_t)r->port;
-	uint32_t hlen = ev->host_len; if (hlen > 95U) hlen = 95U;
+	uint32_t hlen = ev->host_len;
+	if (hlen > sizeof(ev->host)) hlen = sizeof(ev->host);
 	uint32_t plen = 0; while (plen < sizeof(r->domain) && r->domain[plen]) plen++;
 	uint32_t start = 0;
 	if (r->type == NPU_AUDIT_RULE_DOMAIN_SUFFIX) {
@@ -1693,6 +1734,121 @@ static int c6_rule_match(const struct npu_audit_rule *r,
 			return hlen == slen || ev->host[hlen - slen - 1U] == '.';
 	}
 	return 0;
+}
+
+static int oaf_wildcard(const char *host, uint32_t host_len,
+			const volatile char *pattern, uint32_t pattern_len)
+{
+	uint32_t hpos = 0, ppos = 0, retry = 0, star = 0;
+	while (hpos < host_len) {
+		if (ppos < pattern_len && pattern[ppos] == '*') {
+			star = ++ppos;
+			retry = hpos;
+		} else if (ppos < pattern_len &&
+			   ascii_lower(host[hpos]) == ascii_lower(pattern[ppos])) {
+			hpos++;
+			ppos++;
+		} else if (star) {
+			hpos = ++retry;
+			ppos = star;
+		} else {
+			return 0;
+		}
+	}
+	while (ppos < pattern_len && pattern[ppos] == '*') ppos++;
+	return ppos == pattern_len;
+}
+
+static int oaf_ports(uint16_t port, uint16_t minimum, uint16_t maximum)
+{
+	return !minimum || (port >= minimum && port <= maximum);
+}
+
+static int oaf_url_match(const struct npu_audit_http_target *target,
+			 const volatile char *pattern, uint32_t length)
+{
+	if (!target || !length || target->len > sizeof(target->text) || length > target->len) return 0;
+	for (uint32_t offset = 0; offset <= target->len - length; offset++) {
+		uint32_t byte = 0;
+		while (byte < length && target->text[offset + byte] == pattern[byte]) byte++;
+		if (byte == length) return 1;
+	}
+	return 0;
+}
+
+static uint16_t oaf_classify(const struct npu_oaf_db_hdr *db, const volatile uint8_t *base,
+			     const struct npu_audit_l7_event *event, const struct npu_audit_http_target *target)
+{
+	const volatile struct npu_oaf_rule *rules = (const volatile void *)(base + db->rules_off);
+	uint32_t host_len = event->host_len;
+	if (host_len > sizeof(event->host) || event->l7_type == NPU_AUDIT_L7_QUIC_INIT)
+		host_len = 0;
+	for (uint32_t index = 0; index < host_len; index++) {
+		if (event->host[index] == ':') {
+			host_len = index;
+			break;
+		}
+	}
+	if (host_len && event->host[host_len - 1U] == '.') host_len--;
+	uint32_t payload_len = (event->flags & NPU_AUDIT_L7_FLAG_PLEN_MASK) >> NPU_AUDIT_L7_FLAG_PLEN_SHIFT;
+	if (payload_len > sizeof(event->payload_head)) payload_len = 0;
+	uint16_t fallback = NPU_OAF_UNCLASSIFIED, best = NPU_OAF_UNCLASSIFIED;
+	uint32_t specificity = 0;
+	for (uint32_t index = 0; index < db->rule_count; index++) {
+		const volatile struct npu_oaf_rule *rule = &rules[index];
+		uint16_t app_idx = rule->app_idx;
+		uint32_t kind = rule->match_kind, proto = rule->proto;
+		if (app_idx >= db->app_count) continue;
+		uint16_t sport = rule->sport_min, dport = rule->dport_min;
+		uint32_t sig_count = rule->sig_count;
+		if (proto && proto != event->proto_l4 &&
+		    !(kind != NPU_OAF_PORT_SIG && proto == 6U &&
+		      event->l7_type == NPU_AUDIT_L7_QUIC_SNI && !sport && !dport && !sig_count))
+			continue;
+		if (!oaf_ports(event->src_port, sport, rule->sport_max) ||
+		    !oaf_ports(event->dst_port, dport, rule->dport_max) || sig_count > sizeof(rule->sig_off))
+			continue;
+		uint32_t sig = 0;
+		for (; sig < sig_count; sig++) {
+			uint32_t offset = rule->sig_off[sig];
+			if (offset >= payload_len || event->payload_head[offset] != rule->sig_val[sig]) break;
+		}
+		if (sig != sig_count) continue;
+		if (kind == NPU_OAF_PORT_SIG) {
+			if (fallback == NPU_OAF_UNCLASSIFIED && payload_len) {
+				fallback = app_idx;
+				if (!host_len && !target) break;
+			}
+			continue;
+		}
+		uint32_t len = rule->str_len, off = rule->str_off, url_len = rule->url_len;
+		if (len > sizeof(event->host) || off > db->strings_size || len + url_len > db->strings_size - off)
+			continue;
+		const volatile char *pattern = (const volatile char *)(base + db->strings_off + off);
+		uint32_t bonus = 0;
+		if (kind == NPU_OAF_HTTP_URL || kind == NPU_OAF_HTTP_URL_SUFFIX || kind == NPU_OAF_HTTP_URL_WILDCARD) {
+			if (event->l7_type != NPU_AUDIT_L7_HTTP_HOST || !oaf_url_match(target, pattern + len, url_len)) continue;
+			if (kind == NPU_OAF_HTTP_URL) {
+				if (specificity < 2U) { best = app_idx; specificity = 2U; }
+				continue;
+			}
+			bonus = sizeof(event->host) + 2U;
+			kind = kind == NPU_OAF_HTTP_URL_SUFFIX ? NPU_OAF_DOMAIN_SUFFIX : NPU_OAF_DOMAIN_WILDCARD;
+		}
+		if (!host_len || !len) continue;
+		if (kind == NPU_OAF_DOMAIN_SUFFIX && len <= host_len && len + 2U + bonus > specificity &&
+		    (len == host_len || event->host[host_len - len - 1U] == '.') &&
+		    c6_domain_equal(event->host + host_len - len, pattern, len)) {
+			best = app_idx;
+			specificity = len + 2U + bonus;
+			if (len == host_len && (!target || bonus)) break;
+		} else if (kind == NPU_OAF_DOMAIN_WILDCARD && 1U + bonus > specificity &&
+			   oaf_wildcard(event->host, host_len, pattern, len)) {
+			best = app_idx;
+			specificity = 1U + bonus;
+		}
+	}
+	return best != NPU_OAF_UNCLASSIFIED ? best : fallback;
 }
 
 static uint32_t c6_severity_points(uint32_t sev)
@@ -1731,6 +1887,87 @@ static void c6_decay(volatile struct npu_audit_risk *risk, uint32_t count, uint3
 }
 
 #ifndef NPU_AUDIT_HOST_TEST
+#define OAF_COUNTS ((volatile struct npu_oaf_app_count *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_APP_COUNTS))
+
+static void oaf_add_bytes(volatile uint32_t *low, volatile uint32_t *high, uint32_t bytes)
+{
+	uint32_t previous = *low;
+	*low = previous + bytes;
+	if (previous + bytes < previous) (*high)++;
+}
+
+static void oaf_count(volatile struct npu_audit_oaf_telem *telem,
+		      const struct npu_audit_l7_event *event, uint16_t app, uint16_t cat)
+{
+	if (app != NPU_OAF_UNCLASSIFIED) {
+		telem->classified_events++;
+		telem->cat_hits[cat]++;
+		oaf_add_bytes(&telem->cat_bytes_lo[cat], &telem->cat_bytes_hi[cat], event->pkt_len);
+		volatile struct npu_oaf_app_count *count = &OAF_COUNTS[app];
+		oaf_add_bytes(&count->bytes_lo, &count->bytes_hi, event->pkt_len);
+		if (count->hits != 0xffffffffU) count->hits++;
+		volatile struct npu_oaf_top_app *candidate = &telem->top_apps[0];
+		for (uint32_t index = 0; index < NPU_OAF_TOP_CAP; index++) {
+			volatile struct npu_oaf_top_app *top = &telem->top_apps[index];
+			if (!top->hits || top->app_idx == app) {
+				candidate = top;
+				break;
+			}
+			if (top->hits < candidate->hits) candidate = top;
+		}
+		if (candidate->app_idx == app || candidate->hits < count->hits) {
+			candidate->app_idx = app;
+			candidate->cat_idx = cat;
+			candidate->hits = count->hits;
+			candidate->bytes_lo = count->bytes_lo;
+			candidate->bytes_hi = count->bytes_hi;
+		}
+	} else {
+		telem->unclassified_events++;
+	}
+	if (event->ip_ver != 4U) return;
+	uint32_t ip = event->src_ip[0];
+	for (uint32_t index = 0; index < NPU_OAF_EDGE_CAP; index++) {
+		volatile struct npu_oaf_edge *edge = &telem->sankey_edges[index];
+		if (!edge->hits || (edge->client_ip == ip && edge->app_idx == app)) {
+			if (!edge->hits) telem->edge_count++;
+			edge->client_ip = ip;
+			edge->app_idx = app;
+			edge->cat_idx = cat;
+			if (edge->hits != 0xffffffffU) edge->hits++;
+			uint32_t bytes = edge->bytes_lo;
+			edge->bytes_lo = bytes > 0xffffffffU - event->pkt_len ? 0xffffffffU : bytes + event->pkt_len;
+			break;
+		}
+	}
+}
+
+static void oaf_reset(volatile struct npu_audit_oaf_telem *telem,
+		      volatile struct npu_audit_event_class *classes, uint32_t generation)
+{
+	telem->seq++;
+	mem_fence();
+	zero_mem32((volatile uint32_t *)telem, (sizeof(*telem) - sizeof(telem->seq)) / 4U);
+	zero_mem32((volatile uint32_t *)OAF_COUNTS, NPU_OAF_MAX_APPS * sizeof(*OAF_COUNTS) / 4U);
+	for (uint32_t index = 0; index < NPU_AUDIT_L7_CAP; index++) {
+		classes[index].event_seq = 0;
+		classes[index].app_idx = NPU_OAF_UNCLASSIFIED;
+		classes[index].cat_idx = NPU_OAF_UNCLASSIFIED;
+	}
+	telem->active_oaf_gen = generation;
+	mem_fence();
+	telem->seq++;
+}
+
+static int c6_copy_event(const volatile struct npu_audit_l7_event *source,
+			 struct npu_audit_l7_event *event, uint32_t cursor)
+{
+	for (uint32_t byte = 0; byte < sizeof(*event); byte++)
+		((uint8_t *)event)[byte] = ((const volatile uint8_t *)source)[byte];
+	mem_fence();
+	return event->seq == cursor + 1U && source->seq == event->seq;
+}
+
 static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slot)
 {
 	(void)arg;
@@ -1743,6 +1980,10 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	volatile struct npu_audit_rule *rules = (volatile struct npu_audit_rule *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULES);
 	volatile struct npu_audit_rule_hit *hits = (volatile struct npu_audit_rule_hit *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULE_HITS);
 	volatile struct npu_audit_risk *risk = (volatile struct npu_audit_risk *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RISK);
+	const volatile struct npu_oaf_db_hdr *db = (const volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_DB);
+	volatile struct npu_audit_event_class *classes = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_EVENT_CLASS);
+	volatile struct npu_audit_oaf_telem *telem = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_TELEM);
+	const volatile struct npu_audit_http_target *targets = (const volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_HTTP_TARGETS);
 	uint32_t wait_start = rd_mcycle();
 	while (hdr->magic != NPU_AUDIT_MAGIC && slot->cmd != NPU_AUX_CMD_STOP &&
 	       (uint32_t)(rd_mcycle() - wait_start) < 200U * NPU_CYCLES_PER_MS) { }
@@ -1760,9 +2001,15 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	}
 	c6->core6_error = 0;
 	rings->rule_hit_capacity = NPU_AUDIT_RULE_HIT_CAP;
+	telem->seq = (telem->seq + 1U) & ~1U;
+	oaf_reset(telem, classes, 0);
 	c6->core6_state = NPU_AUDIT_STATE_RUNNING;
 	mem_fence();
 	uint32_t l7_cursor = c6->l7_cursor, alert_cursor = c6->alert_cursor;
+	uint32_t oaf_cursor = l7_cursor;
+	struct npu_oaf_db_hdr layout;
+	uint32_t active_gen = 0;
+	int valid_layout = 0;
 	uint32_t previous_cycles = rd_mcycle(), remainder_cycles = 0;
 	uint32_t now_ms = c6->core6_heartbeat;
 	uint32_t client_ips[NPU_AUDIT_MAX_CLIENTS];
@@ -1784,6 +2031,58 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (alert_write - alert_cursor > NPU_AUDIT_ALERT_CAP)
 			alert_cursor = alert_write - NPU_AUDIT_ALERT_CAP;
 		mem_fence();
+		uint32_t generation = db->gen;
+		if (!(generation & 1U)) {
+			if (generation != active_gen) {
+				mem_fence();
+				for (uint32_t byte = 0; byte < sizeof(layout); byte++)
+					((uint8_t *)&layout)[byte] = ((const volatile uint8_t *)db)[byte];
+				mem_fence();
+				if (generation == db->gen) {
+					valid_layout = npu_oaf_layout_valid(&layout);
+					oaf_reset(telem, classes, generation);
+					active_gen = generation;
+				}
+			}
+			if (l7_write - oaf_cursor > NPU_AUDIT_L7_CAP)
+				oaf_cursor = l7_write - NPU_AUDIT_L7_CAP;
+			for (uint32_t batch = 0; oaf_cursor != l7_write && batch < 16U && active_gen == db->gen;
+			     batch++, oaf_cursor++) {
+				uint32_t index = oaf_cursor % NPU_AUDIT_L7_CAP;
+				struct npu_audit_l7_event event;
+				if (!c6_copy_event(&events[index], &event, oaf_cursor)) continue;
+				uint16_t app = NPU_OAF_UNCLASSIFIED, cat = NPU_OAF_UNCLASSIFIED;
+				if (valid_layout) {
+					const volatile uint8_t *base = (const volatile uint8_t *)db;
+					struct npu_audit_http_target target;
+					const struct npu_audit_http_target *request = 0;
+					if (event.l7_type == NPU_AUDIT_L7_HTTP_HOST) {
+						target.len = targets[index].len;
+						if (target.len && target.len <= sizeof(target.text)) {
+							for (uint32_t byte = 0; byte < target.len; byte++) target.text[byte] = targets[index].text[byte];
+							request = &target;
+						}
+					}
+					app = oaf_classify(&layout, base, &event, request);
+					if (app != NPU_OAF_UNCLASSIFIED) {
+						const volatile struct npu_oaf_app *apps = (const volatile void *)(base + layout.apps_off);
+						cat = apps[app].cat_idx;
+						if (cat >= layout.cat_count) app = cat = NPU_OAF_UNCLASSIFIED;
+					}
+				}
+				mem_fence();
+				if (active_gen != db->gen) break;
+				if (events[index].seq != event.seq) continue;
+				telem->seq++;
+				mem_fence();
+				classes[index].app_idx = app;
+				classes[index].cat_idx = cat;
+				classes[index].event_seq = event.seq;
+				oaf_count(telem, &event, app, cat);
+				mem_fence();
+				telem->seq++;
+			}
+		}
 		uint32_t active = rings->client_count;
 		if (active > NPU_AUDIT_MAX_CLIENTS) active = NPU_AUDIT_MAX_CLIENTS;
 		for (uint32_t client = 0; client < active; client++) {
@@ -1801,11 +2100,7 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (rules_active > NPU_AUDIT_MAX_RULES) rules_active = NPU_AUDIT_MAX_RULES;
 		for (; l7_cursor != l7_write; l7_cursor++) {
 			struct npu_audit_l7_event event;
-			volatile struct npu_audit_l7_event *source = &events[l7_cursor % NPU_AUDIT_L7_CAP];
-			for (uint32_t byte = 0; byte < sizeof(event); byte++)
-				((uint8_t *)&event)[byte] = ((volatile uint8_t *)source)[byte];
-			mem_fence();
-			if (event.seq != l7_cursor + 1U || source->seq != event.seq) continue;
+			if (!c6_copy_event(&events[l7_cursor % NPU_AUDIT_L7_CAP], &event, l7_cursor)) continue;
 			for (uint32_t rule_index = 0; rule_index < rules_active; rule_index++) {
 				struct npu_audit_rule rule;
 				uint32_t generation = c6->rules_gen;

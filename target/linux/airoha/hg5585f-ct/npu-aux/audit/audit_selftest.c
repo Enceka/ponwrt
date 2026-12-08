@@ -345,7 +345,74 @@ static void test_core6(void)
 	puts("PASS 10: Core 6 suffix/exact/CIDR/port rules, severity, clamping, counters and decay");
 }
 
-int main(void)
+static void test_oaf_wildcards(void)
+{
+	const struct { const char *pattern, *host; int matches; } cases[] = {
+		{ "*douyu*", "cdn.DOUYU.com", 1 }, { "*douyu*", "doyu.com", 0 },
+		{ "x19.*.netease.com", "x19.update.netease.com", 1 },
+		{ "x19.*.netease.com", "x19.update.netease.com.test", 0 },
+		{ "h73.*", "h73.netease.com", 1 }, { "h73.*", "noh73.netease.com", 0 },
+		{ "*-h73.*", "foo-bar-h73.domain", 1 }, { "*-h73.*", "h73.domain", 0 },
+		{ "a**b*", "ab", 1 }, { "a*b*c", "abbcd", 0 },
+	};
+	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index++)
+		assert(oaf_wildcard(cases[index].host, strlen(cases[index].host), cases[index].pattern,
+		                    strlen(cases[index].pattern)) == cases[index].matches);
+	puts("PASS 11: OAF wildcard matching and case folding");
+}
+
+static void test_real_oaf(const char *path)
+{
+	FILE *file = fopen(path, "rb");
+	assert(file);
+	uint8_t *base = malloc(NPU_AUDIT_OAF_DB_MAX);
+	assert(base);
+	size_t bytes = fread(base, 1, NPU_AUDIT_OAF_DB_MAX, file);
+	assert(!ferror(file) && fgetc(file) == EOF);
+	fclose(file);
+	const struct npu_oaf_db_hdr *db = (const void *)base;
+	assert(bytes >= sizeof(*db) && npu_oaf_layout_valid(db) && bytes == db->total_bytes);
+	assert(db->cat_count == 11 && db->app_count == 565 && db->rule_count >= 717);
+	const struct npu_oaf_app *apps = (const void *)(base + db->apps_off);
+	const struct {
+		const char *host;
+		uint8_t proto, type, len, payload[8];
+		uint16_t port;
+		uint32_t expected;
+	} cases[] = {
+		{ "yuanshen.com", 6, NPU_AUDIT_L7_TLS_SNI, 0, {0}, 8443, 2023 },
+		{ "api.YUANSHEN.com.", 6, NPU_AUDIT_L7_TLS_SNI, 0, {0}, 8443, 2023 },
+		{ "notyuanshen.com", 6, NPU_AUDIT_L7_TLS_SNI, 0, {0}, 8443, 0 },
+		{ "cdn.douyu.com:8080", 6, NPU_AUDIT_L7_HTTP_HOST, 0, {0}, 8080, 3006 },
+		{ "pay.weixin.qq.com", 17, NPU_AUDIT_L7_QUIC_SNI, 0, {0}, 8443, 10001 },
+		{ "", 6, NPU_AUDIT_L7_SAMPLE, 4, {0x33, 0x66, 0x00, 0x0a}, 7000, 2001 },
+		{ "", 6, NPU_AUDIT_L7_SAMPLE, 3, {0x33, 0x66, 0x00, 0x0a}, 7000, 0 },
+		{ "", 17, NPU_AUDIT_L7_SAMPLE, 8, {0, 0, 0, 0, 0x49, 0x4e, 0x58, 0x53}, 18200, 2002 },
+		{ "", 17, NPU_AUDIT_L7_SAMPLE, 8, {0, 0, 0, 0, 0x49, 0x4e, 0x58, 0x53}, 18201, 0 },
+	};
+	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+		struct npu_audit_l7_event event = {0};
+		strcpy(event.host, cases[index].host);
+		event.host_len = strlen(event.host);
+		event.proto_l4 = cases[index].proto;
+		event.l7_type = cases[index].type;
+		event.dst_port = cases[index].port;
+		event.flags = (uint32_t)cases[index].len << NPU_AUDIT_L7_FLAG_PLEN_SHIFT;
+		memcpy(event.payload_head, cases[index].payload, sizeof(cases[index].payload));
+		uint16_t app = oaf_classify(db, base, &event, NULL);
+		assert((app == NPU_OAF_UNCLASSIFIED ? 0 : apps[app].app_id) == cases[index].expected);
+	}
+	struct npu_audit_l7_event http = { .proto_l4 = 6, .l7_type = NPU_AUDIT_L7_HTTP_HOST, .dst_port = 8080 };
+	struct npu_audit_http_target target = { .text = "/ads_svp_video/test" };
+	target.len = strlen(target.text);
+	uint16_t matched = oaf_classify(db, base, &http, &target);
+	assert(matched < db->app_count && apps[matched].app_id == 3003);
+	assert(oaf_classify(db, base, &http, NULL) == NPU_OAF_UNCLASSIFIED);
+	free(base);
+	puts("PASS 13: external OAF database, suffix, wildcard, QUIC, TCP/UDP signatures and fallback");
+}
+
+int main(int argc, char **argv)
 {
 	uint8_t pkt[2048], l7[512];
 	uint32_t plen, l7len;
@@ -429,6 +496,13 @@ int main(void)
 	test_rfc9001();
 	test_quic_packets();
 	test_core6();
+	test_oaf_wildcards();
+	uint8_t signature[] = {0x33, 0x66, 0x00, 0x0a};
+	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0xc0a80578U, 0x01010101U, 1234, 7000, signature, sizeof(signature));
+	assert(parse_packet(pkt, plen, &res) == 1 && res.l7_type == NPU_AUDIT_L7_NONE);
+	assert(res.payload_head_len == sizeof(signature) && !memcmp(res.payload_head, signature, sizeof(signature)));
+	puts("PASS 12: TCP payload signature bytes limited to L4 payload");
+	if (argc > 1) test_real_oaf(argv[1]);
 	puts("ALL NPU AUDIT SELFTESTS PASSED!");
 	return 0;
 }

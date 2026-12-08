@@ -9,7 +9,7 @@ typedef unsigned short uint16_t;
 #endif
 
 #define NPU_AUDIT_MAGIC			0x4e505541U /* "NPUA" */
-#define NPU_AUDIT_ABI_VERSION		2U
+#define NPU_AUDIT_ABI_VERSION		3U
 
 #define NPU_AUDIT_SHM_PHYS		0x84520000U
 #define NPU_AUDIT_SHM_UNCACHED		0x44520000U
@@ -40,6 +40,11 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_RULES		0x50000U
 #define NPU_AUDIT_OFF_RULE_HITS		0x54000U
 #define NPU_AUDIT_OFF_RISK		0x58000U
+#define NPU_AUDIT_OFF_OAF_DB		0x60000U
+#define NPU_AUDIT_OFF_EVENT_CLASS	0xC0000U
+#define NPU_AUDIT_OFF_OAF_TELEM		0xC2000U
+#define NPU_AUDIT_OFF_OAF_APP_COUNTS	0xC3000U
+#define NPU_AUDIT_OFF_HTTP_TARGETS	0xD0000U
 
 #define NPU_AUDIT_MAX_CLIENTS		64U
 #define NPU_AUDIT_ALERT_CAP		128U
@@ -61,6 +66,8 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_L7_QUIC_SNI		6U
 
 #define NPU_AUDIT_L7_FLAG_SNI_DECRYPTED	0x00000001U
+#define NPU_AUDIT_L7_FLAG_PLEN_SHIFT	8U
+#define NPU_AUDIT_L7_FLAG_PLEN_MASK	0x1f00U
 
 /* Anomaly alert types */
 #define NPU_AUDIT_ALERT_PORT_SCAN	1U
@@ -76,6 +83,7 @@ typedef unsigned short uint16_t;
 
 /* Default thresholds */
 #define NPU_AUDIT_DEF_MAX_SAMPLE_PKTS	8U
+#define NPU_AUDIT_MAX_SAMPLE_PKTS	63U
 #define NPU_AUDIT_DEF_PORT_SCAN_THRESH	20U
 #define NPU_AUDIT_DEF_FANOUT_THRESH	30U
 #define NPU_AUDIT_DEF_FLOW_FLOOD_THRESH	128U
@@ -213,7 +221,8 @@ struct npu_audit_l7_event {
 	uint16_t dst_port;
 	uint16_t aux_u16;
 	uint16_t host_len;
-	char host[96];
+	char host[80];
+	uint8_t payload_head[16];
 };
 
 /* Core 4 per-client fixed-size unique sets in uncached SHM at 0x40000 */
@@ -285,6 +294,100 @@ struct npu_audit_risk {
 	uint32_t last_ms[NPU_AUDIT_MAX_CLIENTS];
 };
 
+#define NPU_AUDIT_OAF_DB_MAX		0x60000U
+#define NPU_OAF_DB_MAGIC		0x4446414fU
+#define NPU_OAF_DB_VERSION		1U
+#define NPU_OAF_SOURCE_DB		1U
+#define NPU_OAF_SOURCE_CFG		2U
+#define NPU_OAF_MAX_CATS		32U
+#define NPU_OAF_MAX_APPS		1024U
+#define NPU_OAF_MAX_RULES		4096U
+#define NPU_OAF_TOP_CAP			64U
+#define NPU_OAF_EDGE_CAP		128U
+#define NPU_OAF_UNCLASSIFIED		0xffffU
+#define NPU_OAF_DOMAIN_SUFFIX		1U
+#define NPU_OAF_DOMAIN_WILDCARD		2U
+#define NPU_OAF_PORT_SIG		3U
+#define NPU_OAF_HTTP_URL		4U
+#define NPU_OAF_HTTP_URL_SUFFIX		5U
+#define NPU_OAF_HTTP_URL_WILDCARD	6U
+#define NPU_AUDIT_HTTP_TARGET_MAX	128U
+
+struct npu_oaf_db_hdr {
+	uint32_t magic, version, flags, crc32;
+	uint32_t total_bytes, gen, cat_count, app_count, rule_count;
+	uint32_t cats_off, apps_off, rules_off, strings_off, strings_size;
+	uint32_t source_flags, reserved;
+};
+
+struct npu_oaf_cat {
+	uint16_t cat_id, reserved;
+	uint32_t name_off;
+	char name[32];
+};
+
+struct npu_oaf_app {
+	uint32_t app_id;
+	uint16_t cat_idx, flags;
+	char name[40];
+};
+
+struct npu_oaf_rule {
+	uint16_t app_idx;
+	uint8_t proto, match_kind;
+	uint16_t sport_min, sport_max, dport_min, dport_max;
+	uint32_t str_off;
+	uint16_t str_len;
+	uint8_t sig_count, url_len;
+	uint8_t sig_off[4], sig_val[4];
+};
+
+struct npu_audit_event_class {
+	uint32_t event_seq;
+	uint16_t app_idx, cat_idx;
+};
+
+struct npu_audit_http_target {
+	uint32_t len;
+	char text[NPU_AUDIT_HTTP_TARGET_MAX];
+};
+
+struct npu_oaf_app_count {
+	uint32_t hits, bytes_lo, bytes_hi;
+};
+
+struct npu_oaf_top_app {
+	uint16_t app_idx, cat_idx;
+	uint32_t hits, bytes_lo, bytes_hi;
+};
+
+struct npu_oaf_edge {
+	uint32_t client_ip;
+	uint16_t app_idx, cat_idx;
+	uint32_t hits, bytes_lo;
+};
+
+struct npu_audit_oaf_telem {
+	uint32_t classified_events, unclassified_events, active_oaf_gen, edge_count;
+	uint32_t cat_hits[NPU_OAF_MAX_CATS];
+	uint32_t cat_bytes_lo[NPU_OAF_MAX_CATS], cat_bytes_hi[NPU_OAF_MAX_CATS];
+	struct npu_oaf_top_app top_apps[NPU_OAF_TOP_CAP];
+	struct npu_oaf_edge sankey_edges[NPU_OAF_EDGE_CAP];
+	uint32_t seq;
+};
+
+static inline int npu_oaf_layout_valid(const struct npu_oaf_db_hdr *db)
+{
+	return db->magic == NPU_OAF_DB_MAGIC && db->version == NPU_OAF_DB_VERSION &&
+	       db->total_bytes >= sizeof(*db) && db->total_bytes <= NPU_AUDIT_OAF_DB_MAX &&
+	       db->cat_count <= NPU_OAF_MAX_CATS && db->app_count <= NPU_OAF_MAX_APPS &&
+	       db->rule_count <= NPU_OAF_MAX_RULES && db->cats_off == sizeof(*db) &&
+	       db->apps_off == db->cats_off + db->cat_count * sizeof(struct npu_oaf_cat) &&
+	       db->rules_off == db->apps_off + db->app_count * sizeof(struct npu_oaf_app) &&
+	       db->strings_off == db->rules_off + db->rule_count * sizeof(struct npu_oaf_rule) &&
+	       db->strings_off <= db->total_bytes && db->strings_size == db->total_bytes - db->strings_off;
+}
+
 #ifdef __STDC_VERSION__
 _Static_assert(sizeof(struct npu_audit_hdr) == 64, "hdr size");
 _Static_assert(sizeof(struct npu_audit_sram_lock) == 16, "lock size");
@@ -293,11 +396,23 @@ _Static_assert(sizeof(struct npu_audit_ring_meta) == 64, "ring meta size");
 _Static_assert(sizeof(struct npu_audit_client) == 48, "client size");
 _Static_assert(sizeof(struct npu_audit_alert) == 64, "alert size");
 _Static_assert(sizeof(struct npu_audit_l7_event) == 160, "l7 event size");
+_Static_assert(__builtin_offsetof(struct npu_audit_l7_event, host) == 64, "l7 host offset");
+_Static_assert(__builtin_offsetof(struct npu_audit_l7_event, payload_head) == 144, "l7 payload offset");
 _Static_assert(sizeof(struct npu_audit_client_set) == 208, "client set size");
 _Static_assert(sizeof(struct npu_audit_core6_hdr) == 64, "core6 hdr size");
 _Static_assert(sizeof(struct npu_audit_rule) == 120, "rule size");
 _Static_assert(sizeof(struct npu_audit_rule_hit) == 112, "rule hit size");
 _Static_assert(sizeof(struct npu_audit_risk) == 832, "risk size");
+_Static_assert(sizeof(struct npu_oaf_db_hdr) == 64, "oaf header size");
+_Static_assert(sizeof(struct npu_oaf_cat) == 40, "oaf category size");
+_Static_assert(sizeof(struct npu_oaf_app) == 48, "oaf app size");
+_Static_assert(sizeof(struct npu_oaf_rule) == 28, "oaf rule size");
+_Static_assert(sizeof(struct npu_audit_event_class) == 8, "event class size");
+_Static_assert(sizeof(struct npu_audit_http_target) == 132, "http target size");
+_Static_assert(sizeof(struct npu_oaf_app_count) == 12, "oaf app count size");
+_Static_assert(sizeof(struct npu_oaf_top_app) == 16, "oaf top app size");
+_Static_assert(sizeof(struct npu_oaf_edge) == 16, "oaf edge size");
+_Static_assert(sizeof(struct npu_audit_oaf_telem) == 3476, "oaf telemetry size");
 
 _Static_assert(NPU_AUDIT_OFF_HDR + sizeof(struct npu_audit_hdr) <= NPU_AUDIT_OFF_SRAM_LOCK, "hdr overlap");
 _Static_assert(NPU_AUDIT_OFF_SRAM_LOCK + sizeof(struct npu_audit_sram_lock) <= NPU_AUDIT_OFF_STATS, "lock overlap");
@@ -313,7 +428,12 @@ _Static_assert(NPU_AUDIT_OFF_CLIENT_SETS + NPU_AUDIT_MAX_CLIENTS * sizeof(struct
 _Static_assert(NPU_AUDIT_OFF_CORE6_HDR + sizeof(struct npu_audit_core6_hdr) <= NPU_AUDIT_OFF_RULES, "core6 hdr overlap");
 _Static_assert(NPU_AUDIT_OFF_RULES + NPU_AUDIT_MAX_RULES * sizeof(struct npu_audit_rule) <= NPU_AUDIT_OFF_RULE_HITS, "rules overlap");
 _Static_assert(NPU_AUDIT_OFF_RULE_HITS + NPU_AUDIT_RULE_HIT_CAP * sizeof(struct npu_audit_rule_hit) <= NPU_AUDIT_OFF_RISK, "rule hits overlap");
-_Static_assert(NPU_AUDIT_OFF_RISK + sizeof(struct npu_audit_risk) <= 0x100000U, "risk outside shm");
+_Static_assert(NPU_AUDIT_OFF_RISK + sizeof(struct npu_audit_risk) <= NPU_AUDIT_OFF_OAF_DB, "risk overlap");
+_Static_assert(NPU_AUDIT_OFF_OAF_DB + NPU_AUDIT_OAF_DB_MAX <= NPU_AUDIT_OFF_EVENT_CLASS, "oaf db overlap");
+_Static_assert(NPU_AUDIT_OFF_EVENT_CLASS + NPU_AUDIT_L7_CAP * sizeof(struct npu_audit_event_class) <= NPU_AUDIT_OFF_OAF_TELEM, "event class overlap");
+_Static_assert(NPU_AUDIT_OFF_OAF_TELEM + sizeof(struct npu_audit_oaf_telem) <= NPU_AUDIT_OFF_OAF_APP_COUNTS, "oaf telemetry overlap");
+_Static_assert(NPU_AUDIT_OFF_OAF_APP_COUNTS + NPU_OAF_MAX_APPS * sizeof(struct npu_oaf_app_count) <= NPU_AUDIT_OFF_HTTP_TARGETS, "oaf app counts overlap");
+_Static_assert(NPU_AUDIT_OFF_HTTP_TARGETS + NPU_AUDIT_L7_CAP * sizeof(struct npu_audit_http_target) <= 0x100000U, "http targets outside shm");
 #endif
 
 #endif /* NPU_AUDIT_ABI_H */
