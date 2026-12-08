@@ -59,7 +59,7 @@ via a bounded uncached SHM lock while audit mode is active.
  int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -29,6 +29,104 @@
+@@ -29,6 +29,105 @@
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
  
@@ -153,7 +153,7 @@ via a bounded uncached SHM lock while audit mode is active.
 +		return type != PPE_PKT_TYPE_BRIDGE;
 +
 +	if (type == PPE_PKT_TYPE_IPV4_HNAPT ||
-+	    type == PPE_PKT_TYPE_IPV4_ROUTE_5T ||
++	    type == PPE_PKT_TYPE_IPV4_ROUTE ||
 +	    type == PPE_PKT_TYPE_IPV4_DSLITE)
 +		return airoha_ppe_audit_port_match(e->ipv4.orig_tuple.dest_port);
 +	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
@@ -165,7 +165,7 @@ via a bounded uncached SHM lock while audit mode is active.
  static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
  static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
  				    struct airoha_foe_entry *entry);
-@@ -919,24 +1017,30 @@
+@@ -919,24 +1018,30 @@
  
  	if (hash < sram_num_entries) {
  		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
@@ -206,7 +206,7 @@ via a bounded uncached SHM lock while audit mode is active.
  	}
  
  	return ppe->foe + hash * sizeof(struct airoha_foe_entry);
-@@ -975,10 +1079,12 @@
+@@ -975,10 +1080,12 @@
  static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  {
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
@@ -220,7 +220,7 @@ via a bounded uncached SHM lock while audit mode is active.
  	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
  		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
  
-@@ -987,10 +1093,12 @@
+@@ -987,10 +1094,12 @@
  		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
  		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
  
@@ -237,7 +237,7 @@ via a bounded uncached SHM lock while audit mode is active.
  }
  
  static int airoha_ppe_foe_write_entry(struct airoha_ppe *ppe,
-@@ -1008,6 +1116,8 @@
+@@ -1008,6 +1117,8 @@
  		return -ENODEV;
  
  	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
@@ -246,7 +246,7 @@ via a bounded uncached SHM lock while audit mode is active.
  	wmb();
  
  	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
-@@ -3244,6 +3354,89 @@
+@@ -3244,6 +3355,91 @@
  	rhashtable_destroy(&eth->flow_table);
  
  	return err;
@@ -338,7 +338,7 @@ via a bounded uncached SHM lock while audit mode is active.
  }
  
  void airoha_ppe_deinit(struct airoha_eth *eth)
-@@ -3257,6 +3450,15 @@
+@@ -3257,6 +3453,15 @@
  
  	spin_lock_bh(&ppe_lock);
  	ppe->intra_stopping = true;
