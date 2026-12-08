@@ -19,10 +19,16 @@ OFF_RINGS = 0x00100
 OFF_CLIENTS = 0x00200
 OFF_ALERTS = 0x01000
 OFF_L7 = 0x04000
+OFF_CORE6 = 0x4F000
+OFF_RULES = 0x50000
+OFF_RULE_HITS = 0x54000
+OFF_RISK = 0x58000
 
 MAX_CLIENTS = 64
 ALERT_CAP = 128
 L7_CAP = 512
+RULE_CAP = 64
+RULE_HIT_CAP = 128
 
 HDR_FMT = '<16I'
 LOCK_FMT = '<4I'
@@ -31,6 +37,9 @@ RINGS_FMT = '<16I'
 CLIENT_FMT = '<12I'
 ALERT_FMT = '<10I6I'
 L7_FMT = '<IIHHBBBBHBBI4I4IHHHH96s'
+CORE6_FMT = '<16I'
+RULE_FMT = '<4I4I88s'
+RULE_HIT_FMT = '<8I80s'
 
 L7_NAMES = {
     0: 'NONE',
@@ -39,6 +48,7 @@ L7_NAMES = {
     3: 'DNS_QUERY',
     4: 'QUIC_INIT',
     5: 'SAMPLE',
+    6: 'QUIC_SNI',
 }
 
 ALERT_NAMES = {
@@ -86,11 +96,65 @@ class Target:
             capture_output=True,
         ).stdout
 
-    def read_shm(self, size=0x18000):
+    def read_shm(self, size=0x58400):
         blocks = (size + 4095) // 4096
         return self.run(
             f'dd if=/sys/kernel/debug/airoha_npu_aux/shm bs=4096 count={blocks} 2>/dev/null'
         )
+
+    def write_shm(self, offset, data):
+        if offset % 4 or len(data) % 4:
+            raise ValueError('SHM control writes must be aligned to 32-bit words')
+        return self.run(
+            f'dd of=/sys/kernel/debug/airoha_npu_aux/shm bs=4 seek={offset // 4} conv=notrunc 2>/dev/null',
+            input_bytes=data,
+        )
+
+
+def encode_rules(entries):
+    if not isinstance(entries, list) or len(entries) > RULE_CAP:
+        raise ValueError('Watchlist must be a JSON array of at most 64 rules')
+    kinds = {'DOMAIN_SUFFIX': 1, 'DOMAIN_EXACT': 2, 'DST_IP': 3, 'DST_PORT': 4}
+    severities = {'LOW': 1, 'MED': 2, 'HIGH': 3}
+    records = []
+    for entry in entries:
+        kind = kinds[entry['type'].upper()]
+        severity = severities[entry.get('severity', 'MED').upper()]
+        domain = entry.get('domain', '').encode('ascii')
+        if len(domain) > 87 or b'\0' in domain:
+            raise ValueError('Rule domain must contain at most 87 ASCII bytes without NUL')
+        if kind in (1, 2) and not domain.lstrip(b'*.'):
+            raise ValueError('Domain rules require a domain')
+        port = int(entry.get('port', 0))
+        if not 0 <= port <= 65535:
+            raise ValueError('Port must be in 0..65535')
+        network = ipaddress.IPv4Network(entry.get('cidr', '0.0.0.0/32'), strict=False)
+        records.append(struct.pack(RULE_FMT, int(entry.get('enabled', True)), kind, severity,
+                                   port, int(network.network_address), int(network.netmask), 0, 0, domain))
+    return b''.join(records).ljust(RULE_CAP * 120, b'\0')
+
+
+def load_rules(tgt, path):
+    entries = json.loads(path.read_text())
+    table = encode_rules(entries)
+    current = decode_shm(tgt.read_shm())
+    if current['hdr']['magic'] != NPU_AUDIT_MAGIC or current['hdr']['version'] != 2:
+        raise ValueError('Rule loading requires a running ABI v2 auditor')
+    generation = (current['core6']['rules_gen'] + 1) | 1
+    tgt.write_shm(OFF_CORE6 + 16, struct.pack('<II', generation & 0xffffffff, 0))
+    tgt.write_shm(OFF_RULES, table)
+    tgt.write_shm(OFF_CORE6 + 20, struct.pack('<I', len(entries)))
+    tgt.write_shm(OFF_CORE6 + 16, struct.pack('<I', (generation + 1) & 0xffffffff))
+
+
+def cmd_rules(tgt, args):
+    if args.file:
+        load_rules(tgt, Path(args.file))
+    print(json.dumps(decode_shm(tgt.read_shm())['rules'], indent=2))
+
+
+def cmd_hits(tgt, _args):
+    print(json.dumps(decode_shm(tgt.read_shm())['rule_hits'], indent=2))
 
 
 def decode_shm(buf):
@@ -136,10 +200,18 @@ def decode_shm(buf):
                 'l7_write_idx', 'l7_read_idx', 'l7_capacity', 'l7_overflow',
                 'alert_write_idx', 'alert_read_idx', 'alert_capacity', 'alert_overflow',
                 'client_count', 'client_capacity', 'client_generation',
+                'rule_hit_write_idx', 'rule_hit_read_idx', 'rule_hit_capacity',
+                'rule_hit_overflow', 'reserved0',
             ],
-            r_raw[:11],
+            r_raw,
         )
     )
+
+    c6f = struct.unpack_from(CORE6_FMT, buf, OFF_CORE6) if len(buf) >= OFF_CORE6 + 64 else (0,) * 16
+    c6 = dict(zip(['core6_state', 'core6_heartbeat', 'core6_loops', 'core6_error',
+                   'rules_gen', 'rules_active', 'l7_cursor', 'alert_cursor',
+                   'last_decay_ms', 'rule_hits_total'], c6f[:10]))
+    risk = struct.unpack_from('<64B256H64I', buf, OFF_RISK) if len(buf) >= OFF_RISK + 832 else (0,) * 384
 
     clients = []
     ccount = min(rings['client_count'], MAX_CLIENTS)
@@ -157,6 +229,11 @@ def decode_shm(buf):
                 'last_seen_ms': cf[5],
                 'window_start_ms': cf[6],
                 'alert_mask': cf[7],
+                'risk_score': risk[i],
+                'port_scan': risk[64 + i],
+                'high_fanout': risk[128 + i],
+                'flow_flood': risk[192 + i],
+                'watch_hits': risk[256 + i],
             }
         )
 
@@ -215,6 +292,22 @@ def decode_shm(buf):
                 }
             )
 
+    rules = []
+    if len(buf) >= OFF_RULES + RULE_CAP * 120:
+        for i in range(min(RULE_CAP, c6['rules_active'])):
+            rf = struct.unpack_from(RULE_FMT, buf, OFF_RULES + i * 120)
+            rules.append({'index': i, 'enabled': rf[0], 'type': rf[1], 'severity': rf[2],
+                          'port': rf[3], 'ip': v4_str(rf[4]), 'mask': v4_str(rf[5]),
+                          'match_count': rf[6], 'domain': rf[8].split(b'\0', 1)[0].decode('ascii', 'replace')})
+    hits = []
+    if len(buf) >= OFF_RULE_HITS + RULE_HIT_CAP * 112:
+        hw = r_raw[11]
+        for idx in range(max(0, hw - RULE_HIT_CAP), hw):
+            hf = struct.unpack_from(RULE_HIT_FMT, buf, OFF_RULE_HITS + (idx % RULE_HIT_CAP) * 112)
+            if hf[0]:
+                hits.append({'seq': hf[0], 'ts_ms': hf[1], 'rule_idx': hf[2], 'severity': hf[3],
+                             'client_ip': v4_str(hf[4]), 'event_seq': hf[5], 'dst_ip': v4_str(hf[6]),
+                             'dst_port': hf[7], 'host': hf[8].split(b'\0', 1)[0].decode('ascii', 'replace')})
     return {
         'hdr': hdr,
         'lock': lock,
@@ -223,6 +316,11 @@ def decode_shm(buf):
         'clients': clients,
         'alerts': alerts,
         'events': events,
+        'core6': c6,
+        'rules': rules,
+        'rule_hits': hits,
+        'risk': {'score': list(risk[:64]), 'port_scan': list(risk[64:128]), 'high_fanout': list(risk[128:192]),
+                 'flow_flood': list(risk[192:256]), 'watch_hits': list(risk[256:320]), 'last_ms': list(risk[320:384])},
     }
 
 
@@ -232,23 +330,28 @@ def cmd_start(tgt, args):
     tgt.run(
         'echo 0 > /sys/kernel/debug/ppe/audit_dpi_mode; '
         'echo "stop 4" > /sys/kernel/debug/airoha_npu_aux/ctrl; '
-        'echo "stop 5" > /sys/kernel/debug/airoha_npu_aux/ctrl'
+        'echo "stop 5" > /sys/kernel/debug/airoha_npu_aux/ctrl; '
+        'echo "stop 6" > /sys/kernel/debug/airoha_npu_aux/ctrl'
     )
     time.sleep(0.1)
     tgt.run('cat > /sys/kernel/debug/airoha_npu_aux/payload', input_bytes=payload)
-    # Start Core 5 first (with arg=1 to reset SHM cleanly), then Core 4, then enable PPE DPI mode
+    # Start Core 5 first (with arg=1 to reset SHM cleanly), then Core 4/Core 6, then enable PPE DPI mode
     core4_arg = (args.port_scan_thresh & 0xFF) | ((args.fanout_thresh & 0xFF) << 8)
     tgt.run(f'echo "run 5 84420000 1" > /sys/kernel/debug/airoha_npu_aux/ctrl')
     time.sleep(0.15)
     tgt.run(f'echo "run 4 84420000 {core4_arg:x}" > /sys/kernel/debug/airoha_npu_aux/ctrl')
+    tgt.run('echo "run 6 84420000 0" > /sys/kernel/debug/airoha_npu_aux/ctrl')
     time.sleep(0.1)
     tgt.run(f'echo {args.dpi_mode} > /sys/kernel/debug/ppe/audit_dpi_mode')
     time.sleep(0.15)
-    d = decode_shm(tgt.read_shm(0x1000))
+    if args.rules:
+        load_rules(tgt, Path(args.rules))
+    d = decode_shm(tgt.read_shm())
     print(
         f"Started: magic=0x{d['hdr']['magic']:08x} "
         f"core4={STATE_NAMES.get(d['hdr']['core4_state'])} "
         f"core5={STATE_NAMES.get(d['hdr']['core5_state'])} "
+        f"core6={STATE_NAMES.get(d['core6']['core6_state'])} "
         f"dpi_mode={args.dpi_mode} foe_base=0x{d['stats']['foe_tb_base']:08x}"
     )
 
@@ -257,13 +360,14 @@ def cmd_stop(tgt, _args):
     tgt.run(
         'echo 0 > /sys/kernel/debug/ppe/audit_dpi_mode; '
         'echo "stop 5" > /sys/kernel/debug/airoha_npu_aux/ctrl; '
-        'echo "stop 4" > /sys/kernel/debug/airoha_npu_aux/ctrl'
+        'echo "stop 4" > /sys/kernel/debug/airoha_npu_aux/ctrl; '
+        'echo "stop 6" > /sys/kernel/debug/airoha_npu_aux/ctrl'
     )
     time.sleep(0.15)
-    d = decode_shm(tgt.read_shm(0x1000))
+    d = decode_shm(tgt.read_shm())
     print(
         f"Stopped: core4={STATE_NAMES.get(d['hdr']['core4_state'])} "
-        f"core5={STATE_NAMES.get(d['hdr']['core5_state'])} "
+        f"core5={STATE_NAMES.get(d['hdr']['core5_state'])} core6={STATE_NAMES.get(d['core6']['core6_state'])} "
         f"rx16_dpi={d['stats']['rx16_crsn_dpi']} dpi_clears={d['stats']['dpi_clears_ok']} "
         f"alerts={d['stats']['alerts_total']}"
     )
@@ -292,6 +396,10 @@ def cmd_status(tgt, args):
         f"hb={h['core5_heartbeat']}ms polls={h['core5_polls']} err={h['core5_error']} "
         f"rx16_pkts={s['rx16_pkts']} crsn_dpi={s['rx16_crsn_dpi']} other={s['rx16_other']}"
     )
+    c6 = d['core6']
+    print(f"  Core 6: {STATE_NAMES.get(c6['core6_state'], c6['core6_state'])} "
+          f"hb={c6['core6_heartbeat']}ms loops={c6['core6_loops']} err={c6['core6_error']} "
+          f"rules={c6['rules_active']} hits={c6['rule_hits_total']}")
     print(
         f"  DPI Clears: ok={s['dpi_clears_ok']} (sram={s['dpi_clears_sram']} dram={s['dpi_clears_dram']} busy={s['dpi_clear_busy']}) "
         f"L7: tls={s['l7_tls']} http={s['l7_http']} dns={s['l7_dns']} quic={s['l7_quic']} other={s['l7_other']}"
@@ -365,11 +473,11 @@ def cmd_clients(tgt, args):
     if args.json:
         print(json.dumps(d['clients'], indent=2))
         return
-    print(f"{'Client IP':16s} {'Active':>6s} {'NewWin':>6s} {'Ports':>6s} {'DstIPs':>6s} {'Alerts':>8s}")
+    print(f"{'Client IP':16s} {'Active':>6s} {'NewWin':>6s} {'Ports':>6s} {'DstIPs':>6s} {'Alerts':>8s} {'Risk':>4s} {'Watch':>5s}")
     for c in sorted(d['clients'], key=lambda x: (-x['active_flows'], x['ip'])):
         print(
             f"{c['ip']:16s} {c['active_flows']:6d} {c['new_flows_win']:6d} "
-            f"{c['uniq_dports']:6d} {c['uniq_dips']:6d} {c['alert_mask']:#8x}"
+            f"{c['uniq_dports']:6d} {c['uniq_dips']:6d} {c['alert_mask']:#8x} {c['risk_score']:4d} {c['watch_hits']:5d}"
         )
 
 
@@ -388,16 +496,17 @@ def main():
     p.add_argument('--local', action='store_true', help='Run locally on the router')
     sub = p.add_subparsers(dest='cmd', required=True)
 
-    ps = sub.add_parser('start', help='Load payload, start Core 4 & Core 5, enable PPE DPI')
+    ps = sub.add_parser('start', help='Load payload, start Core 4/5/6, enable PPE DPI')
     ps.add_argument('binary', help='Path to npu_audit.bin')
     ps.add_argument('--dpi-mode', type=int, default=1, choices=[1, 2],
                     help='PPE DPI mode: 1=L7 ports (53/80/443/8080/8443), 2=all bound L4 flows')
     ps.add_argument('--port-scan-thresh', type=int, default=20)
     ps.add_argument('--fanout-thresh', type=int, default=30)
+    ps.add_argument('--rules', help='JSON watchlist loaded after cores start')
 
-    sub.add_parser('stop', help='Disable PPE DPI and stop Core 4 & Core 5')
+    sub.add_parser('stop', help='Disable PPE DPI and stop Core 4/5/6')
 
-    pst = sub.add_parser('status', help='Show Core 4/5 status, counters, and GDM MIB')
+    pst = sub.add_parser('status', help='Show Core 4/5/6 status, counters, and GDM MIB')
     pst.add_argument('--json', action='store_true')
 
     pw = sub.add_parser('watch', help='Stream L7 events and anomaly alerts')
@@ -413,6 +522,10 @@ def main():
     pe = sub.add_parser('events', help='Dump current L7 event ring')
     pe.add_argument('--json', action='store_true')
 
+    pr = sub.add_parser('rules', help='Show watchlist, or load a JSON watchlist')
+    pr.add_argument('file', nargs='?')
+    sub.add_parser('hits', help='Show watchlist rule hits')
+
     args = p.parse_args()
     tgt = Target(args.host, local=args.local)
     {
@@ -423,6 +536,8 @@ def main():
         'alerts': cmd_alerts,
         'clients': cmd_clients,
         'events': cmd_events,
+        'rules': cmd_rules,
+        'hits': cmd_hits,
     }[args.cmd](tgt, args)
 
 

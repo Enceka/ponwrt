@@ -58,6 +58,7 @@ struct parsed_pkt {
 	uint16_t dst_port;
 	uint16_t aux_u16;
 	uint16_t host_len;
+	uint32_t flags;
 	char host[96];
 };
 
@@ -118,6 +119,244 @@ static inline uint8_t ascii_lower(uint8_t c)
 	return c;
 }
 
+/* ---------- Text-only SHA-256/HKDF/AES helpers for QUIC Initial ---------- */
+
+static uint32_t rotr32(uint32_t x, uint32_t n)
+{
+	return (x >> n) | (x << (32U - n));
+}
+
+static void sha_constants(volatile uint32_t constants[64])
+{
+	constants[0]=0x428a2f98U; constants[1]=0x71374491U;
+	constants[2]=0xb5c0fbcfU; constants[3]=0xe9b5dba5U;
+	constants[4]=0x3956c25bU; constants[5]=0x59f111f1U;
+	constants[6]=0x923f82a4U; constants[7]=0xab1c5ed5U;
+	constants[8]=0xd807aa98U; constants[9]=0x12835b01U;
+	constants[10]=0x243185beU; constants[11]=0x550c7dc3U;
+	constants[12]=0x72be5d74U; constants[13]=0x80deb1feU;
+	constants[14]=0x9bdc06a7U; constants[15]=0xc19bf174U;
+	constants[16]=0xe49b69c1U; constants[17]=0xefbe4786U;
+	constants[18]=0x0fc19dc6U; constants[19]=0x240ca1ccU;
+	constants[20]=0x2de92c6fU; constants[21]=0x4a7484aaU;
+	constants[22]=0x5cb0a9dcU; constants[23]=0x76f988daU;
+	constants[24]=0x983e5152U; constants[25]=0xa831c66dU;
+	constants[26]=0xb00327c8U; constants[27]=0xbf597fc7U;
+	constants[28]=0xc6e00bf3U; constants[29]=0xd5a79147U;
+	constants[30]=0x06ca6351U; constants[31]=0x14292967U;
+	constants[32]=0x27b70a85U; constants[33]=0x2e1b2138U;
+	constants[34]=0x4d2c6dfcU; constants[35]=0x53380d13U;
+	constants[36]=0x650a7354U; constants[37]=0x766a0abbU;
+	constants[38]=0x81c2c92eU; constants[39]=0x92722c85U;
+	constants[40]=0xa2bfe8a1U; constants[41]=0xa81a664bU;
+	constants[42]=0xc24b8b70U; constants[43]=0xc76c51a3U;
+	constants[44]=0xd192e819U; constants[45]=0xd6990624U;
+	constants[46]=0xf40e3585U; constants[47]=0x106aa070U;
+	constants[48]=0x19a4c116U; constants[49]=0x1e376c08U;
+	constants[50]=0x2748774cU; constants[51]=0x34b0bcb5U;
+	constants[52]=0x391c0cb3U; constants[53]=0x4ed8aa4aU;
+	constants[54]=0x5b9cca4fU; constants[55]=0x682e6ff3U;
+	constants[56]=0x748f82eeU; constants[57]=0x78a5636fU;
+	constants[58]=0x84c87814U; constants[59]=0x8cc70208U;
+	constants[60]=0x90befffaU; constants[61]=0xa4506cebU;
+	constants[62]=0xbef9a3f7U; constants[63]=0xc67178f2U;
+}
+
+static void sha256_compress(uint32_t *s, const uint8_t *b)
+{
+	uint32_t w[16], a, bb, c, d, e, f, g, h;
+	volatile uint32_t constants[64];
+	sha_constants(constants);
+	for (uint32_t i = 0; i < 16; i++)
+		w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+		       ((uint32_t)b[i * 4 + 2] << 8) | b[i * 4 + 3];
+	a = s[0]; bb = s[1]; c = s[2]; d = s[3]; e = s[4]; f = s[5]; g = s[6]; h = s[7];
+	for (uint32_t i = 0; i < 64; i++) {
+		if (i >= 16U) {
+			uint32_t prev15 = w[(i - 15U) & 15U];
+			uint32_t prev2 = w[(i - 2U) & 15U];
+			uint32_t sigma0 = rotr32(prev15, 7) ^ rotr32(prev15, 18) ^ (prev15 >> 3);
+			uint32_t sigma1 = rotr32(prev2, 17) ^ rotr32(prev2, 19) ^ (prev2 >> 10);
+			w[i & 15U] += sigma0 + w[(i - 7U) & 15U] + sigma1;
+		}
+		uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+		uint32_t ch = (e & f) ^ (~e & g);
+		uint32_t t1 = h + s1 + ch + constants[i] + w[i & 15U];
+		uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+		uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+		uint32_t t2 = s0 + maj;
+		h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+	}
+	s[0] += a; s[1] += bb; s[2] += c; s[3] += d;
+	s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+}
+
+struct sha256_ctx {
+	uint32_t state[8];
+	uint32_t bytes;
+	uint32_t used;
+	uint8_t block[64];
+};
+
+static void sha256_init(struct sha256_ctx *ctx)
+{
+	ctx->state[0] = 0x6a09e667U; ctx->state[1] = 0xbb67ae85U;
+	ctx->state[2] = 0x3c6ef372U; ctx->state[3] = 0xa54ff53aU;
+	ctx->state[4] = 0x510e527fU; ctx->state[5] = 0x9b05688cU;
+	ctx->state[6] = 0x1f83d9abU; ctx->state[7] = 0x5be0cd19U;
+	ctx->bytes = 0; ctx->used = 0;
+}
+
+static void sha256_update(struct sha256_ctx *ctx, const volatile uint8_t *in, uint32_t len)
+{
+	ctx->bytes += len;
+	for (uint32_t index = 0; index < len; index++) {
+		ctx->block[ctx->used++] = in[index];
+		if (ctx->used == 64U) {
+			sha256_compress(ctx->state, ctx->block);
+			ctx->used = 0;
+		}
+	}
+}
+
+static void sha256_final(struct sha256_ctx *ctx, uint8_t out[32])
+{
+	uint32_t bits_lo = ctx->bytes << 3, bits_hi = ctx->bytes >> 29;
+	ctx->block[ctx->used++] = 0x80;
+	if (ctx->used > 56U) {
+		while (ctx->used < 64U) ctx->block[ctx->used++] = 0;
+		sha256_compress(ctx->state, ctx->block);
+		ctx->used = 0;
+	}
+	while (ctx->used < 56U) ctx->block[ctx->used++] = 0;
+	for (uint32_t index = 0; index < 4; index++) {
+		ctx->block[56 + index] = (uint8_t)(bits_hi >> (24U - index * 8U));
+		ctx->block[60 + index] = (uint8_t)(bits_lo >> (24U - index * 8U));
+	}
+	sha256_compress(ctx->state, ctx->block);
+	for (uint32_t i = 0; i < 8; i++) {
+		out[i * 4] = (uint8_t)(ctx->state[i] >> 24); out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
+		out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8); out[i * 4 + 3] = (uint8_t)ctx->state[i];
+	}
+}
+
+static void sha256(const volatile uint8_t *in, uint32_t len, uint8_t out[32])
+{
+	struct sha256_ctx ctx;
+	sha256_init(&ctx);
+	sha256_update(&ctx, in, len);
+	sha256_final(&ctx, out);
+}
+
+static void hmac_sha256(const volatile uint8_t *key, uint32_t klen, const volatile uint8_t *msg,
+				uint32_t mlen, uint8_t out[32])
+{
+	uint8_t k0[64], pad[64], inner[32];
+	struct sha256_ctx ctx;
+	for (uint32_t i = 0; i < 64; i++) k0[i] = 0;
+	if (klen > 64U) { sha256(key, klen, k0); } else for (uint32_t i = 0; i < klen; i++) k0[i] = key[i];
+	for (uint32_t i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x36U;
+	sha256_init(&ctx); sha256_update(&ctx, pad, 64); sha256_update(&ctx, msg, mlen); sha256_final(&ctx, inner);
+	for (uint32_t i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5cU;
+	sha256_init(&ctx); sha256_update(&ctx, pad, 64); sha256_update(&ctx, inner, 32); sha256_final(&ctx, out);
+}
+
+static void hkdf_extract(const volatile uint8_t *salt, const volatile uint8_t *ikm, uint32_t ilen,
+				 uint8_t out[32])
+{
+	hmac_sha256(salt, 20, ikm, ilen, out);
+}
+
+static void hkdf_expand_label(const uint8_t *secret, const volatile uint8_t *label,
+				      uint32_t llen, uint8_t *out, uint32_t olen)
+{
+	uint8_t info[64], t[32];
+	uint32_t n = 0;
+	info[n++] = (uint8_t)(olen >> 8); info[n++] = (uint8_t)olen;
+	info[n++] = (uint8_t)(6U + llen);
+	info[n++] = 't'; info[n++] = 'l'; info[n++] = 's'; info[n++] = '1'; info[n++] = '3'; info[n++] = ' ';
+	for (uint32_t i = 0; i < llen; i++) info[n++] = label[i];
+	info[n++] = 0; /* empty context */
+	uint8_t one[65];
+	for (uint32_t i = 0; i < n; i++) one[i] = info[i];
+	one[n] = 1;
+	hmac_sha256(secret, 32, one, n + 1U, t);
+	for (uint32_t i = 0; i < olen; i++) out[i] = t[i];
+}
+
+static uint8_t aes_xtime(uint8_t x) { return (uint8_t)((x << 1) ^ ((x >> 7) * 0x1bU)); }
+static uint8_t aes_gfmul(uint8_t a, uint8_t b)
+{
+	uint8_t r = 0;
+	for (uint32_t i = 0; i < 8; i++) { if (b & 1U) r ^= a; a = aes_xtime(a); b >>= 1; }
+	return r;
+}
+static uint8_t aes_sbox(uint8_t x)
+{
+	uint8_t y = x;
+	for (uint32_t index = 0; index < 6; index++) y = aes_gfmul(aes_gfmul(y, y), x);
+	y = aes_gfmul(y, y);
+	return (uint8_t)(y ^ (uint8_t)((y << 1) | (y >> 7)) ^ (uint8_t)((y << 2) | (y >> 6)) ^
+			(y << 3 | y >> 5) ^ (y << 4 | y >> 4) ^ 0x63U);
+}
+static void aes_expand(const uint8_t key[16], uint8_t rk[176])
+{
+	for (uint32_t i = 0; i < 16; i++) rk[i] = key[i];
+	uint32_t bytes = 16; uint8_t rc = 1;
+	while (bytes < 176) {
+		uint8_t t0 = rk[bytes - 4], t1 = rk[bytes - 3], t2 = rk[bytes - 2], t3 = rk[bytes - 1];
+		if ((bytes & 15U) == 0) { uint8_t q = t0; t0 = aes_sbox(t1) ^ rc; t1 = aes_sbox(t2); t2 = aes_sbox(t3); t3 = aes_sbox(q); rc = aes_xtime(rc); }
+		rk[bytes] = rk[bytes - 16] ^ t0; rk[bytes + 1] = rk[bytes - 15] ^ t1;
+		rk[bytes + 2] = rk[bytes - 14] ^ t2; rk[bytes + 3] = rk[bytes - 13] ^ t3; bytes += 4;
+	}
+}
+static void aes_encrypt_expanded(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
+{
+	uint8_t s[16];
+	for (uint32_t i = 0; i < 16; i++) s[i] = in[i] ^ rk[i];
+	for (uint32_t round = 1; round <= 10; round++) {
+		uint8_t t[16];
+		for (uint32_t i = 0; i < 16; i++) t[i] = aes_sbox(s[i]);
+		for (uint32_t c = 0; c < 4; c++) {
+			uint8_t a0=t[c*4], a1=t[c*4+1], a2=t[c*4+2], a3=t[c*4+3];
+			s[c*4] = a0; s[c*4+1] = a1; s[c*4+2] = a2; s[c*4+3] = a3;
+		}
+		uint8_t u[16];
+		for (uint32_t r = 0; r < 4; r++) for (uint32_t c = 0; c < 4; c++) u[c*4+r] = s[((c + r) & 3U) * 4 + r];
+		for (uint32_t c = 0; c < 4; c++) {
+			uint8_t a0=u[c*4], a1=u[c*4+1], a2=u[c*4+2], a3=u[c*4+3];
+			if (round != 10) { s[c*4]=aes_gfmul(a0,2)^aes_gfmul(a1,3)^a2^a3; s[c*4+1]=a0^aes_gfmul(a1,2)^aes_gfmul(a2,3)^a3; s[c*4+2]=a0^a1^aes_gfmul(a2,2)^aes_gfmul(a3,3); s[c*4+3]=aes_gfmul(a0,3)^a1^a2^aes_gfmul(a3,2); }
+			else { s[c*4]=a0; s[c*4+1]=a1; s[c*4+2]=a2; s[c*4+3]=a3; }
+		}
+		for (uint32_t i = 0; i < 16; i++) s[i] ^= rk[round * 16 + i];
+	}
+	for (uint32_t i = 0; i < 16; i++) out[i] = s[i];
+}
+
+static void aes_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+	uint8_t rk[176];
+	aes_expand(key, rk);
+	aes_encrypt_expanded(rk, in, out);
+}
+
+static void aes_ctr(const uint8_t key[16], const uint8_t iv[12], uint32_t pn,
+			    const volatile uint8_t *in, uint8_t *out, uint32_t len)
+{
+	uint8_t ctr[16], stream[16], rk[176];
+	aes_expand(key, rk);
+	for (uint32_t i = 0; i < 12; i++) ctr[i] = iv[i];
+	ctr[12] = 0; ctr[13] = 0; ctr[14] = 0; ctr[15] = 2;
+	/* QUIC nonce is IV XOR packet number encoded in the low 8 bytes. */
+	for (uint32_t i = 0; i < 4; i++) ctr[8 + i] ^= (uint8_t)(pn >> (24U - i * 8U));
+	for (uint32_t off = 0; off < len; off += 16) {
+		aes_encrypt_expanded(rk, ctr, stream);
+		uint32_t n = len - off; if (n > 16) n = 16;
+		for (uint32_t i = 0; i < n; i++) out[off + i] = in[off + i] ^ stream[i];
+		for (int i = 15; i >= 12; i--) { ctr[i]++; if (ctr[i]) break; }
+	}
+}
+
 static void zero_mem32(volatile uint32_t *dst, uint32_t words)
 {
 	for (uint32_t i = 0; i < words; i++)
@@ -126,23 +365,18 @@ static void zero_mem32(volatile uint32_t *dst, uint32_t words)
 
 /* ---------- L7 Parsers (all strictly bounds-checked, zero libc) ---------- */
 
-static uint16_t parse_tls_sni(const volatile uint8_t *p, uint32_t len,
-			      char *out, uint32_t cap)
+static uint16_t parse_tls_client_hello(const volatile uint8_t *p, uint32_t len,
+				       char *out, uint32_t cap)
 {
 	uint32_t off, hs_len, ext_end;
 
-	/* TLS record header (5B) + Handshake header (4B) + ClientHello fixed (34B) */
-	if (len < 44)
+	if (len < 4 || p[0] != 0x01)
 		return 0;
-	if (p[0] != 0x16 || p[1] != 0x03 || p[2] > 0x04)
+	hs_len = ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+	if (!cap || hs_len < 38U || hs_len + 4U > len)
 		return 0;
-	if (p[5] != 0x01) /* ClientHello */
-		return 0;
-
-	hs_len = ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 8) | p[8];
-	if (hs_len < 38)
-		return 0;
-	off = 9;
+	len = hs_len + 4U;
+	off = 4;
 	/* client_version(2) + random(32) */
 	off += 34;
 	if (off >= len)
@@ -168,7 +402,7 @@ static uint16_t parse_tls_sni(const volatile uint8_t *p, uint32_t len,
 	off += 2;
 	ext_end = off + ext_len;
 	if (ext_end > len)
-		ext_end = len;
+		return 0;
 
 	for (uint32_t iter = 0; iter < 64 && off + 4 <= ext_end; iter++) {
 		uint16_t etype = rd_be16(p + off);
@@ -201,6 +435,142 @@ static uint16_t parse_tls_sni(const volatile uint8_t *p, uint32_t len,
 		off += elen;
 	}
 	return 0;
+}
+
+static uint16_t parse_tls_sni(const volatile uint8_t *p, uint32_t len,
+			      char *out, uint32_t cap)
+{
+	if (len < 9 || p[0] != 0x16 || p[1] != 0x03 || p[2] < 0x01 || p[2] > 0x04)
+		return 0;
+	uint32_t rec_len = rd_be16(p + 3);
+	if (rec_len > len - 5U || rec_len < 4U)
+		return 0;
+	return parse_tls_client_hello(p + 5, rec_len, out, cap);
+}
+
+static uint32_t quic_varint(const volatile uint8_t *p, uint32_t len, uint32_t *v)
+{
+	if (!len) return 0;
+	uint8_t b = p[0]; uint32_t n = 1U << (b >> 6); if (n > len) return 0;
+	uint32_t x = b & 0x3fU;
+	for (uint32_t i = 1; i < n; i++) {
+		if (x > 0x00ffffffU) return 0;
+		x = (x << 8) | p[i];
+	}
+	*v = x; return n;
+}
+
+static uint32_t quic_skip_varint(const uint8_t *input, uint32_t length)
+{
+	if (!length) return 0;
+	uint32_t size = 1U << (input[0] >> 6);
+	return size <= length ? size : 0U;
+}
+
+static uint16_t quic_fallback_label(char *out, uint32_t cap, int version)
+{
+	if (version == 0) {
+		if (cap < 11U) return 0;
+		out[0]='q'; out[1]='u'; out[2]='i'; out[3]='c'; out[4]='-';
+		out[5]='d'; out[6]='r'; out[7]='a'; out[8]='f'; out[9]='t'; out[10]=0;
+		return 10;
+	}
+	if (cap < 8U) return 0;
+	out[0]='q'; out[1]='u'; out[2]='i'; out[3]='c'; out[4]='-'; out[5]='v'; out[6]=version==2?'2':'1'; out[7]=0;
+	return 7;
+}
+
+static void quic_keys(const volatile uint8_t *dcid, uint32_t dcid_len, int v2,
+		      uint8_t key[16], uint8_t iv[12], uint8_t hp[16])
+{
+	volatile uint8_t salt[20], label[10];
+	uint8_t initial[32], secret[32];
+	if (v2) {
+		salt[0]=0x0d; salt[1]=0xed; salt[2]=0xe3; salt[3]=0xde; salt[4]=0xf7;
+		salt[5]=0x00; salt[6]=0xa6; salt[7]=0xdb; salt[8]=0x81; salt[9]=0x93;
+		salt[10]=0x81; salt[11]=0xbe; salt[12]=0x6e; salt[13]=0x26; salt[14]=0x9d;
+		salt[15]=0xcb; salt[16]=0xf9; salt[17]=0xbd; salt[18]=0x2e; salt[19]=0xd9;
+	} else {
+		salt[0]=0x38; salt[1]=0x76; salt[2]=0x2c; salt[3]=0xf7; salt[4]=0xf5;
+		salt[5]=0x59; salt[6]=0x34; salt[7]=0xb3; salt[8]=0x4d; salt[9]=0x17;
+		salt[10]=0x9a; salt[11]=0xe6; salt[12]=0xa4; salt[13]=0xc8; salt[14]=0x0c;
+		salt[15]=0xad; salt[16]=0xcc; salt[17]=0xbb; salt[18]=0x7f; salt[19]=0x0a;
+	}
+	hkdf_extract(salt, dcid, dcid_len, initial);
+	label[0]='c'; label[1]='l'; label[2]='i'; label[3]='e'; label[4]='n';
+	label[5]='t'; label[6]=' '; label[7]='i'; label[8]='n';
+	hkdf_expand_label(initial, label, 9, secret, 32);
+	label[0]='q'; label[1]='u'; label[2]='i'; label[3]='c';
+	uint32_t end = 4U;
+	if (v2) { label[end++]='v'; label[end++]='2'; }
+	label[end++]=' '; label[end]='k'; label[end+1]='e'; label[end+2]='y';
+	hkdf_expand_label(secret, label, end+3, key, 16);
+	label[end]='i'; label[end+1]='v';
+	hkdf_expand_label(secret, label, end+2, iv, 12);
+	label[end]='h'; label[end+1]='p';
+	hkdf_expand_label(secret, label, end+2, hp, 16);
+}
+
+static uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
+				       char *out, uint32_t cap, uint16_t *ver_out,
+				       uint32_t *flags_out)
+{
+	if (len < 7 || (p[0] & 0xc0U) != 0xc0U) return 0;
+	uint32_t ver = rd_be32(p + 1); int v1 = ver == 1U, v2 = ver == 0x6b3343cfU;
+	if ((v1 && (p[0] & 0x30U) != 0) || (v2 && (p[0] & 0x30U) != 0x10U)) return 0;
+	if (ver_out) *ver_out = (uint16_t)ver;
+	int version = v1 ? 1 : (v2 ? 2 : 0);
+	if (!v1 && !v2) return ver ? quic_fallback_label(out, cap, version) : 0;
+	uint32_t off = 5, n;
+	uint8_t dcid_len = p[off++]; if (dcid_len > 20U || off + dcid_len + 1U > len) return quic_fallback_label(out, cap, version);
+	const volatile uint8_t *dcid = p + off; off += dcid_len;
+	uint8_t scid_len = p[off++]; if (scid_len > 20U || off + scid_len > len) return quic_fallback_label(out, cap, version); off += scid_len;
+	uint32_t token_len; n = quic_varint(p + off, len - off, &token_len); if (!n || token_len > len - off - n) return quic_fallback_label(out, cap, version); off += n + token_len;
+	uint32_t payload_len; n = quic_varint(p + off, len - off, &payload_len); if (!n) return quic_fallback_label(out, cap, version); off += n;
+	if (payload_len > len - off) payload_len = len - off;
+	uint32_t pn_offset = off;
+	if (payload_len < 20U) return quic_fallback_label(out, cap, version);
+	uint8_t key[16], iv[12], hp[16], sample[16], mask[16];
+	quic_keys(dcid, dcid_len, v2, key, iv, hp);
+	for (uint32_t i=0;i<16;i++) sample[i]=p[pn_offset+4+i];
+	aes_encrypt(hp, sample, mask);
+	uint8_t first = p[0] ^ (mask[0] & 0x0fU); uint32_t pn_len = (first & 3U) + 1U;
+	if ((first & 0x0cU) || payload_len < pn_len + 16U) return quic_fallback_label(out, cap, version);
+	uint32_t pn = 0; for (uint32_t i=0;i<pn_len;i++) { uint8_t q=p[pn_offset+i]^mask[i+1]; pn=(pn<<8)|q; }
+	uint32_t ct_len = payload_len - pn_len - 16U; if (ct_len > 1152U) ct_len=1152U;
+	uint8_t plain[1152]; aes_ctr(key, iv, pn, p + pn_offset + pn_len, plain, ct_len);
+	uint8_t crypto[1024]; uint32_t crypto_len=0, pos=0;
+	while (pos < ct_len) {
+		uint8_t ft=plain[pos++]; if (ft==0 || ft==1) continue;
+		if (ft==2 || ft==3) {
+			uint32_t value, ranges=0;
+			for (uint32_t field=0; field<4; field++) {
+				n=field==2 ? quic_varint(plain+pos,ct_len-pos,&value) :
+					quic_skip_varint(plain+pos,ct_len-pos);
+				if (!n) return quic_fallback_label(out,cap,version);
+				pos+=n; if(field==2) ranges=value;
+			}
+			if (ranges > (ct_len-pos)/2U) break;
+			uint32_t fields=ranges*2U+(ft==3 ? 3U : 0U);
+			for (uint32_t field=0;field<fields;field++) {
+				n=quic_skip_varint(plain+pos,ct_len-pos);
+				if (!n) return quic_fallback_label(out,cap,version);
+				pos+=n;
+			}
+			continue;
+		}
+		if (ft != 6) break;
+		uint32_t co, cl; n=quic_varint(plain+pos,ct_len-pos,&co); if(!n)break; pos+=n;
+		n=quic_varint(plain+pos,ct_len-pos,&cl); if(!n)break; pos+=n;
+		if (cl>ct_len-pos || co != crypto_len || cl>sizeof(crypto)-crypto_len) break;
+		for (uint32_t i=0;i<cl;i++) crypto[crypto_len+i]=plain[pos+i];
+		crypto_len+=cl;
+		pos += cl;
+	}
+	if (ver_out) *ver_out = (uint16_t)(ver & 0xffffU);
+	uint16_t host_len=parse_tls_client_hello(crypto, crypto_len, out, cap);
+	if (host_len) { if (flags_out) *flags_out |= NPU_AUDIT_L7_FLAG_SNI_DECRYPTED; return host_len; }
+	return quic_fallback_label(out, cap, version);
 }
 
 static uint16_t parse_http_host(const volatile uint8_t *p, uint32_t len,
@@ -285,40 +655,6 @@ static uint16_t parse_dns_qname(const volatile uint8_t *p, uint32_t len,
 	return 0;
 }
 
-static uint16_t parse_quic_init(const volatile uint8_t *p, uint32_t len,
-				char *out, uint32_t cap, uint16_t *ver_out)
-{
-	/* QUIC v1/v2 Initial long header: Form=1 (0x80), Fixed=1 (0x40) */
-	if (len < 20)
-		return 0;
-	if ((p[0] & 0xc0) != 0xc0)
-		return 0;
-	uint32_t ver = rd_be32(p + 1);
-	if (ver != 0x00000001U && ver != 0x6b3343cfU && (ver & 0xffffff00U) != 0xff000000U)
-		return 0;
-	if (ver == 0x00000001U && ((p[0] & 0x30) != 0x00)) /* v1 Initial = type 0 */
-		return 0;
-	if (ver == 0x6b3343cfU && ((p[0] & 0x30) != 0x10)) /* v2 Initial = type 1 */
-		return 0;
-	uint8_t dcid_len = p[5];
-	if (dcid_len > 20 || 6U + dcid_len + 1U > len)
-		return 0;
-	uint8_t scid_len = p[6U + dcid_len];
-	if (scid_len > 20 || 7U + dcid_len + scid_len > len)
-		return 0;
-
-	if (ver_out)
-		*ver_out = (uint16_t)(ver & 0xffffU);
-	if (cap >= 12) {
-		out[0] = 'q'; out[1] = 'u'; out[2] = 'i'; out[3] = 'c';
-		out[4] = '-'; out[5] = 'v';
-		out[6] = (ver == 0x6b3343cfU) ? '2' : '1';
-		out[7] = 0;
-		return 7;
-	}
-	return 0;
-}
-
 /* ---------- L2/L3/L4 + L7 Packet Decoder ---------- */
 
 static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
@@ -334,6 +670,7 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 	out->dst_port = 0;
 	out->aux_u16 = 0;
 	out->host_len = 0;
+	out->flags = 0;
 	out->host[0] = 0;
 	for (uint32_t i = 0; i < 4; i++) {
 		out->src_ip[i] = 0;
@@ -429,7 +766,7 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 		app_off = l4_off + doff;
 		app_len = l3_end - app_off;
 		if (app_len > 0) {
-			uint16_t n = parse_tls_sni(pkt + app_off, app_len,
+				uint16_t n = parse_tls_sni(pkt + app_off, app_len,
 						   out->host, sizeof(out->host));
 			if (n > 0) {
 				out->l7_type = NPU_AUDIT_L7_TLS_SNI;
@@ -470,11 +807,11 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 			}
 			if (out->dst_port == 443 || out->dst_port == 8443) {
 				uint16_t qver = 0;
-				uint16_t n = parse_quic_init(pkt + app_off, app_len,
-							     out->host, sizeof(out->host),
-							     &qver);
+				uint16_t n = parse_quic_initial_sni(pkt + app_off, app_len,
+						out->host, sizeof(out->host), &qver, &out->flags);
 				if (n > 0) {
-					out->l7_type = NPU_AUDIT_L7_QUIC_INIT;
+					out->l7_type = (out->flags & NPU_AUDIT_L7_FLAG_SNI_DECRYPTED) ?
+						NPU_AUDIT_L7_QUIC_SNI : NPU_AUDIT_L7_QUIC_INIT;
 					out->aux_u16 = qver;
 					out->host_len = n;
 					return 1;
@@ -639,7 +976,8 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	if ((uint32_t)(widx - rings->l7_read_idx) >= NPU_AUDIT_L7_CAP)
 		rings->l7_overflow++;
 
-	ev->seq = widx + 1U;
+	ev->seq = 0;
+	mem_fence();
 	ev->ts_ms = ts_ms;
 	ev->qdma_id = qdma_id;
 	ev->foe_hash = foe_hash;
@@ -650,7 +988,7 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	ev->pkt_len = pkt_len;
 	ev->ip_ver = pkt->ip_ver;
 	ev->dpi_cleared = dpi_cleared;
-	ev->flags = 0;
+	ev->flags = pkt->flags;
 	for (uint32_t i = 0; i < 4; i++) {
 		ev->src_ip[i] = pkt->src_ip[i];
 		ev->dst_ip[i] = pkt->dst_ip[i];
@@ -662,6 +1000,7 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	for (uint32_t i = 0; i < 96; i++)
 		ev->host[i] = pkt->host[i];
 
+	ev->seq = widx + 1U;
 	mem_fence();
 	rings->l7_write_idx = widx + 1U;
 	mem_fence();
@@ -748,7 +1087,8 @@ static uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
 					stats->l7_http++;
 				else if (pkt.l7_type == NPU_AUDIT_L7_DNS_QUERY)
 					stats->l7_dns++;
-				else if (pkt.l7_type == NPU_AUDIT_L7_QUIC_INIT)
+				else if (pkt.l7_type == NPU_AUDIT_L7_QUIC_INIT ||
+					 pkt.l7_type == NPU_AUDIT_L7_QUIC_SNI)
 					stats->l7_quic++;
 				if (!emitted) {
 					emit_l7_event(rings, ev_ring, ts_ms, qdma_id,
@@ -829,12 +1169,15 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	volatile uint16_t *foe_sig =
 		(volatile uint16_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_SIG);
 
-	if (hdr->magic != NPU_AUDIT_MAGIC || (arg & 1U)) {
+	if (hdr->magic != NPU_AUDIT_MAGIC || hdr->version != NPU_AUDIT_ABI_VERSION || (arg & 1U)) {
 		zero_mem32((volatile uint32_t *)hdr, sizeof(*hdr) / 4U);
 		zero_mem32((volatile uint32_t *)lock, sizeof(*lock) / 4U);
 		zero_mem32((volatile uint32_t *)stats, sizeof(*stats) / 4U);
 		zero_mem32((volatile uint32_t *)rings, sizeof(*rings) / 4U);
-		hdr->magic = NPU_AUDIT_MAGIC;
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_CORE6_HDR), sizeof(struct npu_audit_core6_hdr) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULE_HITS), (NPU_AUDIT_RULE_HIT_CAP * sizeof(struct npu_audit_rule_hit)) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RISK), sizeof(struct npu_audit_risk) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULES), (NPU_AUDIT_MAX_RULES * sizeof(struct npu_audit_rule)) / 4U);
 		hdr->version = NPU_AUDIT_ABI_VERSION;
 		hdr->max_sample_pkts = NPU_AUDIT_DEF_MAX_SAMPLE_PKTS;
 		hdr->port_scan_thresh = NPU_AUDIT_DEF_PORT_SCAN_THRESH;
@@ -844,6 +1187,9 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		rings->l7_capacity = NPU_AUDIT_L7_CAP;
 		rings->alert_capacity = NPU_AUDIT_ALERT_CAP;
 		rings->client_capacity = NPU_AUDIT_MAX_CLIENTS;
+		rings->rule_hit_capacity = NPU_AUDIT_RULE_HIT_CAP;
+		mem_fence();
+		hdr->magic = NPU_AUDIT_MAGIC;
 	}
 
 	/* Reset Core 5 per-FOE tracking arrays */
@@ -1028,7 +1374,8 @@ static void emit_alert(volatile struct npu_audit_ring_meta *rings,
 	if ((uint32_t)(widx - rings->alert_read_idx) >= NPU_AUDIT_ALERT_CAP)
 		rings->alert_overflow++;
 
-	al->seq = widx + 1U;
+	al->seq = 0;
+	mem_fence();
 	al->ts_ms = ts_ms;
 	al->alert_type = alert_type;
 	al->proto = 0;
@@ -1041,6 +1388,7 @@ static void emit_alert(volatile struct npu_audit_ring_meta *rings,
 	for (uint32_t i = 0; i < 6; i++)
 		al->reserved[i] = 0;
 
+	al->seq = widx + 1U;
 	mem_fence();
 	rings->alert_write_idx = widx + 1U;
 	stats->alerts_total++;
@@ -1306,6 +1654,226 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	return scans;
 }
 
+/* ---------- Core 6: watchlist matcher and per-client risk scorer ---------- */
+
+#endif
+
+static int c6_domain_equal(const char *a, const volatile char *b, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		uint8_t x = ascii_lower((uint8_t)a[i]);
+		uint8_t y = ascii_lower((uint8_t)b[i]);
+		if (x != y) return 0;
+	}
+	return 1;
+}
+
+static int c6_rule_match(const struct npu_audit_rule *r,
+			 const struct npu_audit_l7_event *ev)
+{
+	if (!r->enabled) return 0;
+	if (r->type == NPU_AUDIT_RULE_DST_IP)
+		return ev->ip_ver == 4U && ((ev->dst_ip[0] & r->mask) == (r->ip & r->mask));
+	if (r->type == NPU_AUDIT_RULE_DST_PORT)
+		return ev->dst_port == (uint16_t)r->port;
+	uint32_t hlen = ev->host_len; if (hlen > 95U) hlen = 95U;
+	uint32_t plen = 0; while (plen < sizeof(r->domain) && r->domain[plen]) plen++;
+	uint32_t start = 0;
+	if (r->type == NPU_AUDIT_RULE_DOMAIN_SUFFIX) {
+		if (plen >= 2U && r->domain[0] == '*' && r->domain[1] == '.') start = 2U;
+		else if (plen && r->domain[0] == '.') start = 1U;
+	}
+	if (plen == start || !hlen) return 0;
+	if (r->type == NPU_AUDIT_RULE_DOMAIN_EXACT)
+		return plen - start == hlen && c6_domain_equal(ev->host, r->domain + start, hlen);
+	if (r->type == NPU_AUDIT_RULE_DOMAIN_SUFFIX) {
+		if (plen <= start || hlen < plen - start) return 0;
+		uint32_t slen = plen - start;
+		if (c6_domain_equal(ev->host + hlen - slen, r->domain + start, slen))
+			return hlen == slen || ev->host[hlen - slen - 1U] == '.';
+	}
+	return 0;
+}
+
+static uint32_t c6_severity_points(uint32_t sev)
+{
+	if (sev == NPU_AUDIT_RULE_SEV_HIGH) return 40U;
+	if (sev == NPU_AUDIT_RULE_SEV_MED) return 25U;
+	return 10U;
+}
+
+static void c6_decay_client(volatile struct npu_audit_risk *risk, uint32_t client, uint32_t now)
+{
+	uint32_t elapsed = (uint32_t)(now - risk->last_ms[client]) / 1000U;
+	if (!elapsed) return;
+	uint32_t score = risk->score[client];
+	risk->score[client] = (uint8_t)(score > elapsed ? score - elapsed : 0U);
+	risk->last_ms[client] += elapsed * 1000U;
+}
+
+static void c6_add_risk(volatile struct npu_audit_risk *risk, uint32_t c,
+				uint32_t points, uint32_t kind, uint32_t now)
+{
+	if (c >= NPU_AUDIT_MAX_CLIENTS) return;
+	c6_decay_client(risk, c, now);
+	uint32_t s = risk->score[c] + points; risk->score[c] = (uint8_t)(s > 100U ? 100U : s);
+	if (kind == 1U && risk->port_scan[c] != 65535U) risk->port_scan[c]++;
+	if (kind == 2U && risk->high_fanout[c] != 65535U) risk->high_fanout[c]++;
+	if (kind == 3U && risk->flow_flood[c] != 65535U) risk->flow_flood[c]++;
+}
+
+static void c6_decay(volatile struct npu_audit_risk *risk, uint32_t count, uint32_t now)
+{
+	if (count > NPU_AUDIT_MAX_CLIENTS) count = NPU_AUDIT_MAX_CLIENTS;
+	for (uint32_t i = 0; i < count; i++) {
+		c6_decay_client(risk, i, now);
+	}
+}
+
+#ifndef NPU_AUDIT_HOST_TEST
+static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slot)
+{
+	(void)arg;
+	volatile struct npu_audit_hdr *hdr = (volatile struct npu_audit_hdr *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_HDR);
+	volatile struct npu_audit_core6_hdr *c6 = (volatile struct npu_audit_core6_hdr *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_CORE6_HDR);
+	volatile struct npu_audit_ring_meta *rings = (volatile struct npu_audit_ring_meta *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RINGS);
+	volatile struct npu_audit_client *clients = (volatile struct npu_audit_client *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_CLIENTS);
+	volatile struct npu_audit_alert *alerts = (volatile struct npu_audit_alert *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_ALERTS);
+	volatile struct npu_audit_l7_event *events = (volatile struct npu_audit_l7_event *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_L7_EVENTS);
+	volatile struct npu_audit_rule *rules = (volatile struct npu_audit_rule *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULES);
+	volatile struct npu_audit_rule_hit *hits = (volatile struct npu_audit_rule_hit *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULE_HITS);
+	volatile struct npu_audit_risk *risk = (volatile struct npu_audit_risk *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RISK);
+	uint32_t wait_start = rd_mcycle();
+	while (hdr->magic != NPU_AUDIT_MAGIC && slot->cmd != NPU_AUX_CMD_STOP &&
+	       (uint32_t)(rd_mcycle() - wait_start) < 200U * NPU_CYCLES_PER_MS) { }
+	mem_fence();
+	if (slot->cmd == NPU_AUX_CMD_STOP) {
+		c6->core6_state = NPU_AUDIT_STATE_STOPPED;
+		mem_fence();
+		return c6->rule_hits_total;
+	}
+	if (hdr->magic != NPU_AUDIT_MAGIC || hdr->version != NPU_AUDIT_ABI_VERSION) {
+		c6->core6_error = 1;
+		c6->core6_state = NPU_AUDIT_STATE_ERROR;
+		mem_fence();
+		return 0xdead0061U;
+	}
+	c6->core6_error = 0;
+	rings->rule_hit_capacity = NPU_AUDIT_RULE_HIT_CAP;
+	c6->core6_state = NPU_AUDIT_STATE_RUNNING;
+	mem_fence();
+	uint32_t l7_cursor = c6->l7_cursor, alert_cursor = c6->alert_cursor;
+	uint32_t previous_cycles = rd_mcycle(), remainder_cycles = 0;
+	uint32_t now_ms = c6->core6_heartbeat;
+	uint32_t client_ips[NPU_AUDIT_MAX_CLIENTS];
+	for (uint32_t client = 0; client < NPU_AUDIT_MAX_CLIENTS; client++)
+		client_ips[client] = clients[client].ip_hbo;
+	while (slot->cmd != NPU_AUX_CMD_STOP) {
+		uint32_t cycles = rd_mcycle(), delta = cycles - previous_cycles;
+		previous_cycles = cycles;
+		now_ms += delta / NPU_CYCLES_PER_MS;
+		remainder_cycles += delta % NPU_CYCLES_PER_MS;
+		if (remainder_cycles >= NPU_CYCLES_PER_MS) {
+			remainder_cycles -= NPU_CYCLES_PER_MS;
+			now_ms++;
+		}
+		uint32_t l7_write = rings->l7_write_idx;
+		if (l7_write - l7_cursor > NPU_AUDIT_L7_CAP)
+			l7_cursor = l7_write - NPU_AUDIT_L7_CAP;
+		uint32_t alert_write = rings->alert_write_idx;
+		if (alert_write - alert_cursor > NPU_AUDIT_ALERT_CAP)
+			alert_cursor = alert_write - NPU_AUDIT_ALERT_CAP;
+		mem_fence();
+		uint32_t active = rings->client_count;
+		if (active > NPU_AUDIT_MAX_CLIENTS) active = NPU_AUDIT_MAX_CLIENTS;
+		for (uint32_t client = 0; client < active; client++) {
+			uint32_t ip = clients[client].ip_hbo;
+			if (client_ips[client] == ip) continue;
+			client_ips[client] = ip;
+			risk->score[client] = 0;
+			risk->port_scan[client] = 0;
+			risk->high_fanout[client] = 0;
+			risk->flow_flood[client] = 0;
+			risk->watch_hits[client] = 0;
+			risk->last_ms[client] = now_ms;
+		}
+		uint32_t rules_active = c6->rules_active;
+		if (rules_active > NPU_AUDIT_MAX_RULES) rules_active = NPU_AUDIT_MAX_RULES;
+		for (; l7_cursor != l7_write; l7_cursor++) {
+			struct npu_audit_l7_event event;
+			volatile struct npu_audit_l7_event *source = &events[l7_cursor % NPU_AUDIT_L7_CAP];
+			for (uint32_t byte = 0; byte < sizeof(event); byte++)
+				((uint8_t *)&event)[byte] = ((volatile uint8_t *)source)[byte];
+			mem_fence();
+			if (event.seq != l7_cursor + 1U || source->seq != event.seq) continue;
+			for (uint32_t rule_index = 0; rule_index < rules_active; rule_index++) {
+				struct npu_audit_rule rule;
+				uint32_t generation = c6->rules_gen;
+				if (generation & 1U) break;
+				mem_fence();
+				for (uint32_t byte = 0; byte < sizeof(rule); byte++)
+					((uint8_t *)&rule)[byte] = ((volatile uint8_t *)&rules[rule_index])[byte];
+				mem_fence();
+				if (generation != c6->rules_gen || !c6_rule_match(&rule, &event)) continue;
+				uint32_t write_index = rings->rule_hit_write_idx;
+				volatile struct npu_audit_rule_hit *hit = &hits[write_index % NPU_AUDIT_RULE_HIT_CAP];
+				if (write_index - rings->rule_hit_read_idx >= NPU_AUDIT_RULE_HIT_CAP)
+					rings->rule_hit_overflow++;
+				hit->seq = 0;
+				mem_fence();
+				hit->ts_ms = event.ts_ms;
+				hit->rule_idx = rule_index;
+				hit->severity = rule.severity;
+				hit->client_ip = event.src_ip[0];
+				hit->event_seq = event.seq;
+				hit->dst_ip = event.dst_ip[0];
+				hit->dst_port = event.dst_port;
+				for (uint32_t byte = 0; byte < sizeof(hit->host); byte++)
+					hit->host[byte] = byte < event.host_len && byte < 79U ? event.host[byte] : 0;
+				hit->seq = write_index + 1U;
+				mem_fence();
+				rings->rule_hit_write_idx = write_index + 1U;
+				c6->rule_hits_total++;
+				rules[rule_index].match_count++;
+				for (uint32_t client = 0; client < active; client++) {
+					if (event.ip_ver != 4U || clients[client].ip_hbo != event.src_ip[0]) continue;
+					c6_add_risk(risk, client, c6_severity_points(rule.severity), 0, now_ms);
+					if (risk->watch_hits[client] != 65535U) risk->watch_hits[client]++;
+					break;
+				}
+			}
+		}
+		for (; alert_cursor != alert_write; alert_cursor++) {
+			struct npu_audit_alert alert;
+			volatile struct npu_audit_alert *source = &alerts[alert_cursor % NPU_AUDIT_ALERT_CAP];
+			for (uint32_t byte = 0; byte < sizeof(alert); byte++)
+				((uint8_t *)&alert)[byte] = ((volatile uint8_t *)source)[byte];
+			mem_fence();
+			if (alert.seq != alert_cursor + 1U || source->seq != alert.seq ||
+			    alert.alert_type < 1U || alert.alert_type > 3U) continue;
+			for (uint32_t client = 0; client < active; client++) {
+				if (clients[client].ip_hbo != alert.client_ip) continue;
+				uint32_t points = alert.alert_type == NPU_AUDIT_ALERT_PORT_SCAN ? 30U :
+					(alert.alert_type == NPU_AUDIT_ALERT_HIGH_FANOUT ? 25U : 20U);
+				c6_add_risk(risk, client, points, alert.alert_type, now_ms);
+				break;
+			}
+		}
+		if (now_ms - c6->last_decay_ms >= 1000U) {
+			c6_decay(risk, active, now_ms);
+			c6->last_decay_ms = now_ms;
+		}
+		c6->core6_heartbeat = now_ms;
+		c6->core6_loops++;
+		c6->l7_cursor = l7_cursor;
+		c6->alert_cursor = alert_cursor;
+		mem_fence();
+	}
+	c6->core6_state = NPU_AUDIT_STATE_STOPPED;
+	mem_fence();
+	return c6->rule_hits_total;
+}
+
 __attribute__((section(".text.entry")))
 uint32_t _start(uint32_t hart_id, uint32_t arg, volatile struct airoha_npu_aux_slot *slot)
 {
@@ -1313,6 +1881,8 @@ uint32_t _start(uint32_t hart_id, uint32_t arg, volatile struct airoha_npu_aux_s
 		return run_core4(arg, slot);
 	if (hart_id == 5U)
 		return run_core5(arg, slot);
+	if (hart_id == 6U)
+		return run_core6(arg, slot);
 	return 0xdead0004U;
 }
 #endif /* !NPU_AUDIT_HOST_TEST */

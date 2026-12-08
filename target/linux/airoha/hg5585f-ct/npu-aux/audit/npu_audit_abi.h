@@ -9,7 +9,7 @@ typedef unsigned short uint16_t;
 #endif
 
 #define NPU_AUDIT_MAGIC			0x4e505541U /* "NPUA" */
-#define NPU_AUDIT_ABI_VERSION		1U
+#define NPU_AUDIT_ABI_VERSION		2U
 
 #define NPU_AUDIT_SHM_PHYS		0x84520000U
 #define NPU_AUDIT_SHM_UNCACHED		0x44520000U
@@ -36,12 +36,18 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_FOE_SIG		0x20000U /* 32768 * 2 bytes (Core 5) */
 #define NPU_AUDIT_OFF_SEEN_SIG		0x30000U /* 32768 * 2 bytes (Core 4) */
 #define NPU_AUDIT_OFF_CLIENT_SETS	0x40000U /* Core 4 per-client port/ip sets */
+#define NPU_AUDIT_OFF_CORE6_HDR		0x4f000U
+#define NPU_AUDIT_OFF_RULES		0x50000U
+#define NPU_AUDIT_OFF_RULE_HITS		0x54000U
+#define NPU_AUDIT_OFF_RISK		0x58000U
 
 #define NPU_AUDIT_MAX_CLIENTS		64U
 #define NPU_AUDIT_ALERT_CAP		128U
 #define NPU_AUDIT_L7_CAP		512U
 #define NPU_AUDIT_FOE_MAX		32768U
 #define NPU_AUDIT_FOE_SRAM_MAX		16384U
+#define NPU_AUDIT_MAX_RULES		64U
+#define NPU_AUDIT_RULE_HIT_CAP		128U
 
 #define NPU_AUDIT_CLIENT_SET_CAP	32U
 
@@ -52,6 +58,9 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_L7_DNS_QUERY		3U
 #define NPU_AUDIT_L7_QUIC_INIT		4U
 #define NPU_AUDIT_L7_SAMPLE		5U
+#define NPU_AUDIT_L7_QUIC_SNI		6U
+
+#define NPU_AUDIT_L7_FLAG_SNI_DECRYPTED	0x00000001U
 
 /* Anomaly alert types */
 #define NPU_AUDIT_ALERT_PORT_SCAN	1U
@@ -148,7 +157,11 @@ struct npu_audit_ring_meta {
 	uint32_t client_count;
 	uint32_t client_capacity;
 	uint32_t client_generation;
-	uint32_t reserved[5];
+	uint32_t rule_hit_write_idx;
+	uint32_t rule_hit_read_idx;
+	uint32_t rule_hit_capacity;
+	uint32_t rule_hit_overflow;
+	uint32_t reserved0;
 };
 
 /* Offset 0x00200 (64 * 48 = 3072 bytes) */
@@ -213,6 +226,65 @@ struct npu_audit_client_set {
 	uint32_t reserved;
 };
 
+/* Dedicated Core 6 state/control block at 0x4f000 (64 bytes). */
+struct npu_audit_core6_hdr {
+	uint32_t core6_state;
+	uint32_t core6_heartbeat;
+	uint32_t core6_loops;
+	uint32_t core6_error;
+	uint32_t rules_gen;
+	uint32_t rules_active;
+	uint32_t l7_cursor;
+	uint32_t alert_cursor;
+	uint32_t last_decay_ms;
+	uint32_t rule_hits_total;
+	uint32_t reserved[6];
+};
+
+#define NPU_AUDIT_RULE_DOMAIN_SUFFIX 1U
+#define NPU_AUDIT_RULE_DOMAIN_EXACT  2U
+#define NPU_AUDIT_RULE_DST_IP        3U
+#define NPU_AUDIT_RULE_DST_PORT      4U
+#define NPU_AUDIT_RULE_SEV_LOW       1U
+#define NPU_AUDIT_RULE_SEV_MED       2U
+#define NPU_AUDIT_RULE_SEV_HIGH      3U
+
+/* Rule records are fixed at 120 bytes so the table is cache/index friendly. */
+struct npu_audit_rule {
+	uint32_t enabled;
+	uint32_t type;
+	uint32_t severity;
+	uint32_t port;
+	uint32_t ip;
+	uint32_t mask;
+	uint32_t match_count;
+	uint32_t reserved;
+	char domain[88];
+};
+
+/* Rule hit records are fixed at 112 bytes. */
+struct npu_audit_rule_hit {
+	uint32_t seq;
+	uint32_t ts_ms;
+	uint32_t rule_idx;
+	uint32_t severity;
+	uint32_t client_ip;
+	uint32_t event_seq;
+	uint32_t dst_ip;
+	uint32_t dst_port;
+	char host[80];
+};
+
+/* Byte scores, saturating 16-bit counters and 32-bit decay timestamps (832 bytes). */
+struct npu_audit_risk {
+	uint8_t score[NPU_AUDIT_MAX_CLIENTS];
+	uint16_t port_scan[NPU_AUDIT_MAX_CLIENTS];
+	uint16_t high_fanout[NPU_AUDIT_MAX_CLIENTS];
+	uint16_t flow_flood[NPU_AUDIT_MAX_CLIENTS];
+	uint16_t watch_hits[NPU_AUDIT_MAX_CLIENTS];
+	uint32_t last_ms[NPU_AUDIT_MAX_CLIENTS];
+};
+
 #ifdef __STDC_VERSION__
 _Static_assert(sizeof(struct npu_audit_hdr) == 64, "hdr size");
 _Static_assert(sizeof(struct npu_audit_sram_lock) == 16, "lock size");
@@ -221,6 +293,27 @@ _Static_assert(sizeof(struct npu_audit_ring_meta) == 64, "ring meta size");
 _Static_assert(sizeof(struct npu_audit_client) == 48, "client size");
 _Static_assert(sizeof(struct npu_audit_alert) == 64, "alert size");
 _Static_assert(sizeof(struct npu_audit_l7_event) == 160, "l7 event size");
+_Static_assert(sizeof(struct npu_audit_client_set) == 208, "client set size");
+_Static_assert(sizeof(struct npu_audit_core6_hdr) == 64, "core6 hdr size");
+_Static_assert(sizeof(struct npu_audit_rule) == 120, "rule size");
+_Static_assert(sizeof(struct npu_audit_rule_hit) == 112, "rule hit size");
+_Static_assert(sizeof(struct npu_audit_risk) == 832, "risk size");
+
+_Static_assert(NPU_AUDIT_OFF_HDR + sizeof(struct npu_audit_hdr) <= NPU_AUDIT_OFF_SRAM_LOCK, "hdr overlap");
+_Static_assert(NPU_AUDIT_OFF_SRAM_LOCK + sizeof(struct npu_audit_sram_lock) <= NPU_AUDIT_OFF_STATS, "lock overlap");
+_Static_assert(NPU_AUDIT_OFF_STATS + sizeof(struct npu_audit_stats) <= NPU_AUDIT_OFF_RINGS, "stats overlap");
+_Static_assert(NPU_AUDIT_OFF_RINGS + sizeof(struct npu_audit_ring_meta) <= NPU_AUDIT_OFF_CLIENTS, "rings overlap");
+_Static_assert(NPU_AUDIT_OFF_CLIENTS + NPU_AUDIT_MAX_CLIENTS * sizeof(struct npu_audit_client) <= NPU_AUDIT_OFF_ALERTS, "clients overlap");
+_Static_assert(NPU_AUDIT_OFF_ALERTS + NPU_AUDIT_ALERT_CAP * sizeof(struct npu_audit_alert) <= NPU_AUDIT_OFF_L7_EVENTS, "alerts overlap");
+_Static_assert(NPU_AUDIT_OFF_L7_EVENTS + NPU_AUDIT_L7_CAP * sizeof(struct npu_audit_l7_event) <= NPU_AUDIT_OFF_FOE_PKT_CNT, "l7 overlap");
+_Static_assert(NPU_AUDIT_OFF_FOE_PKT_CNT + NPU_AUDIT_FOE_MAX <= NPU_AUDIT_OFF_FOE_SIG, "foe count overlap");
+_Static_assert(NPU_AUDIT_OFF_FOE_SIG + NPU_AUDIT_FOE_MAX * sizeof(uint16_t) <= NPU_AUDIT_OFF_SEEN_SIG, "foe sig overlap");
+_Static_assert(NPU_AUDIT_OFF_SEEN_SIG + NPU_AUDIT_FOE_MAX * sizeof(uint16_t) <= NPU_AUDIT_OFF_CLIENT_SETS, "seen sig overlap");
+_Static_assert(NPU_AUDIT_OFF_CLIENT_SETS + NPU_AUDIT_MAX_CLIENTS * sizeof(struct npu_audit_client_set) <= NPU_AUDIT_OFF_CORE6_HDR, "sets overlap");
+_Static_assert(NPU_AUDIT_OFF_CORE6_HDR + sizeof(struct npu_audit_core6_hdr) <= NPU_AUDIT_OFF_RULES, "core6 hdr overlap");
+_Static_assert(NPU_AUDIT_OFF_RULES + NPU_AUDIT_MAX_RULES * sizeof(struct npu_audit_rule) <= NPU_AUDIT_OFF_RULE_HITS, "rules overlap");
+_Static_assert(NPU_AUDIT_OFF_RULE_HITS + NPU_AUDIT_RULE_HIT_CAP * sizeof(struct npu_audit_rule_hit) <= NPU_AUDIT_OFF_RISK, "rule hits overlap");
+_Static_assert(NPU_AUDIT_OFF_RISK + sizeof(struct npu_audit_risk) <= 0x100000U, "risk outside shm");
 #endif
 
 #endif /* NPU_AUDIT_ABI_H */

@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Include the exact production parser logic under host compilation by
@@ -10,6 +11,7 @@
  */
 #define NPU_AUDIT_HOST_TEST
 #include "npu_audit.c"
+#include "audit_rfc9001.h"
 
 static void build_eth_ipv4_tcp(uint8_t *buf, uint32_t *out_len,
 			       const uint8_t *l2_extra, uint32_t l2_extra_len,
@@ -117,6 +119,232 @@ static uint32_t build_tls_client_hello(uint8_t *out, const char *sni)
 	return p;
 }
 
+static uint32_t unhex(const char *hex, uint8_t *out)
+{
+	uint32_t count = 0;
+	while (*hex) {
+		unsigned int byte;
+		assert(sscanf(hex, "%2x", &byte) == 1);
+		out[count++] = (uint8_t)byte;
+		hex += 2;
+	}
+	return count;
+}
+
+static void assert_hex(const uint8_t *actual, const char *hex)
+{
+	uint8_t expected[64];
+	uint32_t count = unhex(hex, expected);
+	assert(memcmp(actual, expected, count) == 0);
+}
+
+static void test_rfc9001(void)
+{
+	uint8_t digest[32], salt[20], dcid[8], initial[32], secret[32];
+	uint8_t key[16], iv[12], hp[16], mask[16], sample[16];
+	sha256((const uint8_t *)"abc", 3, digest);
+	assert_hex(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+	unhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a", salt);
+	unhex("8394c8f03e515708", dcid);
+	hkdf_extract(salt, dcid, 8, initial);
+	assert_hex(initial, "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44");
+	hkdf_expand_label(initial, (const uint8_t *)"client in", 9, secret, 32);
+	assert_hex(secret, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea");
+	quic_keys(dcid, 8, 0, key, iv, hp);
+	assert_hex(key, "1f369613dd76d5467730efcbe3b1a22d");
+	assert_hex(iv, "fa044b2f42a3fd3b46fb255c");
+	assert_hex(hp, "9f50449e04a0e810283a1e9933adedd2");
+	unhex("d1b1c98dd7689fb8ec11d242b123dc9b", sample);
+	aes_encrypt(hp, sample, mask);
+	assert_hex(mask, "437b9aec36");
+	uint8_t packet[1200], expected[1162] = {0}, plain[1162];
+	assert(unhex(rfc9001_packet_hex, packet) == sizeof(packet));
+	assert(unhex(rfc9001_crypto_hex, expected) == 245U);
+	aes_ctr(key, iv, 2, packet + 22, plain, sizeof(plain));
+	assert(memcmp(plain, expected, sizeof(plain)) == 0);
+	char host[96]; uint16_t version = 0; uint32_t flags = 0;
+	assert(parse_quic_initial_sni(packet, sizeof(packet), host, sizeof(host), &version, &flags) == 11U);
+	assert(strcmp(host, "example.com") == 0 && flags == NPU_AUDIT_L7_FLAG_SNI_DECRYPTED);
+	quic_keys(dcid, 8, 1, key, iv, hp);
+	assert_hex(key, "8b1a0bc121284290a29e0971b5cd045d");
+	assert_hex(iv, "91f73e2351d8fa91660e909f");
+	assert_hex(hp, "45b95e15235d6f45a6b19cbcb0294ba9");
+	unhex("ffe67b6abcdb4298b485dd04de806071", sample);
+	aes_encrypt(hp, sample, mask);
+	assert_hex(mask, "94a0c95e80");
+	puts("PASS 8: SHA-256, RFC 9001 A.1/A.2 complete plaintext, RFC 9369 keys/HP");
+}
+
+static uint32_t put_varint(uint8_t *out, uint32_t value)
+{
+	assert(value < 16384U);
+	if (value < 64U) { out[0] = (uint8_t)value; return 1; }
+	out[0] = 0x40U | (uint8_t)(value >> 8); out[1] = (uint8_t)value;
+	return 2;
+}
+
+static void ghash_block(uint8_t state[16], const uint8_t hash[16], const uint8_t block[16])
+{
+	uint8_t product[16] = {0}, shifted[16], input[16];
+	memcpy(shifted, hash, 16);
+	for (uint32_t index = 0; index < 16; index++) input[index] = state[index] ^ block[index];
+	for (uint32_t bit = 0; bit < 128; bit++) {
+		if (input[bit / 8] & (0x80U >> (bit % 8)))
+			for (uint32_t index = 0; index < 16; index++) product[index] ^= shifted[index];
+		uint8_t low = shifted[15] & 1U;
+		for (uint32_t index = 15; index; index--) shifted[index] = (shifted[index] >> 1) | (shifted[index - 1] << 7);
+		shifted[0] >>= 1;
+		if (low) shifted[0] ^= 0xe1U;
+	}
+	memcpy(state, product, 16);
+}
+
+static void gcm_tag(const uint8_t key[16], const uint8_t iv[12], uint32_t pn,
+		    const uint8_t *aad, uint32_t aad_len, const uint8_t *ct, uint32_t ct_len, uint8_t tag[16])
+{
+	uint8_t zero[16] = {0}, hash[16], state[16] = {0}, block[16], nonce[16] = {0}, encrypted[16];
+	aes_encrypt(key, zero, hash);
+	for (uint32_t part = 0; part < 2; part++) {
+		const uint8_t *input = part ? ct : aad;
+		uint32_t size = part ? ct_len : aad_len;
+		for (uint32_t offset = 0; offset < size; offset += 16) {
+			memset(block, 0, 16);
+			uint32_t count = size - offset; if (count > 16) count = 16;
+			memcpy(block, input + offset, count); ghash_block(state, hash, block);
+		}
+	}
+	memset(block, 0, 16);
+	for (uint32_t index = 0; index < 4; index++) {
+		block[4 + index] = (uint8_t)((aad_len * 8U) >> (24U - index * 8U));
+		block[12 + index] = (uint8_t)((ct_len * 8U) >> (24U - index * 8U));
+	}
+	ghash_block(state, hash, block);
+	memcpy(nonce, iv, 12); nonce[15] = 1;
+	for (uint32_t index = 0; index < 4; index++) nonce[8 + index] ^= (uint8_t)(pn >> (24U - index * 8U));
+	aes_encrypt(key, nonce, encrypted);
+	for (uint32_t index = 0; index < 16; index++) tag[index] = state[index] ^ encrypted[index];
+}
+
+static uint32_t build_quic(uint8_t *out, int v2, uint32_t pn_len, int split, int gap)
+{
+	uint8_t record[512], plain[1152] = {0}, key[16], iv[12], hp[16], mask[16];
+	const char *host = v2 ? "quic.v2.audit.test" : "quic.v1.audit.test";
+	uint32_t hello_len = build_tls_client_hello(record, host) - 5U;
+	uint32_t pos = 0;
+	plain[pos++] = 2;
+	for (uint32_t index = 0; index < 8; index++) plain[pos++] = 0xffU;
+	plain[pos++] = 0; plain[pos++] = 1;
+	plain[pos++] = 0; plain[pos++] = 0; plain[pos++] = 0;
+	plain[pos++] = 3; plain[pos++] = 0; plain[pos++] = 0; plain[pos++] = 0;
+	plain[pos++] = 0; plain[pos++] = 0; plain[pos++] = 0; plain[pos++] = 0;
+	plain[pos++] = 1;
+	uint32_t first_len = split ? 32U : hello_len;
+	plain[pos++] = 6; plain[pos++] = 0;
+	pos += put_varint(plain + pos, first_len);
+	memcpy(plain + pos, record + 5, first_len); pos += first_len;
+	if (split) {
+		plain[pos++] = 6; pos += put_varint(plain + pos, first_len + (gap ? 1U : 0U));
+		pos += put_varint(plain + pos, hello_len - first_len);
+		memcpy(plain + pos, record + 5 + first_len, hello_len - first_len);
+	}
+	memset(out, 0, 1200);
+	out[0] = (v2 ? 0xd0U : 0xc0U) | (pn_len - 1U);
+	uint32_t version = v2 ? 0x6b3343cfU : 1U;
+	for (uint32_t index = 0; index < 4; index++) out[1 + index] = (uint8_t)(version >> (24U - index * 8U));
+	out[5] = 8; unhex("8394c8f03e515708", out + 6);
+	out[14] = 0; out[15] = 0;
+	uint32_t pn_off = 16 + put_varint(out + 16, pn_len + sizeof(plain) + 16U);
+	out[pn_off + pn_len - 1U] = 2;
+	quic_keys(out + 6, 8, v2, key, iv, hp);
+	aes_ctr(key, iv, 2, plain, out + pn_off + pn_len, sizeof(plain));
+	gcm_tag(key, iv, 2, out, pn_off + pn_len, out + pn_off + pn_len, sizeof(plain), out + pn_off + pn_len + sizeof(plain));
+	aes_encrypt(hp, out + pn_off + 4, mask);
+	out[0] ^= mask[0] & 0x0fU;
+	for (uint32_t index = 0; index < pn_len; index++) out[pn_off + index] ^= mask[index + 1];
+	return pn_off + pn_len + sizeof(plain) + 16U;
+}
+
+static void test_quic_packets(void)
+{
+	uint8_t quic[1200], packet[2048]; uint32_t packet_len;
+	struct parsed_pkt parsed;
+	uint8_t key[16], iv[12], hp[16], header[22], tag[16];
+	unhex(rfc9001_packet_hex, quic);
+	quic_keys(quic + 6, 8, 0, key, iv, hp);
+	unhex("c300000001088394c8f03e5157080000449e00000002", header);
+	gcm_tag(key, iv, 2, header, sizeof(header), quic + 22, 1162, tag);
+	assert(memcmp(tag, quic + 1184, 16) == 0);
+	for (int v2 = 0; v2 < 2; v2++) for (uint32_t pn_len = 1; pn_len <= 4; pn_len++) {
+		uint32_t size = build_quic(quic, v2, pn_len, pn_len & 1U, 0);
+		build_eth_ipv4_udp(packet, &packet_len, 0xc0a80578U, 0x01010101U, 52000, 443, quic, size);
+		assert(parse_packet(packet, packet_len, &parsed));
+		assert(parsed.l7_type == NPU_AUDIT_L7_QUIC_SNI);
+		assert(parsed.flags == NPU_AUDIT_L7_FLAG_SNI_DECRYPTED);
+		assert(strcmp(parsed.host, v2 ? "quic.v2.audit.test" : "quic.v1.audit.test") == 0);
+	}
+	uint32_t size = build_quic(quic, 0, 4, 1, 1);
+	build_eth_ipv4_udp(packet, &packet_len, 1, 2, 52000, 443, quic, size);
+	assert(parse_packet(packet, packet_len, &parsed) && parsed.l7_type == NPU_AUDIT_L7_QUIC_INIT);
+	for (uint32_t cut = 7; cut < 42; cut++) {
+		uint8_t *prefix = malloc(cut); assert(prefix); memcpy(prefix, quic, cut);
+		char host[96]; uint32_t flags = 0; uint16_t version = 0;
+		assert(parse_quic_initial_sni(prefix, cut, host, sizeof(host), &version, &flags) == 7U);
+		assert(strcmp(host, "quic-v1") == 0 && flags == 0);
+		free(prefix);
+	}
+	uint8_t oversized[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	uint32_t value;
+	assert(quic_varint(oversized, sizeof(oversized), &value) == 0);
+	uint32_t random = 0x12345678U;
+	for (uint32_t iteration = 0; iteration < 512; iteration++) {
+		uint32_t length = iteration % 256U;
+		uint8_t *input = malloc(length ? length : 1U); assert(input);
+		for (uint32_t index = 0; index < length; index++) {
+			random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+			input[index] = (uint8_t)random;
+		}
+		char host[96]; uint32_t flags = 0; uint16_t version = 0;
+		parse_quic_initial_sni(input, length, host, sizeof(host), &version, &flags);
+		parse_tls_sni(input, length, host, sizeof(host));
+		parse_tls_client_hello(input, length, host, sizeof(host));
+		free(input);
+	}
+	puts("PASS 9: QUIC v1/v2 SNI, PN lengths 1..4, ACK/ECN, contiguous CRYPTO, gaps and truncation");
+}
+
+static void test_core6(void)
+{
+	struct npu_audit_rule rule = {0}; struct npu_audit_l7_event event = {0};
+	rule.enabled = 1; rule.type = NPU_AUDIT_RULE_DOMAIN_SUFFIX;
+	strcpy(rule.domain, "*.Example.COM"); strcpy(event.host, "API.example.com"); event.host_len = strlen(event.host);
+	assert(c6_rule_match(&rule, &event));
+	strcpy(rule.domain, ".example.com"); assert(c6_rule_match(&rule, &event));
+	strcpy(event.host, "example.com"); event.host_len = strlen(event.host); assert(c6_rule_match(&rule, &event));
+	strcpy(event.host, "badexample.com"); event.host_len = strlen(event.host); assert(!c6_rule_match(&rule, &event));
+	rule.type = NPU_AUDIT_RULE_DOMAIN_EXACT; strcpy(rule.domain, "API.example.com");
+	strcpy(event.host, "api.EXAMPLE.com"); event.host_len = strlen(event.host); assert(c6_rule_match(&rule, &event));
+	event.host_len--; assert(!c6_rule_match(&rule, &event));
+	rule.type = NPU_AUDIT_RULE_DST_IP; rule.ip = 0xc0000200U; rule.mask = 0xffffff00U;
+	event.ip_ver = 4; event.dst_ip[0] = 0xc00002feU; assert(c6_rule_match(&rule, &event));
+	event.dst_ip[0] = 0xc0000301U; assert(!c6_rule_match(&rule, &event));
+	event.ip_ver = 6; assert(!c6_rule_match(&rule, &event));
+	rule.type = NPU_AUDIT_RULE_DST_PORT; rule.port = 443; event.dst_port = 443; assert(c6_rule_match(&rule, &event));
+	rule.enabled = 0; assert(!c6_rule_match(&rule, &event));
+	struct npu_audit_risk risk = {0};
+	c6_add_risk(&risk, 0, c6_severity_points(1), 0, 0); assert(risk.score[0] == 10);
+	c6_add_risk(&risk, 0, c6_severity_points(2), 0, 0); assert(risk.score[0] == 35);
+	c6_add_risk(&risk, 0, c6_severity_points(3), 0, 0); assert(risk.score[0] == 75);
+	c6_add_risk(&risk, 0, 30, 1, 0); assert(risk.score[0] == 100 && risk.port_scan[0] == 1);
+	c6_decay(&risk, 1, 5000); assert(risk.score[0] == 95);
+	c6_add_risk(&risk, 0, 1, 2, 10000); assert(risk.score[0] == 91 && risk.high_fanout[0] == 1);
+	c6_add_risk(&risk, 0, 20, 3, 10000); assert(risk.score[0] == 100 && risk.flow_flood[0] == 1);
+	c6_decay(&risk, 64, 200000); assert(risk.score[0] == 0);
+	uint32_t words[4] = {1,2,3,4}, count = 0; uint32_t unique[32] = {0};
+	zero_mem32(words, 4); assert(words[0] == 0 && words[3] == 0);
+	add_unique_u32(unique, &count, 42); add_unique_u32(unique, &count, 42); assert(count == 1);
+	puts("PASS 10: Core 6 suffix/exact/CIDR/port rules, severity, clamping, counters and decay");
+}
+
 int main(void)
 {
 	uint8_t pkt[2048], l7[512];
@@ -198,6 +426,9 @@ int main(void)
 	assert(cnt == 25);
 	puts("PASS 7: Core 4 unique port set = 25");
 
+	test_rfc9001();
+	test_quic_packets();
+	test_core6();
 	puts("ALL NPU AUDIT SELFTESTS PASSED!");
 	return 0;
 }
