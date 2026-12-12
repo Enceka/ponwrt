@@ -19,6 +19,30 @@ class IfcChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bindings(lines, 47839, 60001, 47731)
 
+    def test_neighbour_first_bind(self):
+        from test_ifc_limit import neighbour_snapshot
+        pair = self.before['rows']
+        fresh = dict(pair['up'], qid=0)
+        initial = dict(pair, up=fresh)
+        previous, pending, bound = neighbour_snapshot([47839], [initial], {})
+        self.assertEqual((pending, bound), ([(47839, 'up', fresh)], 0))
+        settled = dict(pair, up=dict(pair['up'], channel=2))
+        current, pending, bound = neighbour_snapshot([47839], [settled], previous)
+        self.assertEqual((pending, bound), ([], 1))
+        for old in (previous, current):
+            for bad in (initial, {}, dict(pair, up=dict(pair['up'], gen=4)),
+                        dict(pair, up=dict(pair['up'], slot='fff'))):
+                with self.assertRaises(RuntimeError):
+                    neighbour_snapshot([47839], [bad], old)
+
+    def test_neighbour_wrong_policy(self):
+        from test_ifc_limit import neighbour_snapshot
+        leg = self.before['rows']['up']
+        for fields in (dict(qid=1), dict(meter=66), dict(dpi=True), dict(qid=0, meter=66),
+                       dict(qid=0, dpi=True), dict(qid=0, channel=2)):
+            with self.assertRaises(RuntimeError):
+                neighbour_snapshot([47839], [dict(up=dict(leg, **fields))], {})
+
     def test_policy(self):
         flow = dict(self.before, replies=50, matches=[[70, 2068, 1]])
         self.assertTrue(match(flow, 69, 2068, 1, 3))
@@ -63,6 +87,35 @@ class IfcChecks(unittest.TestCase):
         self.assertTrue(pressure(row, 'down'))
         self.assertTrue(low(dict(decision=1, kbps=5000)))
         self.assertFalse(low(dict(decision=1, kbps=0)))
+
+
+class PolicyEventChecks(unittest.TestCase):
+    @staticmethod
+    def snapshot(end, limit=128, generation=7):
+        import json
+        return json.dumps(dict(oaf=dict(gen=generation), rings=dict(l7_write_idx=end, l7_capacity=512),
+                               events=[dict(seq=seq) for seq in range(end, end-limit, -1)]))
+
+    def test_policy_window_expands_past_recent_events(self):
+        from unittest.mock import call, patch
+        from test_ifc_udp_policy import policy_events
+        with patch('test_ifc_udp_policy.remote', side_effect=[self.snapshot(1161), self.snapshot(1163, 512)]) as read:
+            events = policy_events(1000, 7)
+        self.assertEqual([event['seq'] for event in events], list(range(1163, 1000, -1)))
+        self.assertEqual(read.call_args_list, [call('airoha-npu-audit snapshot --json --limit 128'),
+                                               call('airoha-npu-audit snapshot --json --limit 512')])
+        with patch('test_ifc_udp_policy.remote', return_value=self.snapshot(1128)) as read:
+            self.assertEqual(len(policy_events(1000, 7)), 128)
+            read.assert_called_once()
+
+    def test_policy_window_rejects_lost_evidence(self):
+        from unittest.mock import patch
+        from test_ifc_udp_policy import policy_events
+        for snapshots in ([self.snapshot(999)], [self.snapshot(1002, 1)],
+                          [self.snapshot(1161), self.snapshot(1513, 512)],
+                          [self.snapshot(1161), self.snapshot(1162, 512, generation=8)]):
+            with patch('test_ifc_udp_policy.remote', side_effect=snapshots), self.assertRaises(RuntimeError):
+                policy_events(1000, 7)
 
 
 class TcpCounterChecks(unittest.TestCase):
@@ -210,6 +263,41 @@ class LoadChecks(unittest.TestCase):
 
 
 class TcpOverloadChecks(unittest.TestCase):
+    def test_pacing_yields_for_short_records(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_tcp import pace_stream
+        for size in (512, 1200):
+            for kbps in (17000, 24000):
+                interval = size * 8 / (kbps * 1000)
+                stop = Mock()
+                with patch('test_ifc_tcp.time.monotonic', side_effect=[0, interval]):
+                    self.assertEqual(pace_stream(stop, 0, interval), interval)
+                stop.wait.assert_called_once()
+                self.assertGreaterEqual(stop.wait.call_args.args[0], interval / 2)
+                self.assertLess(stop.wait.call_args.args[0], interval)
+
+    def test_pacing_bounds_late_writes(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_tcp import pace_stream
+        stop = Mock()
+        with patch('test_ifc_tcp.time.monotonic', return_value=1):
+            self.assertEqual(pace_stream(stop, 0, .0002), .9998)
+        stop.wait.assert_not_called()
+
+    def test_directional_gdm_rates(self):
+        from test_ifc_tcp import gdm_rates
+        first = dict(active_gen=5, uptime_ms=0xffffff00, lan_rx_bytes=0xfffffe00, wan_tx_bytes=0,
+                     wan_rx_bytes=100, lan_tx_bytes=100)
+        last = dict(first, uptime_ms=744, lan_rx_bytes=3000000-512, wan_tx_bytes=2500000,
+                    wan_rx_bytes=3100100, lan_tx_bytes=2400100)
+        self.assertEqual(gdm_rates(first, last, 'up'),
+                         dict(gdm_ms=1000, ingress_kbps=24000, egress_kbps=20000))
+        self.assertEqual(gdm_rates(first, last, 'down'),
+                         dict(gdm_ms=1000, ingress_kbps=24800, egress_kbps=19200))
+        for invalid in (first, dict(last, active_gen=6), dict(last, uptime_ms=0xfffffe00)):
+            with self.assertRaises(RuntimeError):
+                gdm_rates(first, invalid, 'down')
+
     def test_same_window(self):
         from test_ifc_tcp import burst_rates
         start = (0, 1200, 600)
@@ -264,6 +352,30 @@ class ClientAddressChecks(unittest.TestCase):
 
 
 class TcpStateChecks(unittest.TestCase):
+    def test_partial_drain(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_tcp import consume_stream
+        receiver, done = Mock(), Mock()
+        done.is_set.side_effect = [False, True, True, True, True]
+        receiver.recv.side_effect = [bytes(3), bytes(5), bytes(2), b'\x00\x08' + bytes(4)]
+        delivered = [0]
+        with patch('test_ifc_tcp.select.select', side_effect=[([1], [], []), ([], [], []),
+                                                            ([1], [], []), ([1], [], [])]), \
+                patch('test_ifc_tcp.wait_drain') as wait:
+            consume_stream(None, receiver, 8, done, [16], delivered)
+            wait.assert_called_once_with(None, receiver, 16, 3)
+        self.assertEqual(delivered, [16])
+
+    def test_partial_drain_rejects_corruption_and_eof(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_tcp import consume_stream
+        for tail in (b'', b'\x01'):
+            receiver = Mock()
+            receiver.recv.side_effect = [bytes(3), tail]
+            with patch('test_ifc_tcp.select.select', return_value=([1], [], [])), \
+                    self.assertRaisesRegex(RuntimeError, 'incorrect TCP payload'):
+                consume_stream(None, receiver, 8, Mock(), [8], [0])
+
     def test_counter_and_window_offsets(self):
         import struct
         from unittest.mock import Mock, patch

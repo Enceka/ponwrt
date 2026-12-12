@@ -35,6 +35,7 @@ load_settings() {
 	sqm_bt_game="$(uci -q get airoha_npu_audit.@sqm[0].bt_pct_game || echo 25)"
 	sqm_bucket="$(uci -q get airoha_npu_audit.@sqm[0].bucket_kib || echo 128)"
 	sqm_demote="$(uci -q get airoha_npu_audit.@sqm[0].auto_demote || echo 0)"
+	sqm_ifc_auto="$(uci -q get airoha_npu_audit.@sqm[0].ifc_auto || echo 0)"
 	sqm_demote_sec="$(uci -q get airoha_npu_audit.@sqm[0].auto_demote_sec || echo 3)"
 	sqm_hold="$(uci -q get airoha_npu_audit.@sqm[0].game_hold_ms || echo 3000)"
 	sqm_wred="$(uci -q get airoha_npu_audit.@sqm[0].wred || echo 1)"
@@ -215,6 +216,7 @@ apply_sqm() {
 			--bulk-idle "$sqm_bulk_idle" --bulk-game "$sqm_bulk_game" \
 			--bt-idle "$sqm_bt_idle" --bt-game "$sqm_bt_game" \
 			--bucket-kib "$sqm_bucket" --auto-demote "$sqm_demote" \
+			--ifc-auto "$sqm_ifc_auto" \
 			--auto-demote-sec "$sqm_demote_sec" --game-hold-ms "$sqm_hold" \
 			--wan-bank "$wan_bank" --wan-chan "$wan_chan" \
 			--wan-pse-port "$wan_pse" --wan-gdm-idx "$wan_gdm" \

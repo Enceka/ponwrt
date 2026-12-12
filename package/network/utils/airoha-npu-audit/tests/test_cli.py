@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 
 
@@ -16,6 +17,7 @@ def main():
         root = Path(directory)
         aux = root / 'airoha_npu_aux'
         aux.mkdir()
+        (aux / 'ctrl').touch()
         (root / 'ppe').mkdir()
         binary = root / 'cli'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Os', '-Wall', '-Wextra', '-Werror',
@@ -102,6 +104,19 @@ def main():
             control.write_text('4\n')
             run('sqm-stop')
             assert control.read_text() == ('0\n' if active or arming else '4\n')
+        automatic = root / 'ppe/ifc_auto'
+        for active, arming, retry in [(0, 1, 0), (0, 1, 30000), (1, 0, 0)]:
+            observer.write_text(f'ready=1 active={active} isolated=0 arming={arming} migrated=0 '
+                                f'persistent=1 retryms={retry} scheduler=3 overflow=4\n')
+            automatic.write_text('1\n')
+            control.write_text('4\n')
+            run('sqm-stop')
+            assert automatic.read_text() == '0\n' and control.read_text() == '4\n'
+        automatic.unlink()
+        qos.write_text('untouched\n')
+        run('sqm-stop', success=False)
+        assert qos.read_text() == 'untouched\n' and control.read_text() == '4\n'
+        observer.write_text('ready=1 active=1 isolated=0 arming=0 persistent=0 retryms=0 scheduler=1\n')
         control.unlink()
         qos.write_text('untouched\n')
         run('sqm-stop', success=False)
@@ -110,9 +125,34 @@ def main():
         (aux / 'status').write_text(live)
         (aux / 'shm').write_bytes(memory)
         qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")
-        for invalid in [('--bulk-game', '96'), ('--bt-game', '71'), ('--dscp-mark', '1')]:
+        assert not json.loads(run('sqm-status', '--json'))['sqm']['ifc_auto_supported']
+        run('sqm-apply', '--wan-pse-port', '1', '--ifc-auto', '1', success=False)
+        automatic.write_text('0\n')
+        assert json.loads(run('sqm-status', '--json'))['sqm']['ifc_auto_supported']
+        for invalid in [('--bulk-game', '96'), ('--bt-game', '71'), ('--dscp-mark', '1'),
+                        ('--ifc-auto', '2'), ('--ifc-auto', '1', '--wan-pse-port', '2'),
+                        ('--ifc-auto', '1', '--wan-pse-port', '1', '--auto-demote', '1')]:
             run('sqm-apply', *invalid, success=False)
             assert qos.read_text().startswith('wred qdma=0')
+        for requested in ('0', '1'):
+            (aux / 'shm').write_bytes(memory)
+            with subprocess.Popen([str(binary), 'sqm-apply', '--wan-pse-port', '1', '--ifc-auto', requested]) as proc:
+                with (aux / 'shm').open('r+b', buffering=0) as shared:
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        shared.seek(0xc6010)
+                        if struct.unpack('<II', shared.read(8)) == (1, 1):
+                            break
+                        time.sleep(.005)
+                    else:
+                        raise AssertionError('SQM apply did not publish a new generation')
+                    assert automatic.read_text() == '0\n'
+                    shared.seek(0xc7000)
+                    shared.write(struct.pack('<II', 1, 1))
+                    assert proc.wait(timeout=2) == 0
+            assert automatic.read_text() == requested + '\n'
+        (aux / 'shm').write_bytes(memory)
+        automatic.unlink()
         assert data['events'][0]['seq'] == 2 and data['events'][1]['seq'] == 1
         assert data['events'][0]['src_ip'] == '2001:db8::1'
         assert data['events'][1]['src_ip'] == '10.10.10.10'

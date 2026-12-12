@@ -150,7 +150,9 @@ DRAM 时间戳过旧时复核 SRAM 原元组和时间戳，每轮最多 32 次�
 
 TCP 台架在同一只读 SSH 连接逐次请求 `ifc_status`、`snapshot --json --limit 0` 和 `bind`。每次请求必须收到完整结束标记。策略阶段记录 `poll_ms`、累计分类改写、自动降级和队列统计。仅在 `queue_armed` 与 `queue_chan` 匹配的 bank 和通道上解释 `queue_drop`。IFC 仍逐窗检查样本连续性和字节、包数下限。租约的申请与释放独立于观测连接。
 
-24 Mbps 超载测试可以追加 `--send-kib 4096` 或 `--send-kib 256`，只修改本次发送端套接字。默认沿用系统自动调节。`offered_kbps` 是应用写入套接字的速率，结合 GDM 和 IFC 计数检查实际流量。观察 `sndbuf`、`pending`、`send_window`、`cwnd`、`flags` 和重传数。排空停滞期间每 200 ms 记录 TCP 状态，保留原 3 秒超时。输入速率不足、提前丢包后的重传、未按序交付均作为独立失败记录。
+24 Mbps 超载测试可以追加 `--send-kib 4096` 或 `--send-kib 256`，也可以用 `--receive-kib 256`、`512` 或 `1024` 对照接收窗口。参数仅作用于本次测试连接，默认沿用系统自动调节。`offered_kbps` 是应用写入套接字的速率，`pending` 包括尚未发出和在途的字节。排空按每次通过校验的字节推进，包括不完整的应用记录。停滞期间每 200 ms 记录 TCP 状态，连续 3 秒无进展即失败。
+
+`ingress_kbps` 与 `egress_kbps` 取超载阶段内首尾两个 GDM 快照的差值，观测时长为 `gdm_ms`。上行取 GDM4 RX 和 GDM1 TX，下行取 GDM1 RX 和 GDM4 TX。两项均包含端口上的其他流量，结合队列丢包、IFC 和端点计数判读。单独比较接收缓冲受限的轮次，检查实际进入端口的负载。
 
 ### 双组 UDP 交叉加压
 

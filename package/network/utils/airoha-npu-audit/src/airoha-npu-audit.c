@@ -29,6 +29,7 @@
 #define SQM_QOS DEBUGFS_ROOT "/ppe/sqm_qos"
 #define IFC_STATUS DEBUGFS_ROOT "/ppe/ifc_status"
 #define IFC_TEST DEBUGFS_ROOT "/ppe/ifc_test"
+#define IFC_AUTO DEBUGFS_ROOT "/ppe/ifc_auto"
 #define SNAP_END (NPU_AUDIT_OFF_CLIENT_V6 + NPU_AUDIT_MAX_CLIENTS * 16U)
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "SHM requires little endian");
@@ -196,7 +197,7 @@ static int cancel_ifc(void)
 	FILE *file = fopen(IFC_STATUS, "r");
 	if (!file)
 		return errno == ENOENT ? 0 : -1;
-	char line[512];
+	char line[1024];
 	bool ok = fgets(line, sizeof(line), file) && strchr(line, '\n');
 	fclose(file);
 	if (!ok) {
@@ -204,8 +205,21 @@ static int cancel_ifc(void)
 		return -1;
 	}
 	if (strstr(line, " active=1 ") || strstr(line, " arming=1 "))
-		return write_text(IFC_TEST, "0\n");
+		return write_text(strstr(line, " persistent=1 ") ? IFC_AUTO : IFC_TEST, "0\n");
 	return 0;
+}
+
+static int start_ifc_auto(void)
+{
+	for (unsigned int poll = 0; poll < 150; poll++) {
+		if (!write_text(IFC_AUTO, "1\n"))
+			return 0;
+		if (errno != EAGAIN)
+			return -1;
+		pause_poll();
+	}
+	errno = ETIMEDOUT;
+	return -1;
 }
 
 static int stop_sqm_hw(void)
@@ -878,6 +892,7 @@ static void print_sqm(const struct snapshot *snapshot)
 	       "\"wan_bank\":%u,\"wan_chan\":%u,\"dl_bucket_kib\":%u,\"ul_bucket_kib\":%u,",
 	       c->gen, s->active_gen, s->meter_pending, c->wan_bank, c->wan_chan,
 	       s->dl_bucket_kib, s->ul_bucket_kib);
+	printf("\"ifc_auto_supported\":%s,", access(IFC_AUTO, R_OK | W_OK) ? "false" : "true");
 	printf("\"available\":%s,\"enabled\":%s,\"active\":%s,\"mode_state\":%u,\"mode_name\":\"%s\","
 	       "\"last_adjust_reason\":%u,\"reason_name\":\"%s\",\"last_adjust_ms\":%u,\"adjust_count\":%u,"
 	       "\"ul_kbps\":%u,\"dl_kbps\":%u,\"bulk_pct_idle\":%u,\"bulk_pct_game\":%u,"
@@ -1076,7 +1091,7 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 struct sqm_apply_args {
 	uint32_t ul_kbps, dl_kbps;
 	uint32_t bulk_idle, bulk_game, bt_idle, bt_game;
-	uint32_t bucket_kib, auto_demote, auto_demote_sec, game_hold_ms;
+	uint32_t bucket_kib, auto_demote, auto_demote_sec, game_hold_ms, ifc_auto;
 	int wan_bank, wan_chan, wan_pse_port, wan_gdm_idx;
 	int lan_bank, lan_chan;
 	uint32_t wan_chan_ov, wan_chan_orig;
@@ -1106,10 +1121,13 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	int wan_gdm = a->wan_gdm_idx >= 0 ? a->wan_gdm_idx : 1;
 	uint32_t lan_qdma0_chan = 0;
 
-	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark) {
+	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark ||
+	    (a->ifc_auto && (a->auto_demote || wan_pse != 1))) {
 		errno = EINVAL;
 		return -1;
 	}
+	if (a->ifc_auto && access(IFC_AUTO, R_OK | W_OK))
+		return -1;
 	struct npu_audit_hdr header;
 	int check_fd = open(AUX "shm", O_RDONLY | O_CLOEXEC);
 	if (check_fd < 0)
@@ -1189,6 +1207,8 @@ static int sqm_apply(const struct sqm_apply_args *a)
 				  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, enabled), true);
 	if (!result)
 		result = wait_sqm(fd, true, cfg.gen);
+	if (!result && a->ifc_auto)
+		result = start_ifc_auto();
 	int saved = errno;
 	close(fd);
 	if (!result)
@@ -1306,7 +1326,7 @@ static void usage(const char *program)
 	fprintf(stderr, "Usage: %s start [--firmware PATH] [--dpi-mode 0|1|2] [--audit 0|1] [--wan-pse-port N] [--port-scan 5..32] [--fanout 5..32] [--flow-flood N] [--max-sample-pkts 1..63] [--rules FILE] [--oaf-db PATH] [--oaf-cfg PATH]\n"
 	        "       %s stop | rules-load FILE | status [--json] | snapshot [--json] [--limit 0..512]\n"
 	        "       %s compile-db CFG DB | oaf-load [--db PATH] [--cfg PATH] | oaf-clear\n"
-	        "       %s sqm-apply [--ul-kbps N] [--dl-kbps N] [--bulk-idle PCT] [--bulk-game PCT] [--bt-idle PCT] [--bt-game PCT] [--bucket-kib N] [--auto-demote 0|1] [--game-hold-ms N] [--wan-bank 0|1] [--wan-chan N] [--wan-pse-port N] [--wan-gdm-idx 0..3] [--lan-bank 0|1] [--lan-chan N] [--wred 0|1] [--rtt-probe 0|1] [--rtt-thresh-ms N]\n"
+	        "       %s sqm-apply [--ul-kbps N] [--dl-kbps N] [--bulk-idle PCT] [--bulk-game PCT] [--bt-idle PCT] [--bt-game PCT] [--bucket-kib N] [--auto-demote 0|1] [--ifc-auto 0|1] [--game-hold-ms N] [--wan-bank 0|1] [--wan-chan N] [--wan-pse-port N] [--wan-gdm-idx 0..3] [--lan-bank 0|1] [--lan-chan N] [--wred 0|1] [--rtt-probe 0|1] [--rtt-thresh-ms N]\n"
 	        "       %s sqm-stop | sqm-status [--json] | sqm-rtt RTT_MS [BASE_MS]\n", program, program, program, program, program);
 }
 
@@ -1333,6 +1353,7 @@ int main(int argc, char **argv)
 		{ "rtt-base-ms", required_argument, NULL, 1019 }, { "rtt-thresh-ms", required_argument, NULL, 1020 },
 		{ "dscp-mark", required_argument, NULL, 1021 },
 		{ "wan-chan-ov", required_argument, NULL, 1022 }, { "wan-chan-orig", required_argument, NULL, 1023 },
+		{ "ifc-auto", required_argument, NULL, 1025 },
 		{ NULL, 0, NULL, 0 }
 	};
 	if (argc < 2) {
@@ -1420,6 +1441,7 @@ int main(int argc, char **argv)
 			case 1021: if (number(optarg, 0, 1, &sq.dscp_mark)) goto invalid; break;
 			case 1022: if (number(optarg, 0, 32, &sq.wan_chan_ov)) goto invalid; break;
 			case 1023: if (number(optarg, 0, 31, &sq.wan_chan_orig)) goto invalid; break;
+			case 1025: if (number(optarg, 0, 1, &sq.ifc_auto)) goto invalid; break;
 			default: goto invalid;
 			}
 		} else goto invalid;

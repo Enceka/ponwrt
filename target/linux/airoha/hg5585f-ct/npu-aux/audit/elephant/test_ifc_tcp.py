@@ -89,6 +89,23 @@ def wait_drain(sender, receiver, submitted, offset):
             return
 
 
+def consume_stream(sender, receiver, chunk, done, submitted, delivered):
+    padding = bytes(chunk - 4)
+    while True:
+        if done.is_set():
+            if delivered[0] >= submitted[0]:
+                return
+            if not select.select([receiver], [], [], 0)[0]:
+                wait_drain(sender, receiver, submitted[0], delivered[0])
+        elif not select.select([receiver], [], [], .1)[0]:
+            continue
+        partial = delivered[0] % chunk
+        expected = (delivered[0] - partial).to_bytes(4, 'big') + padding
+        data = receiver.recv(chunk - partial)
+        check(data and expected.startswith(data, partial), 'truncated or incorrect TCP payload')
+        delivered[0] += len(data)
+
+
 def raw(state):
     return (state['bhi'] << 32) | state['blo'], (state['phi'] << 32) | state['plo']
 
@@ -186,12 +203,35 @@ def queue_delta(first, row, qid):
                  for key in ('queue_tx', 'queue_drop'))
 
 
+def gdm_rates(first, last, direction):
+    elapsed = (last['uptime_ms'] - first['uptime_ms']) & 0xffffffff
+    check(0 < elapsed < 16000 and first['active_gen'] == last['active_gen'],
+          'invalid GDM observation window')
+    ingress, egress = ('lan_rx_bytes', 'wan_tx_bytes') if direction == 'up' else ('wan_rx_bytes', 'lan_tx_bytes')
+
+    def rate(key):
+        return ((last[key] - first[key]) & 0xffffffff) * 8 // elapsed
+
+    return dict(gdm_ms=elapsed, ingress_kbps=rate(ingress), egress_kbps=rate(egress))
+
+
 def burst_rates(first, last):
     duration = last[0] - first[0]
     check(2.8 <= duration <= 2.85, ('invalid overload duration', duration))
     payload = last[2] - first[2]
     return dict(seconds=duration, payload=payload, goodput_kbps=int(payload * 8 / duration / 1000),
                 offered_kbps=(last[1] - first[1]) * 8 / duration / 1000)
+
+
+def pace_stream(stop, deadline, interval):
+    now = time.monotonic()
+    deadline = max(deadline + interval, now - interval)
+    sleep = deadline - now - min(.00020, interval / 2)
+    if sleep > 0:
+        stop.wait(sleep)
+    while time.monotonic() < deadline:
+        pass
+    return deadline
 
 
 def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps):
@@ -203,6 +243,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
     overload = threading.Event()
     burst = Future()
     baseline = first_drop = first_reorder = None
+    first_loaded = last_loaded = None
     stop = threading.Event()
     errors = []
     delivered = [0]
@@ -236,12 +277,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                 if probe:
                     rate = probe.rates[phase]
                 interval = chunk * 8 / (rate * 1000)
-                deadline = max(deadline + interval, time.monotonic() - interval)
-                delay = deadline - time.monotonic()
-                if delay > .00025:
-                    stop.wait(delay - .00020)
-                while time.monotonic() < deadline:
-                    pass
+                deadline = pace_stream(stop, deadline, interval)
         except Exception as exc:
             errors.append(exc)
         finally:
@@ -249,13 +285,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
 
     def consume():
         try:
-            while not done.is_set() or delivered[0] < submitted[0]:
-                if not select.select([receiver], [], [], .1)[0]:
-                    if done.is_set() and delivered[0] < submitted[0]:
-                        wait_drain(sender, receiver, submitted[0], delivered[0])
-                    continue
-                receive(receiver, delivered[0].to_bytes(4, 'big') + bytes(chunk - 4))
-                delivered[0] += chunk
+            consume_stream(sender, receiver, chunk, done, submitted, delivered)
         except Exception as exc:
             stop.set()
             errors.append(exc)
@@ -274,17 +304,21 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
             while time.monotonic() < deadline:
                 time.sleep(.025)
                 row = sample(phase)
+                if phase == 'saturate' and not burst.done():
+                    first_loaded = first_loaded or row
+                    last_loaded = row
+                if loaded:
+                    state = tcp_state(sender, receiver)
+                    if first_reorder is None and state['rx']['out_of_order_bytes'] > initial[1]['out_of_order_bytes']:
+                        first_reorder = row['seconds']
+                    print(json.dumps(dict(offset=delivered[0], submitted=submitted[0],
+                                          first_reorder_s=first_reorder, **state)), flush=True)
                 if baseline is not None:
                     tx_delta, drops = queue_delta(baseline, row, target[0])
                     if drops and first_drop is None:
                         first_drop = row['seconds']
-                    if first_reorder is None and socket_counts(receiver)['out_of_order_bytes'] > initial[1]['out_of_order_bytes']:
-                        first_reorder = row['seconds']
                     print(json.dumps(dict(queue=target[0], tx_delta=tx_delta, drop_delta=drops,
                                           first_drop_s=first_drop, first_reorder_s=first_reorder)), flush=True)
-                if loaded:
-                    print(json.dumps(dict(offset=delivered[0], submitted=submitted[0],
-                                          **tcp_state(sender, receiver))), flush=True)
                 queue = validate_lease(row, {'rows': before}, selected, direction, channel_only=True)
                 check(not errors and not pressure(row, reverse), ('TCP pressure or stream error', errors))
                 if mode == 'override':
@@ -337,6 +371,9 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                                                          row['wan_rx_kbps'], queue))
                     else:
                         rates = burst_rates(*burst.result())
+                        check(first_loaded is not None and first_loaded is not last_loaded,
+                              'missing GDM overload samples')
+                        rates.update(gdm_rates(first_loaded, last_loaded, direction))
                         print(json.dumps(rates), flush=True)
                         check(tx_delta > 0, 'no target queue traffic')
                         check(23000 <= rates['offered_kbps'] <= 24500, ('invalid overload input', rates))
@@ -368,12 +405,12 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
         stop.set()
         tx_thread.join()
         rx_thread.join()
-    tx, rx = socket_counts(sender), socket_counts(receiver)
-    sent = {k: v - initial[0][k] for k, v in tx.items()}
-    received = {k: v - initial[1][k] for k, v in rx.items()}
-    print(json.dumps(dict(policy=mode, target_kbps=probe.rates if probe else target_kbps,
-                          held=held, sent=sent, received=received,
-                          submitted=submitted[0], delivered=delivered[0])), flush=True)
+        tx, rx = socket_counts(sender), socket_counts(receiver)
+        sent = {k: v - initial[0][k] for k, v in tx.items()}
+        received = {k: v - initial[1][k] for k, v in rx.items()}
+        print(json.dumps(dict(policy=mode, target_kbps=probe.rates if probe else target_kbps,
+                              held=held, sent=sent, received=received, errors=[str(exc) for exc in errors],
+                              submitted=submitted[0], delivered=delivered[0])), flush=True)
     check(not errors and submitted[0] == delivered[0], (errors, submitted, delivered))
     check_delivery(sent, received, delivered[0])
     if probe or target_kbps > 20000:
@@ -382,7 +419,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
 
 
 def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None, target_kbps=15400,
-        send_kib=None):
+        send_kib=None, receive_kib=None):
     base = status()
     check(not policy or 'bounded' in base, 'need CT IFC3 kernel')
     cfg = remote('devmem 0x1fb50200 32')
@@ -429,6 +466,10 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             sock.settimeout(2)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sender, receiver = (client, peer) if direction == 'up' else (peer, client)
+        if receive_kib:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_kib * 1024)
+            check(receiver.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) == receive_kib * 1024,
+                  'requested TCP receive buffer unavailable')
         if send_kib:
             sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_kib * 1024)
             check(sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) >= send_kib * 1024,
@@ -477,6 +518,7 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             snapshot = json.loads(report)
             st, stats = snapshot['sqm'], snapshot['stats']
             row.update(uptime_ms=stats['uptime_ms'], lan_tx_bytes=stats['gdm_tx_bytes'][3],
+                       lan_rx_bytes=stats['gdm_rx_bytes'][3], wan_tx_bytes=stats['gdm_tx_bytes'][0],
                        wan_rx_bytes=stats['gdm_rx_bytes'][0])
             if policy:
                 for key in ('ul_kbps', 'dl_kbps', 'wan_tx_kbps', 'wan_rx_kbps', 'game_active',
@@ -690,12 +732,13 @@ if __name__ == '__main__':
     p.add_argument('--chunk', type=int, choices=(512, 1200), default=1200)
     p.add_argument('--target-kbps', type=int, choices=(15400, 17000, 24000), default=15400)
     p.add_argument('--send-kib', type=int, choices=(256, 4096), help='override only the test sender buffer')
+    p.add_argument('--receive-kib', type=int, choices=(256, 512, 1024), help='override only the test receiver buffer')
     args = p.parse_args()
     if args.policy == 'threshold' and (args.target_kbps != 15400 or args.no_options or args.chunk != 1200):
         p.error('threshold requires the default socket profile and uses its own rates')
     if args.target_kbps > 20000 and args.policy not in ('pressure', 'override'):
         p.error('overload requires a 20 Mbps pressure or override profile')
-    if args.send_kib and args.target_kbps != 24000:
-        p.error('send buffer comparison requires the overload profile')
+    if (args.send_kib or args.receive_kib) and args.target_kbps != 24000:
+        p.error('buffer comparison requires the overload profile')
     run(args.direction, args.server, args.rate, args.no_options, args.chunk, args.policy, args.target_kbps,
-        args.send_kib)
+        args.send_kib, args.receive_kib)

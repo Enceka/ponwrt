@@ -10,6 +10,20 @@ from test_ifc_live import check, remote, status
 from test_ifc_policy import LAN, WAN, bindings
 
 
+def policy_events(cursor, generation):
+    for limit in (128, 512):
+        state = json.loads(remote(f'airoha-npu-audit snapshot --json --limit {limit}'))
+        check(state['oaf']['gen'] == generation, 'rules changed')
+        rings = state['rings']
+        count = rings['l7_write_idx'] - cursor
+        check(0 <= count <= rings['l7_capacity'], 'policy event window overwritten or reset')
+        if count <= limit:
+            events = [event for event in state['events'] if event['seq'] > cursor]
+            check(len(events) == count, 'incomplete policy event window')
+            return events
+    raise RuntimeError('policy event window exceeds snapshot limit')
+
+
 @contextmanager
 def classify(port, app, cat, *, proto='UDP', server=47731, host=None, lan=LAN):
     before = status()
@@ -29,11 +43,10 @@ def classify(port, app, cat, *, proto='UDP', server=47731, host=None, lan=LAN):
     cursor = initial['rings']['l7_write_idx']
 
     def confirm():
-        state = json.loads(remote('airoha-npu-audit snapshot --json --limit 128'))
-        check(state['oaf']['gen'] == initial['oaf']['gen'], 'rules changed')
-        events = [[e['seq'], e['app_id'], e['cat_id']] for e in state['events']
+        window = policy_events(cursor, initial['oaf']['gen'])
+        events = [[e['seq'], e['app_id'], e['cat_id']] for e in window
                   if e['proto'] == proto and e['src_ip'] == lan and e['dst_ip'] == WAN and
-                  e['src_port'] == port and e['dst_port'] == server and e['seq'] > cursor and
+                  e['src_port'] == port and e['dst_port'] == server and
                   (host is None or (e['host'] == host and e['l7'] == 'HTTP_HOST'))]
         print(json.dumps(dict(port=port, server=server, proto=proto, cursor=cursor, matches=events)), flush=True)
         check(events and all(pair[1:] == [app, cat] for pair in events), 'missing or conflicting ' + proto + ' policy')

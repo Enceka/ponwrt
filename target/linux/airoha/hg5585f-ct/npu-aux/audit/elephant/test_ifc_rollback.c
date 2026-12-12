@@ -11,7 +11,15 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct airoha_foe_ipv4_tuple { u32 src_ip, dest_ip, ports; };
 struct airoha_eth { u32 cfg; };
-struct airoha_ppe { struct airoha_eth *eth; u32 audit_dpi_epoch; };
+struct airoha_npu { void *binary_base; size_t binary_size; };
+struct airoha_ppe {
+	struct airoha_eth *eth;
+	u32 audit_dpi_epoch;
+	struct airoha_npu *audit_npu;
+	bool hw_initialized;
+};
+#define rcu_dereference_protected(p, condition) (p)
+#define readl(p) (*(p))
 struct delayed_work { unsigned int pending; };
 #define DECLARE_BITMAP(name, bits) u64 name[(bits)/64]
 #define __iomem
@@ -34,6 +42,13 @@ struct delayed_work { unsigned int pending; };
 #define upper_32_bits(x) ((u32)((x) >> 32))
 #define ktime_get() jiffies
 #define ktime_to_ms(x) (x)
+#define time_after_eq(now, until) ((long)((now) - (until)) >= 0)
+#define time_before(now, until) (!time_after_eq(now, until))
+#define msecs_to_jiffies(ms) (ms)
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
+#define min(left, right) ((left) < (right) ? (left) : (right))
+#define max(left, right) ((left) > (right) ? (left) : (right))
+#define schedule_delayed_work(work, delay) ((work)->pending = (delay))
 #define mod_delayed_work(q, work, delay) ((work)->pending++)
 #define airoha_ppe_use_cpu_init(eth) true
 #define ifc_find_pairs(ifc, pair) (-ENOENT)
@@ -41,13 +56,41 @@ struct delayed_work { unsigned int pending; };
 
 #define CFG 0x00ffbb1eU
 static struct airoha_eth hw;
-static struct airoha_ppe ppe = { &hw, 42 };
+static u32 memory[0x620000 / 4];
+static struct airoha_npu npu = { memory, sizeof(memory) };
+static struct airoha_ppe ppe = { &hw, 42, &npu, true };
 static struct ifc_pool pool;
 static struct airoha_ifc groups[IFC_CAPACITY];
 static struct ifc_row rows[2], original[2];
 static u32 boxes[2][IFC_STRIDE / 4], gen, calls, timeout_at, corrupt_at;
 static unsigned long jiffies = 5;
 static bool fail_enable, fail_disable, changed;
+static int candidate_result;
+
+static int ifc_candidates(struct airoha_ifc *head, struct ifc_pool *state)
+{
+	if (candidate_result)
+		return candidate_result;
+	state->eligible = 2;
+	for (u32 index = 0; index < state->eligible; index++) {
+		struct ifc_choice *choice = &state->choices[index];
+		choice->used = false;
+		for (u32 side = 0; side < 2; side++) {
+			struct ifc_binding *binding = &choice->pair[side];
+			binding->slot = 2 * index + side;
+			binding->generation = 1;
+			binding->orig.ports = 42 + index;
+			binding->qid = 3;
+			binding->stamp++;
+		}
+	}
+	return 0;
+}
+
+static bool ifc_current(struct airoha_ifc *group)
+{
+	return group->pair[0].generation == 1 && group->pair[1].generation == 1;
+}
 
 static u32 *ifc_box(struct airoha_ifc *g) { return boxes[g->index]; }
 static u32 ifc_policy_gen(u32 *box) { return box ? gen : 0; }
@@ -133,6 +176,7 @@ static void verify_stop(bool isolated)
 		u32 before = calls;
 		assert(groups->failures && ifc_set(groups, 15) == -EIO);
 		assert(ifc_set(groups, 1) == -EIO && calls == before);
+		assert(ifc_auto_set(groups, 1) == -EIO && calls == before);
 	}
 }
 
@@ -150,8 +194,86 @@ static void begin(void)
 	calls = 0;
 }
 
+static void ownership(void)
+{
+	u32 *cfg = memory + 0x5e6010 / 4;
+	u32 *stats = memory + 0x5e7000 / 4;
+	u32 *map = memory + 0x61e000 / 4;
+	u64 state;
+
+	reset();
+	pool.mask = 0;
+	assert(ifc_auto_set(groups, 2) == -EINVAL);
+	assert(ifc_auto_set(groups, 1) == -EAGAIN);
+	map[0] = 0x49464d31;
+	map[1] = cfg[1] = cfg[12] = stats[0] = 1;
+	map[2] = stats[1] = gen;
+	cfg[9] = 1;
+	assert(ifc_auto_set(groups, 1) == -EAGAIN);
+	cfg[9] = 0;
+	assert(!ifc_auto_set(groups, 1));
+	assert(!ifc_auto_get(groups, &state) && state && pool.mask == 3);
+	assert(ifc_set(groups, 0) == -EBUSY && ifc_set(groups, 13) == -EBUSY);
+	assert(!ifc_auto_set(groups, 0));
+	assert(!ifc_auto_get(groups, &state) && !state && !groups->arming);
+	assert(!ifc_set(groups, 15));
+	assert(ifc_auto_set(groups, 1) == -EBUSY);
+	assert(!ifc_auto_set(groups, 0) && groups->arming && pool.mask == 3);
+	assert(!ifc_set(groups, 0));
+	puts("PASS persistent profile validation and exclusive ownership");
+}
+
+static void scheduler(void)
+{
+	static const u32 delays[] = { 5000, 10000, 20000, 30000, 30000 };
+	begin();
+	pool.persistent = true;
+	pool.until = jiffies + 60 * HZ;
+	pool.previous = pool.eligible = pool.measured = 2;
+	candidate_result = -ENOSPC;
+	for (u32 index = 0; index < ARRAY_SIZE(delays); index++) {
+		groups->work.pending = 0;
+		ifc_schedule(groups);
+		verify_stop(false);
+		assert(pool.persistent && pool.mask == 3 && groups->arming);
+		assert(!pool.previous && !pool.eligible && !pool.waiting && !pool.measured);
+		assert(!groups->failures && !groups->rejected && pool.overflow == index + 1);
+		assert(pool.retry_ms == delays[index] && groups->work.pending == delays[index]);
+		jiffies += groups->work.pending;
+	}
+	assert(jiffies > pool.until);
+	candidate_result = 0;
+	ifc_schedule(groups);
+	assert(!pool.retry_ms && groups->arming && !groups->active && pool.waiting == 2);
+	assert(groups->work.pending == 510);
+	jiffies += 1020;
+	ifc_schedule(groups);
+	assert(groups->active && !groups->arming && !pool.waiting && groups->epoch == 2);
+	assert(pool.persistent && pool.mask == 3 && groups->count == 2 && hw.cfg == (CFG | 1));
+	candidate_result = -ENOSPC;
+	ifc_schedule(groups);
+	assert(pool.retry_ms == 5000 && pool.overflow == 6);
+	assert(!ifc_auto_set(groups, 0) && !pool.persistent && !pool.mask && !pool.retry_ms);
+	verify_stop(false);
+	begin();
+	pool.persistent = true;
+	fail_disable = true;
+	ifc_schedule(groups);
+	verify_stop(true);
+	assert(!pool.persistent && !pool.mask && !pool.retry_ms && !groups->arming);
+	begin();
+	pool.until = jiffies + 60 * HZ;
+	ifc_schedule(groups);
+	verify_stop(false);
+	assert(!pool.mask && !pool.retry_ms && pool.overflow == 1 && groups->rejected == 1);
+	puts("PASS persistent overflow delays 5/10/20/30/30 s, restart after 95 s, "
+	     "backoff reset, cancellation, isolation and timed overflow");
+}
+
 int main(void)
 {
+	ownership();
+	scheduler();
 	/* 64 action checks, 2 saves, then 2 installs with readback. */
 	const int setup = 64 + 2 * 21, install = 12 + 21;
 	for (int n = 1; n <= setup + 2 * install; n++) {

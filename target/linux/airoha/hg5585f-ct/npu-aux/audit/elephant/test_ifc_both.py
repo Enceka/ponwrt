@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """HG5585F-CT lab: sustained 20/20 pressure with automatic direction changes."""
+import argparse
 from contextlib import ExitStack
 import json
 import time
 
 from test_ifc_auto import pressure, traffic
-from test_ifc_dual import fresh_ports
+from test_ifc_dual import check_warmup, fresh_ports
 from test_ifc_live import check, remote, status
 from test_ifc_policy import bindings
 
 
-def run():
+def run(persistent=False):
     base = status()
     cfg = remote('devmem 0x1fb50200 32')
     check(base['ready'] and not int(cfg, 16) & 1 and not any(
         base[k] for k in ('active', 'arming', 'isolated')), base)
+    control = 'ifc_auto' if persistent else 'ifc_test'
+    if persistent:
+        check(remote('cat ifc_auto').strip() == '0', 'persistent observer already enabled')
     ports = fresh_ports(remote("awk '$3 == \"udp\" && /src=10[.]10[.]10[.]10 dst=10[.]10[.]20[.]2 /' "
                                "/proc/net/nf_conntrack"), 3)
     ports = [(p, 47770 + i) for i, (p, _) in enumerate(ports)]
@@ -28,7 +32,7 @@ def run():
         flows = []
         phase = 'launch'
         try:
-            while time.monotonic() - start < 85:
+            while time.monotonic() - start < (130 if persistent else 85):
                 if phase == 'launch':
                     p, server = ports[len(flows)]
                     flows.append(stack.enter_context(traffic(p, server_port=server)))
@@ -58,17 +62,17 @@ def run():
                 if phase == 'warmup':
                     stable = stable + 1 if normal and prev == pairs else 0
                     prev = pairs
-                    check(time.monotonic() - launched < 12, 'incomplete binding')
+                    check_warmup(time.monotonic() - launched, ports, flows)
                     if stable < 3:
                         continue
                     if len(flows) < 3:
                         phase = 'launch'
                         continue
-                    remote('echo 15 >ifc_test')
+                    remote('echo 1 >ifc_auto' if persistent else 'echo 15 >ifc_test')
                     owned = True
                     phase = 'idle'
                     continue
-                check(r.get('scheduler') == 3, 'lost scheduler')
+                check(r.get('scheduler') == 3 and bool(r.get('persistent')) == persistent, 'lost scheduler')
                 if phase == 'idle':
                     check(normal and r['arming'] and not r['active'], 'premature selection')
                     flows[0][0].set()
@@ -108,19 +112,25 @@ def run():
                     check((rev['qid'], rev['meter']) == (3, 127), 'reverse lease still active')
                     if not history or history[-1][0] != side:
                         history.append((side, r['elapsed'], r['kbps'+suffix]))
-                    if len(history) == 3:
+                    if len(history) == (6 if persistent else 3):
                         flows[0][0].clear()
                         phase = 'release'
             else:
                 raise RuntimeError(('timeout', phase, history))
         finally:
             if owned:
-                remote('echo 0 >ifc_test')
+                remote('echo 0 >' + control)
             last = status()
             check(not last['active'] and not last['arming'] and not last['isolated'] and
                   last['failures'] == base['failures'] and remote('devmem 0x1fb50200 32') == cfg, last)
+            if persistent:
+                check(remote('cat ifc_auto').strip() == '0' and not any(last.get(key) for key in (
+                    'persistent', 'scheduler', 'migrated', 'migrated2', 'ack', 'ack2', 'qid', 'qid2')),
+                    'stale observer after stop')
     print(json.dumps(dict(passed=True, history=history, slices=slices, counts=[f[1] for f in flows], ifc=last)))
 
 
 if __name__ == '__main__':
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--persistent', action='store_true', help='verify six direction slices in persistent mode')
+    run(**vars(parser.parse_args()))

@@ -22,6 +22,21 @@ def fresh_ports(records, count=2):
     return list(zip(free, range(47734, 47734 + count)))
 
 
+def check_warmup(elapsed, ports, flows):
+    if elapsed < 12:
+        return
+    servers = '|'.join(str(server) for _, server in ports[:len(flows)])
+    evidence = remote(
+        f"grep -E '10[.]10[.]20[.]2:({servers})( |->)' entries | sed 's/ eth=[^ ]*//g'; "
+        f"grep -E ' udp .*src=10[.]10[.]10[.]10 dst=10[.]10[.]20[.]2 sport=[0-9]+ dport=({servers}) ' "
+        "/proc/net/nf_conntrack || :; "
+        "ip neigh show 10.10.20.2 | awk '{print $1, $NF}'; "
+        "ip neigh show 10.10.10.10 | awk '{print $1, $NF}'")
+    print(json.dumps(dict(phase='warmup-timeout', ports=ports[:len(flows)], elapsed=elapsed,
+                          counts=[flow[1] for flow in flows], evidence=evidence.splitlines())), flush=True)
+    raise RuntimeError('missing stable binding')
+
+
 def read_pairs(line, pairs):
     check(len(pairs) == 2 and all(set(p) == {'up', 'down'} for p in pairs), 'incomplete pairs')
     check(len({int(b['slot'], 16) for p in pairs for b in p.values()}) == 4, 'shared FOE slot')

@@ -27,6 +27,12 @@ def run(source):
             function('static int ifc_disable_group('),
             section('static int ifc_install(struct airoha_ifc *ifc, bool down)\n{',
                     'DEFINE_DEBUGFS_ATTRIBUTE(ifc_control'),
+            function('static int ifc_auto_set('),
+            function('static int ifc_auto_get('),
+            function('static bool ifc_same('),
+            function('static int ifc_migration('),
+            section('static bool ifc_tuple_pair(', 'static int ifc_disable_group('),
+            section('static int ifc_replace(', 'static void ifc_tick('),
         ]))
         binary = path / 'rollback'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-g', '-Wall', '-Werror',
