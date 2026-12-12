@@ -27,7 +27,10 @@ on other kernels. Keep the test interface exclusive to the lab operator.
 
 To schedule IFC automatically on CT, set `@sqm[0].ifc_auto=1` and
 `@sqm[0].auto_demote=0` with SQM enabled and WAN PSE port 1. The default
-is off. Only wired IPv4 UDP flows are eligible. The CLI accepts the same
+is off. The 999-24 kernel and audit 3-r21 together admit wired IPv4 TCP
+and UDP flows. Earlier kernels or candidate maps restrict automatic
+selection to UDP. TCP uses a payload rate lower bound on each assigned
+counter. The CLI accepts the same
 choice through `sqm-apply --ifc-auto 1` and waits for the new policy
 generation before requesting both directions. Reload re-arms the scheduler
 when configured. `sqm-status --json` exposes `sqm.ifc_auto_supported`.

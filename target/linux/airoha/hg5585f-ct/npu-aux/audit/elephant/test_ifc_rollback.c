@@ -9,7 +9,13 @@
 
 typedef uint32_t u32;
 typedef uint64_t u64;
-struct airoha_foe_ipv4_tuple { u32 src_ip, dest_ip, ports; };
+struct airoha_foe_ipv4_tuple {
+	u32 src_ip, dest_ip;
+	union {
+		u32 ports;
+		struct { uint16_t dest_port, src_port; };
+	};
+};
 struct airoha_eth { u32 cfg; };
 struct airoha_npu { void *binary_base; size_t binary_size; };
 struct airoha_ppe {
@@ -223,6 +229,56 @@ static void ownership(void)
 	puts("PASS persistent profile validation and exclusive ownership");
 }
 
+static void mixed_leases(void)
+{
+	struct ifc_choice udp = { .pair = {
+		{ .orig = { .src_ip = 1, .dest_ip = 2, .ports = 0x12345678 },
+		  .nat = { .src_ip = 3, .dest_ip = 2, .ports = 0x43215678 }, .generation = 1 },
+		{ .orig = { .src_ip = 2, .dest_ip = 3, .ports = 0x56784321 },
+		  .nat = { .src_ip = 2, .dest_ip = 1, .ports = 0x56781234 }, .generation = 1 },
+	} };
+	struct ifc_choice tcp = udp;
+	u32 counts[4] = { 1, 0, 1, 0 };
+
+	reset();
+	tcp.pair[0].tcp = tcp.pair[1].tcp = true;
+	assert(ifc_nat_pair(udp.pair, udp.pair + 1));
+	assert(ifc_nat_pair(tcp.pair, tcp.pair + 1));
+	assert(!ifc_nat_pair(tcp.pair, udp.pair + 1));
+	assert(!ifc_same(udp.pair, tcp.pair));
+	assert(!ifc_same_key(udp.pair, tcp.pair));
+	assert(!ifc_tuple_pair(udp.pair, tcp.pair));
+	pool.backoff[0].key = udp.pair[0];
+	pool.backoff[0].until = jiffies + HZ;
+	assert(ifc_deferred(&pool, &udp) && !ifc_deferred(&pool, &tcp));
+	tcp.pair[0].slot = 2;
+	tcp.pair[1].slot = 3;
+	udp.pair[1].slot = 1;
+	ifc_assign(groups, &tcp, jiffies);
+	ifc_assign(groups + 1, &udp, jiffies);
+	assert(!ifc_start(groups, false));
+	for (unsigned int round = 0; round < 2; round++) {
+		for (unsigned int index = 0; index < 2; index++) {
+			struct airoha_ifc *group = groups + index;
+			bool bounded = index == round;
+
+			assert(group->tcp == bounded && group->bounded == bounded);
+			assert(rows[index].tcam[0][1][0] == (bounded ? IPPROTO_TCP : IPPROTO_UDP));
+			ifc_publish(group, boxes[index], group->lease, counts);
+			assert(boxes[index][1] == (bounded ? IFC_TCP : IFC_UDP));
+			assert(boxes[index][8] && boxes[index][9] == group->pair[0].slot);
+		}
+		if (!round) {
+			assert(!ifc_disable_group(groups + 1));
+			assert(!ifc_replace(groups, &udp, jiffies));
+			assert(!ifc_replace(groups + 1, &tcp, jiffies));
+		}
+	}
+	assert(!ifc_stop(groups));
+	verify_stop(false);
+	puts("PASS TCP/UDP tuple collisions, protocol-specific backoff, TCAM and mailbox rotation");
+}
+
 static void scheduler(void)
 {
 	static const u32 delays[] = { 5000, 10000, 20000, 30000, 30000 };
@@ -273,6 +329,7 @@ static void scheduler(void)
 int main(void)
 {
 	ownership();
+	mixed_leases();
 	scheduler();
 	/* 64 action checks, 2 saves, then 2 installs with readback. */
 	const int setup = 64 + 2 * 21, install = 12 + 21;

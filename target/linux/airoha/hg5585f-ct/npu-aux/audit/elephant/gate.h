@@ -10,7 +10,7 @@ static inline int ifc_candidate(uint32_t ib1, uint32_t ib2, uint32_t data,
 	uint32_t pse = (ib2 >> 5) & 15U;
 	return !policy && baseline == NPU_SQM_CLASS_INHERIT && wan == 1U &&
 	       (pse == 1U || pse == 9U) && !(ib2 >> 24) && !(data & 128U) &&
-	       ((ib1 >> 25) & 63U) == 48U && !(ib1 & 0x004f0000U);
+	       ((ib1 >> 25) & 31U) == 16U && !(ib1 & 0x004f0000U);
 }
 
 /* A duplicated slot must never inherit a different counter's decision. */

@@ -138,9 +138,10 @@ def emulate_core4(binary_path):
             assert not any(machine.mem_read(bitmap + 16 + 2048, 2048))
             machine.mem_write(table, bytes(40 * 80))
             write(config + 64, 1)
-            for index, port, pse in ((31, 47790, 1), (32, 53, 1), (255, 47791, 3), (16383, 47792, 9)):
+            for index, port, pse in ((31, 47790, 1), (32, 53, 1), (33, 47790, 1), (255, 47791, 3), (16383, 47792, 9)):
                 entry = 0x5a300000 + 80 * index
-                machine.mem_write(entry, struct.pack('<5I', 0x61000000, 0x01010101, 0x02020202,
+                binding = 0x21000000 if index == 33 else 0x61000000
+                machine.mem_write(entry, struct.pack('<5I', binding, 0x01010101, 0x02020202,
                                   (45001 << 16) | port, pse << 5))
             key = 6 ^ 50000 ^ 443
             for left, right in zip(src, dst):
@@ -157,7 +158,8 @@ def emulate_core4(binary_path):
             bitmap = base + 0xfe000
             assert read(bitmap + 4) == 2 and read(bitmap + 8) == 7, (read(bitmap+4), read(bitmap+8), ticks, elapsed)
             assert read(bitmap + 16) == read(bitmap + 16 + 511 * 4) == 1 << 31
-            assert not any(machine.mem_read(bitmap + 20, 510 * 4))
+            assert read(bitmap + 12) & 4 and read(bitmap + 20) == 2
+            assert not any(machine.mem_read(bitmap + 24, 509 * 4))
             machine.emu_stop()
 
     for offset in range(0, len(blob) - 3, 2):

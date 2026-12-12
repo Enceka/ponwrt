@@ -19,7 +19,8 @@ def policy_events(cursor, generation):
         check(0 <= count <= rings['l7_capacity'], 'policy event window overwritten or reset')
         if count <= limit:
             events = [event for event in state['events'] if event['seq'] > cursor]
-            check(len(events) == count, 'incomplete policy event window')
+            check([event['seq'] for event in events] == list(range(cursor + count, cursor, -1)),
+                  'incomplete policy event window')
             return events
     raise RuntimeError('policy event window exceeds snapshot limit')
 
@@ -42,14 +43,21 @@ def classify(port, app, cat, *, proto='UDP', server=47731, host=None, lan=LAN):
     check(initial['oaf']['loaded'] and initial['running'], 'OAF unavailable')
     cursor = initial['rings']['l7_write_idx']
 
+    checked = cursor
+    matches = []
+
     def confirm():
-        window = policy_events(cursor, initial['oaf']['gen'])
+        nonlocal checked
+        window = policy_events(checked, initial['oaf']['gen'])
         events = [[e['seq'], e['app_id'], e['cat_id']] for e in window
                   if e['proto'] == proto and e['src_ip'] == lan and e['dst_ip'] == WAN and
                   e['src_port'] == port and e['dst_port'] == server and
                   (host is None or (e['host'] == host and e['l7'] == 'HTTP_HOST'))]
-        print(json.dumps(dict(port=port, server=server, proto=proto, cursor=cursor, matches=events)), flush=True)
-        check(events and all(pair[1:] == [app, cat] for pair in events), 'missing or conflicting ' + proto + ' policy')
+        matches.extend(events)
+        checked += len(window)
+        print(json.dumps(dict(port=port, server=server, proto=proto, cursor=cursor, checked=checked,
+                              matches=matches)), flush=True)
+        check(matches and all(pair[1:] == [app, cat] for pair in matches), 'missing or conflicting ' + proto + ' policy')
 
     try:
         remote('echo 2 >audit_dpi_mode && test "$(cat audit_dpi_mode)" = 2')

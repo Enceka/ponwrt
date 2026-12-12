@@ -73,6 +73,7 @@ struct npu_ifc_observer {
 #define NPU_SQM_POL_READY 0x504f4c31U /* POL1 */
 #define NPU_AUDIT_OFF_IFC_MAP 0xFE000U
 #define NPU_IFC_MAP_MAGIC 0x49464d31U
+#define NPU_IFC_MAP_TCP (1U << 2)
 struct npu_ifc_map {
 	uint32_t magic, seq, gen, pressure;
 	uint32_t slots[2][512];

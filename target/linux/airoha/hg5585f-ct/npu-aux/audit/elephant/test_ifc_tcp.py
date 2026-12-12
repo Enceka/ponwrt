@@ -234,7 +234,7 @@ def pace_stream(stop, deadline, interval):
     return deadline
 
 
-def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps):
+def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps, confirm=None):
     from test_ifc_auto import high, low, pressure, validate_lease
     from test_ifc_policy import GAME, http_pair, match, observe
 
@@ -301,6 +301,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
     try:
         with ExitStack() as game_stack, ThreadPoolExecutor(max_workers=1) as audit:
             deadline = time.monotonic() + 16
+            next_check = time.monotonic()
             while time.monotonic() < deadline:
                 time.sleep(.025)
                 row = sample(phase)
@@ -323,6 +324,11 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                 check(not errors and not pressure(row, reverse), ('TCP pressure or stream error', errors))
                 if mode == 'override':
                     check(queue == normal, ('explicit Q3 lost', phase, queue))
+                    if time.monotonic() >= next_check and (not evidence or evidence.done()):
+                        if evidence:
+                            evidence.result()
+                        evidence = audit.submit(confirm)
+                        next_check = time.monotonic() + 2
                 if mode != 'game':
                     check(not row['game_active'], 'unexpected game')
                 if not loaded and not probe:
@@ -401,6 +407,8 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                     break
             else:
                 raise RuntimeError('TCP policy timeout: ' + phase)
+            if mode == 'override' and evidence:
+                evidence.result()
     finally:
         stop.set()
         tx_thread.join()
@@ -445,6 +453,7 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
         listener.listen(1)
         client = bind('en6', LAN, 0)
         port = client.getsockname()[1]
+        confirm = None
         if policy == 'override':
             from test_ifc_policy import NORMAL
             from test_ifc_udp_policy import classify
@@ -593,7 +602,7 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
 
             windows = []
             if policy:
-                exercise_policy(policy, direction, before, lease, sample, sender, receiver, chunk, target_kbps)
+                exercise_policy(policy, direction, before, lease, sample, sender, receiver, chunk, target_kbps, confirm)
             else:
                 def idle(phase, after):
                     last = None

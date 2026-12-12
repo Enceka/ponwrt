@@ -2514,6 +2514,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	*pol_ready = NPU_SQM_POL_READY;
 	volatile struct npu_ifc_map *map = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC_MAP);
 	uint32_t map_seq = 0, map_gen = 0, map_ms = 0, map_word = 0;
+	uint32_t map_drain = 0;
 	int publish = 0;
 	map->magic = map->seq = 0;
 	volatile struct npu_ifc_observer *boxes[NPU_IFC_GROUPS];
@@ -2604,6 +2605,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (!cursor) {
 			publish = !map_seq || ts_ms - map_ms >= 100U;
 			map_gen = sqm_cfg->gen;
+			map_drain = 0;
 			poll_games = sqm_en && (!last_game_poll || ts_ms - last_game_poll >= 100U);
 			if (poll_games) {
 				last_game_poll = ts_ms;
@@ -2700,6 +2702,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 							    ifc->policy_gen == sqm_cfg->gen &&
 							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, pse_port, wan_pse) &&
 							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, drain) && ifc->seq == seq) {
+								if (drain)
+									map_drain = drain;
 								exact_seq = seq;
 								cls = NPU_SQM_CLASS_BULK;
 								demoted = matched = 1;
@@ -2821,8 +2825,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 				map->seq = 0;
 				mem_fence();
 				map->gen = map_gen == sqm_cfg->gen && sqm_en && !demote_en ? map_gen : 0;
-				map->pressure = ifc_pressure(1, sqm_cfg, sqm_stats, 0) |
-					(ifc_pressure(2, sqm_cfg, sqm_stats, 0) << 1);
+				map->pressure = NPU_IFC_MAP_TCP | ifc_pressure(1, sqm_cfg, sqm_stats, 0) |
+					(ifc_pressure(2, sqm_cfg, sqm_stats, map_drain) << 1);
 				map->magic = NPU_IFC_MAP_MAGIC;
 				mem_fence();
 				if (!++map_seq)

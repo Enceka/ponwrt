@@ -20,7 +20,15 @@ int main(void)
 	assert(!CAND(0x6100011e, 3 << 5, 0, 0, 255));
 	assert(!CAND(0x6101011e, 32, 0, 0, 255));
 	assert(!CAND(0x6140011e, 32, 0, 0, 255));
-	assert(!CAND(0x2100011e, 32, 0, 0, 255));
+	assert(CAND(0x2100011e, 32, 0, 0, 255));
+	assert(CAND(0x2100011e, 9 << 5, 0, 0, 255));
+	assert(!CAND(0x2100011e, 32, 0, 1, 255));
+	assert(!CAND(0x2100011e, 32, 0, 0, 7));
+	assert(!CAND(0x2100011e, 3 << 5, 0, 0, 255));
+	assert(!CAND(0x2140011e, 32, 0, 0, 255));
+	assert(!CAND(0x2101011e, 32, 0, 0, 255));
+	assert(!CAND(0x2300011e, 32, 0, 0, 255));
+	assert(!CAND(0x1100011e, 32, 0, 0, 255));
 	assert(!CAND(0x6100011e, 0x01000020, 0, 0, 255));
 	assert(ifc_owner(&b, &other, 17) == -2);
 	other.slot = 18;
@@ -84,6 +92,9 @@ int main(void)
 	assert(!DRAIN(0x20000000, 9, 1, 1, 127));
 	assert(!DRAIN(0x20000000, 1, 2, 1, 127));
 	assert(!DRAIN(0x60000000, 9, 0, 1, 127));
+	assert(ifc_pressure(2, &cfg, &st, DRAIN(0x20000000, 9, 0, 1, 127)));
+	assert(!ifc_pressure(2, &cfg, &st, DRAIN(0x20000000, 9, 0, 3, 127)));
+	assert(!ifc_pressure(2, &cfg, &st, DRAIN(0x60000000, 9, 0, 1, 127)));
 	assert(ifc_pressure(2, &cfg, &st, 15000));
 	assert(!ifc_pressure(2, &cfg, &st, 14999));
 	assert(!ifc_pressure(1, &cfg, &st, 15000));

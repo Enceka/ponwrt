@@ -43,6 +43,16 @@ class IfcChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 neighbour_snapshot([47839], [dict(up=dict(leg, **fields))], {})
 
+    def test_mixed_nat(self):
+        from test_ifc_mixed import split_pairs
+        tcp = [line + ' ib1=21000000' for line in self.lines]
+        udp = [line.replace('bind_gen=3', 'bind_gen=4') + ' ib1=61000000' for line in self.lines]
+        pairs = split_pairs(tcp + udp, 47839, 47731, 60001, 60001)
+        self.assertEqual(pairs['tcp']['up']['gen'], 3)
+        self.assertEqual(pairs['udp']['up']['gen'], 4)
+        with self.assertRaisesRegex(RuntimeError, 'duplicate binding'):
+            split_pairs(tcp + tcp, 47839, 47731, 60001, 60001)
+
     def test_fresh_udp_offload(self):
         from unittest.mock import patch
         from test_flow_unbind import observe, PORT
@@ -127,10 +137,31 @@ class PolicyEventChecks(unittest.TestCase):
         from unittest.mock import patch
         from test_ifc_udp_policy import policy_events
         for snapshots in ([self.snapshot(999)], [self.snapshot(1002, 1)],
+                          [self.snapshot(1002, 2).replace('1001', '1002')],
                           [self.snapshot(1161), self.snapshot(1513, 512)],
                           [self.snapshot(1161), self.snapshot(1162, 512, generation=8)]):
             with patch('test_ifc_udp_policy.remote', side_effect=snapshots), self.assertRaises(RuntimeError):
                 policy_events(1000, 7)
+
+    def test_policy_checkpoints_preserve_matches_and_reject_late_conflicts(self):
+        import json
+        from unittest.mock import call, patch
+        from test_ifc_udp_policy import classify
+        initial = dict(sqm=dict(mode_name='idle'), oaf=dict(loaded=True, gen=7),
+                       running=True, rings=dict(l7_write_idx=1000))
+        idle = dict(ready=1, active=0, arming=0, isolated=0)
+        event = dict(proto='TCP', src_ip=LAN, dst_ip=WAN, src_port=47839, dst_port=47731,
+                     app_id=2068, cat_id=1, seq=1001)
+        windows = [[event], [dict(event, seq=1002, src_port=47840)], [dict(event, seq=1003, app_id=2050)]]
+        with patch('test_ifc_udp_policy.status', return_value=idle), \
+                patch('test_ifc_udp_policy.remote', side_effect=['1', json.dumps(initial), '', '', '']), \
+                patch('test_ifc_udp_policy.policy_events', side_effect=windows) as read, patch('builtins.print'):
+            with classify(47839, 2068, 1, proto='TCP') as confirm:
+                confirm()
+                confirm()
+                with self.assertRaisesRegex(RuntimeError, 'conflicting'):
+                    confirm()
+            self.assertEqual(read.call_args_list, [call(1000, 7), call(1001, 7), call(1002, 7)])
 
 
 class TcpCounterChecks(unittest.TestCase):
