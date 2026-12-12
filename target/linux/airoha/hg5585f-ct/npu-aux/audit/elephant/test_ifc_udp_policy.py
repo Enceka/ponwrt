@@ -11,7 +11,7 @@ from test_ifc_policy import LAN, WAN, bindings
 
 
 @contextmanager
-def classify(port, app, cat):
+def classify(port, app, cat, *, proto='UDP', server=47731, host=None):
     before = status()
     check(before['ready'] and not any(before[k] for k in ('active', 'arming', 'isolated')), before)
     check(remote('cat audit_dpi_mode').strip() == '1', 'expected DPI mode 1')
@@ -32,10 +32,11 @@ def classify(port, app, cat):
         state = json.loads(remote('airoha-npu-audit snapshot --json --limit 128'))
         check(state['oaf']['gen'] == initial['oaf']['gen'], 'rules changed')
         events = [[e['seq'], e['app_id'], e['cat_id']] for e in state['events']
-                  if e['proto'] == 'UDP' and e['src_ip'] == LAN and e['dst_ip'] == WAN and
-                  e['src_port'] == port and e['dst_port'] == 47731 and e['seq'] > cursor]
-        print(json.dumps(dict(port=port, cursor=cursor, matches=events)), flush=True)
-        check(events and all(pair[1:] == [app, cat] for pair in events), 'missing or conflicting UDP policy')
+                  if e['proto'] == proto and e['src_ip'] == LAN and e['dst_ip'] == WAN and
+                  e['src_port'] == port and e['dst_port'] == server and e['seq'] > cursor and
+                  (host is None or (e['host'] == host and e['l7'] == 'HTTP_HOST'))]
+        print(json.dumps(dict(port=port, server=server, proto=proto, cursor=cursor, matches=events)), flush=True)
+        check(events and all(pair[1:] == [app, cat] for pair in events), 'missing or conflicting ' + proto + ' policy')
 
     try:
         remote('echo 2 >audit_dpi_mode && test "$(cat audit_dpi_mode)" = 2')

@@ -12,14 +12,14 @@ from test_ifc_policy import GAME, LAN, NAT, WAN, bindings, http_pair, match, obs
 
 
 @contextmanager
-def traffic(port=47839, prefix=b''):
+def traffic(port=47839, prefix=b'', server_port=47731):
     # Keep sending after an individual policer drop. Validate both legs separately.
     fast = threading.Event()
     stop = threading.Event()
     tail = bytes(1196 - len(prefix))
     counts = [0, 0, 0]
     errors = []
-    with endpoint('en6', LAN, port) as client, endpoint('en4', WAN, 47731) as server:
+    with endpoint('en6', LAN, port) as client, endpoint('en4', WAN, server_port) as server:
         client.setblocking(False)
         server.setblocking(False)
         dest = server.getsockname()
@@ -90,7 +90,7 @@ def pressure(row, direction):
     return row[cap] > 0 and row[rate] >= row[cap] - row[cap] // 4
 
 
-def validate_lease(row, before, selected, direction):
+def validate_lease(row, before, selected, direction, *, channel_only=False):
     reverse = 'down' if direction == 'up' else 'up'
     check(row['active'] and row['migrated'] and len(row['rows']) == 2, 'missing migration')
     check(identity(row, direction)[0] != identity(before, direction)[0], 'no slot change')
@@ -100,7 +100,11 @@ def validate_lease(row, before, selected, direction):
     check(not target['dpi'] and not rev['dpi'] and (rev['qid'], rev['meter']) == (3, 127),
           'reverse queue or DPI changed')
     queue = (target['qid'], target['meter'])
-    check(queue in ((3, 127), (1, 66 if direction == 'up' else 64)), 'wrong queue or meter')
+    if channel_only:
+        check(row['rows']['up']['channel'] == 2 and row['rows']['down']['channel'] == 0,
+              'wrong shaped channel')
+    meter = 127 if channel_only else (66 if direction == 'up' else 64)
+    check(queue in ((3, 127), (1, meter)), 'wrong queue or meter')
     return queue
 
 

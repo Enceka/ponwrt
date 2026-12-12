@@ -1085,6 +1085,7 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	int wan_chan = a->wan_chan >= 0 ? a->wan_chan : 2;
 	int wan_pse = a->wan_pse_port >= 0 ? a->wan_pse_port : 2;
 	int wan_gdm = a->wan_gdm_idx >= 0 ? a->wan_gdm_idx : 1;
+	uint32_t lan_qdma0_chan = 0;
 
 	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark) {
 		errno = EINVAL;
@@ -1115,6 +1116,8 @@ static int sqm_apply(const struct sqm_apply_args *a)
 				 a->lan_bank, a->lan_chan, a->dl_kbps, dl_bkt);
 			if (write_text(SQM_QOS, cmd))
 				goto reset;
+			if (a->lan_bank == 0 && a->dl_kbps)
+				lan_qdma0_chan = (uint32_t)a->lan_chan + 1U;
 		}
 		snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
 			 wan_bank, wan_chan, a->ul_kbps, ul_bkt);
@@ -1139,6 +1142,7 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	cfg.enabled = 0;
 	cfg.wan_bank = wan_bank;
 	cfg.wan_chan = wan_chan;
+	cfg.lan_qdma0_chan = lan_qdma0_chan;
 	cfg.rtt_ms = cfg.rtt_ts_ms = 0;
 	cfg.ul_kbps = a->ul_kbps;
 	cfg.dl_kbps = a->dl_kbps;

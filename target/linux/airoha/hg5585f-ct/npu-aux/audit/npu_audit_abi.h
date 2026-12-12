@@ -56,9 +56,11 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_PREBIND_RING	0xC8000U /* matches kernel 0x5e8000 */
 #define NPU_AUDIT_OFF_HTTP_TARGETS	0xD0000U
 #define NPU_AUDIT_OFF_SQM_FLOW_POL	0xE1000U
-/* Optional IFC2 observer. ARM owns the first cache line, Core 4 the second. */
+/* Optional IFC3 observer. ARM owns the first cache line, Core 4 the second. */
 #define NPU_AUDIT_OFF_IFC 0xFD000U
-#define NPU_IFC_V2 0x49464332U
+#define NPU_IFC_V3 0x49464333U /* ready, unchanged 80-byte layout */
+#define NPU_IFC_UDP 0x49464332U /* previous UDP sample format */
+#define NPU_IFC_TCP 0x49464354U /* wired IPv4 TCP payload lower bound */
 struct npu_ifc_observer {
 	uint32_t seq, magic, epoch, ms, bytes_lo, bytes_hi, packets_lo, packets_hi;
 	uint32_t direction, slot, sip, dip, ports, gen_lo, gen_hi, policy_gen;
@@ -483,7 +485,8 @@ struct npu_sqm_cfg {
 	uint32_t wan_chan_orig;     /* original WAN FOE channel to restore on stop */
 	uint32_t wan_bank;
 	uint32_t wan_chan;
-	uint32_t reserved[5];
+	uint32_t lan_qdma0_chan;    /* 0=absent, 1..32=shaped channel plus one */
+	uint32_t reserved[4];
 };
 
 /* Offset 0xC7000 (256 bytes) */

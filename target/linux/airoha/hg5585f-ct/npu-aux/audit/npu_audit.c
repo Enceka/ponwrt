@@ -957,6 +957,17 @@ static uint32_t sqm_compute_word10(uint32_t old_w10, uint32_t pse_port,
 	return w10;
 }
 
+static inline uint32_t sqm_ifc_word10(uint32_t w10, uint32_t seq, uint32_t ib1,
+			       uint32_t cls, uint32_t pse)
+{
+	volatile const struct npu_sqm_cfg *cfg = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG);
+	uint32_t chan = (w10 & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT;
+
+	if (ifc_tcp_shaped(cfg, seq, ib1, cls, pse, chan))
+		w10 = (w10 & ~AIROHA_FOE_SHAPER_MASK) | (NPU_SQM_METER_NONE << AIROHA_FOE_SHAPER_SHIFT);
+	return w10;
+}
+
 static uint32_t sqm_restore_word10(uint32_t old_w10, uint32_t pse_port,
 				   uint32_t wan_pse_port, uint32_t wan_chan_ov,
 				   uint32_t wan_chan_orig)
@@ -1450,6 +1461,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t new_w10 = restore ?
 				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
 				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, &wed_sk);
+			new_w10 = sqm_ifc_word10(new_w10, exact_seq, words[0], sqm_class, pse_port);
 			if (new_w10 != old_w10) {
 				words[10] = new_w10;
 				for (uint32_t i = 0; i < 20; i++)
@@ -2305,13 +2317,16 @@ static void observe_ifc(volatile struct npu_ifc_observer *box,
 	uint64_t bytes = ((uint64_t)box->bytes_hi << 32) | box->bytes_lo;
 	uint64_t packets = ((uint64_t)box->packets_hi << 32) | box->packets_lo;
 	mem_fence();
-	if (seq != box->seq || magic != NPU_IFC_V2)
+	if (seq != box->seq || (magic != NPU_IFC_UDP && magic != NPU_IFC_TCP))
 		return;
 	*seen = seq;
 	*last = now;
 	box->ack = 0;
 	mem_fence();
-	box->decision = elephant_sample(meter, epoch, ms, bytes, packets, 10000, 66, epoch != 0);
+	if (magic == NPU_IFC_TCP)
+		box->decision = elephant_tcp4(meter, epoch, ms, bytes, packets, 10000);
+	else
+		box->decision = elephant_sample(meter, epoch, ms, bytes, packets, 10000, 66, epoch != 0);
 	box->kbps = box->decision ? meter->kbps : 0;
 	mem_fence();
 	box->ack = seq;
@@ -2402,6 +2417,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	uint32_t acc_game_flows = 0U;
 	uint32_t was_sqm_en = 0U;
 	uint32_t prev_wan_rx = 0U, prev_wan_tx = 0U;
+	uint32_t prev_lan_tx = 0U, lan_tx_kbps = 0U, lan_gen = 0U;
 	uint32_t cur_dl_bulk = 0U, cur_dl_bt = 0U, cur_ul_bulk = 0U, cur_ul_bt = 0U;
 	uint32_t cur_mode = NPU_SQM_MODE_IDLE;
 	int sec_tick = 0;
@@ -2413,11 +2429,12 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	mem_fence();
 
 	volatile struct npu_ifc_observer *ifc = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC);
-	struct elephant meter = {0};
+	struct elephant meter;
 	uint32_t last_ifc = 0, seen_ifc = 0;
+	zero_mem32((volatile uint32_t *)&meter, sizeof(meter) / 4U);
 	ifc->ack = ifc->decision = ifc->kbps = 0;
 	mem_fence();
-	ifc->ready = NPU_IFC_V2;
+	ifc->ready = NPU_IFC_V3;
 	hdr->core4_state = NPU_AUDIT_STATE_RUNNING;
 	mem_fence();
 
@@ -2556,11 +2573,16 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						} else if (ifc->direction && ifc->slot == idx) {
 							/* The exact lease supersedes age only for its own slot. */
 							uint32_t seq = ifc->seq;
+							uint32_t drain = ifc_drain_rate(sqm_cfg, ib1, pse_port,
+								(data & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT,
+								(data & AIROHA_FOE_QID_MASK) >> AIROHA_FOE_QID_SHIFT,
+								(data & AIROHA_FOE_SHAPER_MASK) >> AIROHA_FOE_SHAPER_SHIFT,
+								lan_gen == sqm_cfg->gen ? lan_tx_kbps : 0U);
 							if (seq && !(seq & 1U) && seq == seen_ifc && seq == ifc->ack &&
 							    ifc->decision == BULK && ts_ms - last_ifc <= 1250U &&
 							    ifc->policy_gen == sqm_cfg->gen &&
 							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, pse_port, wan_pse) &&
-							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats) && ifc->seq == seq) {
+							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, drain) && ifc->seq == seq) {
 								exact_seq = seq;
 								cls = NPU_SQM_CLASS_BULK;
 								demoted = matched = 1;
@@ -2586,6 +2608,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					if (cls == NPU_SQM_CLASS_GAME)
 						acc_game_flows++;
 					uint32_t want = sqm_compute_word10(data, pse_port, wan_pse, wan_ch_ov, cfg_dl, cls, 0);
+					want = sqm_ifc_word10(want, exact_seq, ib1, cls, pse_port);
 					if (want != data) {
 						uint8_t previous = foe_mark[idx] & 0x0fU;
 						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
@@ -2774,6 +2797,12 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			uint32_t gidx = sqm_cfg->wan_gdm_idx & 3U;
 			uint32_t rx_now = stats->gdm_rx_bytes[gidx];
 			uint32_t tx_now = stats->gdm_tx_bytes[gidx];
+			uint32_t lan_now = stats->gdm_tx_bytes[3]; /* CT wired GDM4 */
+			uint32_t lan_delta = lan_now - prev_lan_tx;
+			prev_lan_tx = lan_now;
+			lan_tx_kbps = lan_gen == sqm_cfg->gen ?
+				(lan_delta / dt_ms) * 8U + ((lan_delta % dt_ms) * 8U) / dt_ms : 0U;
+			lan_gen = sqm_cfg->gen;
 			uint32_t rx_delta = rx_now - prev_wan_rx;
 			uint32_t tx_delta = tx_now - prev_wan_tx;
 			prev_wan_rx = rx_now;

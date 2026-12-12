@@ -91,7 +91,7 @@ def emulate_core4(binary_path):
         if ticks >= 5 and step <= 6 and read(box + 68) == min(step*2, 10):
             i = step
             step += 1
-            assert read(box + 64) == 0x49464332
+            assert read(box + 64) == 0x49464333
             if i:
                 assert read(box + 68) == (i * 2 if i < 6 else 10)
                 assert read(box + 72) == (16000 if 2 <= i <= 4 else 0)
@@ -99,6 +99,15 @@ def emulate_core4(binary_path):
             machine.mem_write(box, struct.pack('<4IQQ', 2*i+2 if i != 5 else 11,
                               0x49464332, 7 if i < 4 else 8, i*500,
                               0xffffffff + i*1066000, 0xffffffff + i*1000))
+        if 7 <= step <= 13 and read(box + 68) == step * 2:
+            j = step - 7
+            # j=0 still reports the previous UDP interval across the odd sequence.
+            assert read(box + 72) == (16000 if j in (0, 2, 3, 4) else 0), (j, read(box + 72))
+            assert read(box + 76) == [1, 0, 1, 1, 2, 2, 1][j]
+            if j < 6:
+                machine.mem_write(box, struct.pack('<4IQQ', step*2 + 2, 0x49464354, 9,
+                                  4000 + j*500, min(j, 3)*1158000 + max(0, j-3)*84000, j*1000))
+            step += 1
         if ticks == 4:
             assert read(stats + 44 * 4) and not read(stats + 4)
             for port in (0x1fb54074, 0x1fb56074):
@@ -119,7 +128,7 @@ def emulate_core4(binary_path):
             machine.mem_write(base + 0x59000 + 48 * slot,
                               struct.pack('<8IHHBBHII', *src, *dst, 50000, 443, 6, 7, 1, 0, 2))
         if read(base + 48) == 2:
-            assert step == 7
+            assert step == 14
             assert read(stats + 12) == 2 and read(stats + 27 * 4) == 2
             assert read(base + OFF_CLIENTS + 16) == 0
             assert read(base + OFF_RINGS + 16) == 1
@@ -134,7 +143,7 @@ def emulate_core4(binary_path):
     machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
     machine.emu_start(0x84420000, 0x84400000, count=30000000)
     assert seeded and read(base + 48) == 2, ticks
-    print('Unicorn Core 4 PASS: IFC carry, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
+    print('Unicorn Core 4 PASS: IFC carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
 def emulate_core5(binary_path, quic=False, upgrade=False):

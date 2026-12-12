@@ -20,7 +20,7 @@ struct lease {
 	struct elephant meter;
 	uint64_t bind_gen;
 	uint32_t slot, started, epoch;
-	uint8_t retiring;
+	uint8_t retiring, valid;
 };
 
 static inline int same_key(const struct flow_key *left, const struct flow_key *right)
@@ -39,7 +39,52 @@ static inline int measurable(const struct candidate *flow)
 {
 	return flow->active && flow->stable && flow->audit_done && !flow->protected_flow &&
 	       flow->bind_gen && flow->key.direction < 2 && flow->key.family == 4 &&
-	       flow->key.protocol == 17;
+	       (flow->key.protocol == 17 || flow->key.protocol == 6);
+}
+
+static inline int eligible_direction(const struct candidate *flow, unsigned pressure_mask)
+{
+	return measurable(flow) && (pressure_mask & (1U << flow->key.direction));
+}
+
+struct coverage {
+	unsigned eligible, waiting, staging, measured, quarantined;
+};
+
+/* Input consists of unique, verified NAT directions. Count a direction as
+ * measured only after a complete interval on the current binding. */
+static inline int lease_coverage(const struct lease *groups, unsigned capacity,
+		const struct candidate *flows, unsigned count, unsigned pressure_mask,
+		uint32_t now, struct coverage *out)
+{
+	if (!capacity || capacity > 32)
+		return 0;
+	out->eligible = out->waiting = out->staging = out->measured = out->quarantined = 0;
+	for (unsigned i = 0; i < capacity; i++)
+		if (groups[i].epoch && groups[i].retiring)
+			out->quarantined++;
+	for (unsigned i = 0; i < count; i++) {
+		const struct candidate *flow = &flows[i];
+		if (!eligible_direction(flow, pressure_mask))
+			continue;
+		out->eligible++;
+		unsigned j;
+		for (j = 0; j < capacity; j++) {
+			const struct lease *g = &groups[j];
+			if (!g->epoch || g->retiring || !same_key(&g->key, &flow->key))
+				continue;
+			if (g->bind_gen && (g->bind_gen != flow->bind_gen || g->slot != flow->slot))
+				continue;
+			if (g->bind_gen && g->valid && now - g->meter.ms <= 1250U)
+				out->measured++;
+			else
+				out->staging++;
+			break;
+		}
+		if (j == capacity)
+			out->waiting++;
+	}
+	return 1;
 }
 
 static inline int reserve_group(struct lease *groups, unsigned capacity,
@@ -59,7 +104,7 @@ static inline int reserve_group(struct lease *groups, unsigned capacity,
 		if (*cursor >= count)
 			*cursor = 0;
 		const struct candidate *flow = &flows[(*cursor)++];
-		if (!measurable(flow) || !(pressure_mask & (1U << flow->key.direction)))
+		if (!eligible_direction(flow, pressure_mask))
 			continue;
 		unsigned group;
 		for (group = 0; group < capacity; group++)
@@ -80,6 +125,7 @@ static inline int reserve_group(struct lease *groups, unsigned capacity,
 		chosen->started = now;
 		chosen->epoch = epoch;
 		chosen->bind_gen = chosen->meter.generation = chosen->retiring = 0;
+		chosen->valid = chosen->meter.bulk = chosen->meter.kbps = 0;
 		return (int)free_group;
 	}
 	return -1;
@@ -98,7 +144,7 @@ static inline int rotate_for_waiter(const struct lease *groups, unsigned capacit
 	if (capacity > 32 || index >= capacity || !groups[index].meter.bulk)
 		return 1;
 	for (unsigned i = 0; i < capacity; i++) {
-		if (groups[i].retiring)
+		if (groups[i].epoch && groups[i].retiring)
 			continue;
 		usable++;
 		if (i < index && groups[i].epoch && groups[i].meter.bulk)
@@ -117,9 +163,10 @@ static inline enum decision lease_sample(struct lease *group, const struct candi
 	if (!verified || epoch != group->epoch || !threshold || overhead > 256 ||
 	    (now - group->started >= 5000 && (waiting || !group->bind_gen)) ||
 	    !same_key(&group->key, &flow->key) ||
-	    !measurable(flow) || !(pressure_mask & (1U << flow->key.direction)) ||
+	    !eligible_direction(flow, pressure_mask) ||
 	    (group->bind_gen && (group->slot != flow->slot || group->bind_gen != flow->bind_gen))) {
 		group->retiring = 1;
+		group->valid = 0;
 		group->meter.bulk = group->meter.generation = group->meter.kbps = 0;
 		return UNKNOWN;
 	}
@@ -127,12 +174,18 @@ static inline enum decision lease_sample(struct lease *group, const struct candi
 	group->bind_gen = flow->bind_gen;
 	if (now - group->started >= 5000)
 		group->started = now;
-	return elephant_sample(&group->meter, epoch, now, bytes, packets, threshold, overhead, 1);
+	enum decision decision = flow->key.protocol == 6 ?
+		elephant_tcp4(&group->meter, epoch, now, bytes, packets, threshold) :
+		elephant_sample(&group->meter, epoch, now, bytes, packets, threshold, overhead, 1);
+	group->valid = decision != UNKNOWN;
+	return decision;
 }
 
 static inline void release_group(struct lease *group, int restored)
 {
-	if (group->retiring && restored)
+	if (group->retiring && restored) {
 		group->epoch = 0;
+		group->retiring = group->valid = 0;
+	}
 }
 #endif

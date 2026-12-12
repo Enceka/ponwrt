@@ -6,7 +6,7 @@
 
 int main(void)
 {
-	struct npu_ifc_observer b = { .direction = 1, .slot = 17, .sip = 1,
+	struct npu_ifc_observer b = { .magic = NPU_IFC_UDP, .direction = 1, .slot = 17, .sip = 1,
 		.dip = 2, .ports = 3, .gen_hi = 1 };
 	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 20000, .dl_kbps = 300000 };
 	struct npu_sqm_stats st = { .active = 1, .active_gen = 7, .wan_tx_kbps = 15000 };
@@ -24,19 +24,57 @@ int main(void)
 	assert(!ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 128, 1, 1));
 	assert(!ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
 	assert(!ifc_key_valid(&b, 17, 0x60400000, 1, 2, 3, 0, 1, 1));
+	b.magic = NPU_IFC_TCP;
+	assert(!VALID());
+	assert(ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
+	assert(!ifc_key_valid(&b, 17, 0x20400000, 1, 2, 3, 0, 1, 1));
+	b.magic = 0;
+	assert(!VALID());
+	assert(!ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
+	b.magic = NPU_IFC_UDP;
 	b.direction = 2;
 	assert(!VALID());
 	assert(ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 2, 1));
 	assert(!ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 3, 1));
-	assert(ifc_pressure(1, &cfg, &st) && !ifc_pressure(2, &cfg, &st));
+	assert(ifc_pressure(1, &cfg, &st, 0) && !ifc_pressure(2, &cfg, &st, 0));
 	st.wan_tx_kbps--;
-	assert(!ifc_pressure(1, &cfg, &st));
+	assert(!ifc_pressure(1, &cfg, &st, 0));
 	st.game_active = 1;
-	assert(ifc_pressure(2, &cfg, &st));
+	assert(ifc_pressure(2, &cfg, &st, 0));
 	st.meter_pending = 1;
-	assert(!ifc_pressure(2, &cfg, &st));
+	assert(!ifc_pressure(2, &cfg, &st, 0));
 	st.meter_pending = 0;
 	cfg.gen++;
-	assert(!ifc_pressure(1, &cfg, &st));
+	assert(!ifc_pressure(1, &cfg, &st, 0));
+	_Static_assert(sizeof(struct npu_sqm_cfg) == 128, "SQM ABI");
+	cfg.wan_pse_port = 1;
+	cfg.wan_chan = 2;
+#define SHAPED(pse, chan) ifc_tcp_shaped(&cfg, 2, 0x20000000, NPU_SQM_CLASS_BULK, pse, chan)
+	assert(SHAPED(1, 2) && !SHAPED(1, 0) && !SHAPED(9, 0));
+	cfg.lan_qdma0_chan = 1;
+	assert(SHAPED(9, 0) && !SHAPED(9, 1) && !SHAPED(3, 0));
+	assert(!ifc_tcp_shaped(&cfg, 0, 0x20000000, NPU_SQM_CLASS_BULK, 1, 2));
+	assert(!ifc_tcp_shaped(&cfg, 2, 0x60000000, NPU_SQM_CLASS_BULK, 1, 2));
+	assert(!ifc_tcp_shaped(&cfg, 2, 0x20000000, NPU_SQM_CLASS_BT, 1, 2));
+	st.active_gen = cfg.gen;
+	st.game_active = 0;
+	cfg.dl_kbps = 20000;
+#define DRAIN(ib1, pse, ch, qid, m) ifc_drain_rate(&cfg, ib1, pse, ch, qid, m, 15000)
+	assert(DRAIN(0x20000000, 9, 0, 1, 127) == 15000);
+	assert(!DRAIN(0x20000000, 9, 0, 3, 127));
+	assert(!DRAIN(0x20000000, 9, 0, 1, 64));
+	assert(!DRAIN(0x20000000, 9, 1, 1, 127));
+	assert(!DRAIN(0x20000000, 1, 2, 1, 127));
+	assert(!DRAIN(0x60000000, 9, 0, 1, 127));
+	assert(ifc_pressure(2, &cfg, &st, 15000));
+	assert(!ifc_pressure(2, &cfg, &st, 14999));
+	assert(!ifc_pressure(1, &cfg, &st, 15000));
+	st.meter_pending = 1;
+	assert(!ifc_pressure(2, &cfg, &st, 15000));
+	cfg.wan_bank = 1;
+	assert(!SHAPED(1, 2) && !SHAPED(9, 0));
+	cfg.wan_bank = 0;
+	cfg.ul_kbps = cfg.dl_kbps = 0;
+	assert(!SHAPED(1, 2) && !SHAPED(9, 0));
 	puts("PASS IFC identity, DPI, topology, directional pressure and policy changes");
 }

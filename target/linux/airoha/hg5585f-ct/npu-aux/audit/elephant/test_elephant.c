@@ -129,6 +129,28 @@ static void replay(int waiting)
 	       n, high, idle);
 }
 
+static void test_tcp4(void)
+{
+	struct elephant meter = {0};
+	uint32_t ms = 0, count = 0, bytes = 0;
+#define TCP_WINDOW(n) elephant_tcp4(&meter, 1, ms += 500, bytes += (n), count += 1000, 10000)
+	assert(elephant_tcp4(&meter, 1, 0, 0, 0, 10000) == UNKNOWN);
+	for (int i = 0; i < 4; i++) {
+		assert(TCP_WINDOW(84000) == NORMAL && meter.kbps == 0);
+		assert(TCP_WINDOW(90000) == NORMAL && meter.kbps == 0);
+	}
+	for (int i = 0; i < 4; i++)
+		assert(TCP_WINDOW(782999) == NORMAL && meter.kbps == 9999);
+	assert(TCP_WINDOW(783000) == NORMAL && meter.kbps == 10000);
+	assert(TCP_WINDOW(783000) == NORMAL);
+	assert(TCP_WINDOW(783000) == BULK);
+	assert(TCP_WINDOW(470500) == BULK && meter.kbps == 5000);
+	assert(TCP_WINDOW(84000) == NORMAL && !meter.kbps);
+	assert(TCP_WINDOW(77999) == UNKNOWN && !meter.bulk);
+#undef TCP_WINDOW
+	puts("PASS IPv4 TCP padded ACKs, uncertain thresholds and lower bound");
+}
+
 int main(int argc, char **argv)
 {
 	struct elephant s = {0};
@@ -137,6 +159,7 @@ int main(int argc, char **argv)
 		replay(argc > 3 ? 2 : argc > 2);
 		return 0;
 	}
+	test_tcp4();
 	test_leases();
 	test_budget();
 	uint32_t t = UINT32_MAX - 750;

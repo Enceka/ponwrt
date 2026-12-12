@@ -90,7 +90,7 @@ def bindings(lines, port, translated, server=8080):
                 gen = int(re.search(r'\bbind_gen=(\d+)', line)[1])
                 check(gen, 'missing generation')
                 rows[side] = dict(slot=line.split()[0], gen=gen, qid=(data >> 8) & 7,
-                                  dpi=bool(data & 128), meter=(data >> 16) & 255)
+                                  channel=(data >> 11) & 31, dpi=bool(data & 128), meter=(data >> 16) & 255)
                 break
         else:
             raise RuntimeError('unexpected NAT translation')
