@@ -69,6 +69,8 @@ struct npu_ifc_observer {
 	uint32_t ready, ack, kbps, decision;
 };
 /* Core 4 publishes completed eligibility scans in alternating banks. */
+#define NPU_AUDIT_OFF_POL_READY 0xFD100U
+#define NPU_SQM_POL_READY 0x504f4c31U /* POL1 */
 #define NPU_AUDIT_OFF_IFC_MAP 0xFE000U
 #define NPU_IFC_MAP_MAGIC 0x49464d31U
 struct npu_ifc_map {
@@ -553,7 +555,8 @@ struct npu_sqm_flow_pol {
 	uint16_t cat_idx;
 	uint32_t foe_hash_fwd;
 	uint32_t foe_hash_rev;
-	uint32_t reserved;
+	/* ARM writes only the committed seq it observed on conntrack deletion. */
+	uint32_t retired_seq;
 };
 
 /* Offset 0xC8000 (64 bytes) - ARM64 -> NPU Core 5 pre-bind first-packet ring */
@@ -593,7 +596,8 @@ _Static_assert(NPU_AUDIT_OFF_IFC_MAP + sizeof(struct npu_ifc_map) <= 0x100000U, 
 _Static_assert(sizeof(struct npu_ifc_map) == 4112 && NPU_AUDIT_FOE_SRAM_MAX == 512 * 32, "ifc bitmap ABI");
 _Static_assert(sizeof(struct npu_ifc_observer) == 80, "ifc layout");
 _Static_assert(sizeof(struct npu_ifc_observer) <= NPU_IFC_STRIDE, "ifc stride");
-_Static_assert(NPU_AUDIT_OFF_IFC + NPU_IFC_GROUPS * NPU_IFC_STRIDE <= NPU_AUDIT_OFF_IFC_MAP, "ifc overlap with map");
+_Static_assert(NPU_AUDIT_OFF_IFC + NPU_IFC_GROUPS * NPU_IFC_STRIDE <= NPU_AUDIT_OFF_POL_READY, "ifc overlap with policy marker");
+_Static_assert(NPU_AUDIT_OFF_POL_READY + 4U <= NPU_AUDIT_OFF_IFC_MAP, "policy marker overlap with map");
 _Static_assert(sizeof(struct npu_audit_hdr) == 64, "hdr size");
 _Static_assert(sizeof(struct npu_audit_sram_lock) == 16, "lock size");
 _Static_assert(sizeof(struct npu_audit_stats) == 176, "stats size");

@@ -551,6 +551,20 @@ int main(int argc, char **argv)
 	sqm_pol_upsert(pol_tbl, lo1, hi1, pl1, ph1, 6, 4, NPU_SQM_CLASS_GAME, 0, 10, 1, 100, 1000);
 	uint8_t out_cls = 0;
 	assert(sqm_pol_lookup(pol_tbl, lo2, hi2, pl2, ph2, 6, 4, 2000, &out_cls) == 1 && out_cls == NPU_SQM_CLASS_GAME);
+	uint32_t base = sqm_pol_hash(lo1, hi1, pl1, ph1, 6);
+	struct npu_sqm_flow_pol *entry = &pol_tbl[base];
+	uint32_t first = entry->seq;
+	assert(first && !(first & 1U));
+	entry->retired_seq = first;
+	assert(!sqm_pol_lookup(pol_tbl, lo2, hi2, pl2, ph2, 6, 4, 2001, &out_cls));
+	sqm_pol_upsert(pol_tbl, lo1, hi1, pl1, ph1, 6, 4, NPU_SQM_CLASS_Q3, 0, 11, 2, 101, 2010);
+	assert(entry->seq != first);
+	entry->retired_seq = first; /* Late retirement cannot cancel the replacement. */
+	assert(sqm_pol_lookup(pol_tbl, lo2, hi2, pl2, ph2, 6, 4, 2011, &out_cls) && out_cls == NPU_SQM_CLASS_Q3);
+	entry->seq = 0xfffffffeU;
+	entry->retired_seq = 2;
+	sqm_pol_upsert(pol_tbl, lo1, hi1, pl1, ph1, 6, 4, NPU_SQM_CLASS_GAME, 0, 10, 1, 100, 2020);
+	assert(entry->seq == 4U && sqm_pol_lookup(pol_tbl, lo2, hi2, pl2, ph2, 6, 4, 2021, &out_cls));
 	assert(sqm_port_baseline_class(50000, 53, 17) == NPU_SQM_CLASS_Q0);
 	assert(sqm_port_baseline_class(50000, 22, 6) == NPU_SQM_CLASS_Q1);
 	assert(sqm_port_baseline_class(50000, 443, 6) == NPU_SQM_CLASS_INHERIT);

@@ -1024,6 +1024,13 @@ static uint8_t sqm_port_baseline_class(uint16_t sport, uint16_t dport, uint8_t p
 	return NPU_SQM_CLASS_INHERIT;
 }
 
+static inline void sqm_pol_fence(void)
+{
+#ifndef NPU_AUDIT_HOST_TEST
+	mem_fence();
+#endif
+}
+
 static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
 			   uint32_t ip_lo, uint32_t ip_hi,
 			   uint16_t p_lo, uint16_t p_hi,
@@ -1046,9 +1053,12 @@ static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
 			chosen = idx;
 			break;
 		}
-		if (!(e->flags & NPU_SQM_POL_VALID)) {
-			chosen = idx;
-			break;
+		/* Keep searching for the same key past a retired collision. */
+		if (!(e->flags & NPU_SQM_POL_VALID) || e->retired_seq == e->seq) {
+			if (oldest_age != ~0U)
+				chosen = idx;
+			oldest_age = ~0U;
+			continue;
 		}
 		uint32_t age = ts_ms - e->ts_ms;
 		if (probe == 0U || age > oldest_age) {
@@ -1059,7 +1069,12 @@ static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
 
 	volatile struct npu_sqm_flow_pol *slot = &table[chosen];
 	uint32_t next_seq = (slot->seq + 1U) | 1U;
+	if (next_seq == ~0U)
+		next_seq = 1U;
+	if (next_seq + 1U == slot->retired_seq)
+		next_seq = next_seq == 0xfffffffdU ? 1U : next_seq + 2U;
 	slot->seq = next_seq;
+	sqm_pol_fence();
 	slot->ip_lo = ip_lo;
 	slot->ip_hi = ip_hi;
 	slot->port_lo = p_lo;
@@ -1072,6 +1087,7 @@ static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
 	slot->app_idx = app_idx;
 	slot->cat_idx = cat_idx;
 	slot->foe_hash_fwd = foe_hash;
+	sqm_pol_fence();
 	slot->seq = next_seq + 1U;
 }
 
@@ -1087,8 +1103,9 @@ static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
 		uint32_t idx = (base + probe) & (NPU_SQM_FLOW_POL_CAP - 1U);
 		const volatile struct npu_sqm_flow_pol *e = &table[idx];
 		uint32_t s1 = e->seq;
-		if (s1 & 1U)
+		if (!s1 || (s1 & 1U))
 			continue;
+		sqm_pol_fence();
 		if (!(e->flags & NPU_SQM_POL_VALID))
 			continue;
 		if (e->ip_lo == ip_lo && e->ip_hi == ip_hi &&
@@ -1096,7 +1113,8 @@ static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
 		    e->proto == proto && e->ip_ver == ip_ver) {
 			uint8_t cls = e->sqm_class;
 			uint32_t ts = e->ts_ms;
-			if (e->seq != s1)
+			sqm_pol_fence();
+			if (e->retired_seq == s1 || e->seq != s1)
 				continue;
 			if ((uint32_t)(now_ms - ts) > 300000U)
 				return 0;
@@ -2492,6 +2510,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	sqm_cfg->meter_lock.npu_active = 1U;
 	mem_fence();
 
+	volatile uint32_t *pol_ready = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_POL_READY);
+	*pol_ready = NPU_SQM_POL_READY;
 	volatile struct npu_ifc_map *map = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC_MAP);
 	uint32_t map_seq = 0, map_gen = 0, map_ms = 0, map_word = 0;
 	int publish = 0;
@@ -3041,6 +3061,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	sample_gdm_mib(stats);
 	hdr->core4_scans = scans;
 	hdr->core4_heartbeat = ts_ms;
+	*pol_ready = 0;
 	map->magic = map->seq = 0;
 	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
 		boxes[g]->ready = boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;
