@@ -16,8 +16,21 @@
 #define PPE_RAM_CTRL_OFF	0x031cU
 #define PPE_RAM_ENTRY_OFF	0x0320U
 #define AIROHA_FOE_DPI_BIT	0x00000080U
-#define NPU_CYCLES_PER_MS	880000U
-#define NPU_CYCLES_PER_US	880U
+#define AIROHA_FOE_QID_MASK	0x00000700U
+#define AIROHA_FOE_QID_SHIFT	8U
+#define AIROHA_FOE_CHAN_MASK	0x0000f800U
+#define AIROHA_FOE_CHAN_SHIFT	11U
+#define AIROHA_FOE_SHAPER_MASK	0x00ff0000U
+#define AIROHA_FOE_SHAPER_SHIFT	16U
+#define FE_PSE_PORT_GDM3	3U
+#define QDMA_INGRESS_TRTCM_CFG	0x0070U
+#define QDMA_INGRESS_TRTCM_PAR	0x0074U
+#define QDMA_INGRESS_TRTCM_LO	0x0078U
+#define QDMA_INGRESS_TRTCM_HI	0x007cU
+#define QDMA_LMGR_FREE_OFF	0x10f0U
+#define FE_PSE_P7_OQ_OFF	0x016cU
+#define NPU_CYCLES_PER_MS	800000U
+#define NPU_CYCLES_PER_US	800U
 
 /* GDM MIB bases (from airoha_regs.h) */
 #define GDM_MIB_BASE_1		0x0500U
@@ -343,7 +356,7 @@ static void aes_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out
 	aes_encrypt_expanded(rk, in, out);
 }
 
-static void aes_ctr(const uint8_t key[16], const uint8_t iv[12], uint32_t pn,
+static __attribute__((noinline)) void aes_ctr(const uint8_t key[16], const uint8_t iv[12], uint32_t pn,
 			    const volatile uint8_t *in, uint8_t *out, uint32_t len)
 {
 	uint8_t ctr[16], stream[16], rk[176];
@@ -514,7 +527,7 @@ static void quic_keys(const volatile uint8_t *dcid, uint32_t dcid_len, int v2,
 	hkdf_expand_label(secret, label, end+2, hp, 16);
 }
 
-static uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
+static __attribute__((noinline)) uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
 				       char *out, uint32_t cap, uint16_t *ver_out,
 				       uint32_t *flags_out)
 {
@@ -542,7 +555,7 @@ static uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
 	uint32_t pn = 0; for (uint32_t i=0;i<pn_len;i++) { uint8_t q=p[pn_offset+i]^mask[i+1]; pn=(pn<<8)|q; }
 	uint32_t ct_len = payload_len - pn_len - 16U; if (ct_len > 1152U) ct_len=1152U;
 	uint8_t plain[1152]; aes_ctr(key, iv, pn, p + pn_offset + pn_len, plain, ct_len);
-	uint8_t crypto[1024]; uint32_t crypto_len=0, pos=0;
+	uint32_t crypto_len=0, pos=0;
 	while (pos < ct_len) {
 		uint8_t ft=plain[pos++]; if (ft==0 || ft==1) continue;
 		if (ft==2 || ft==3) {
@@ -565,13 +578,13 @@ static uint16_t parse_quic_initial_sni(const volatile uint8_t *p, uint32_t len,
 		if (ft != 6) break;
 		uint32_t co, cl; n=quic_varint(plain+pos,ct_len-pos,&co); if(!n)break; pos+=n;
 		n=quic_varint(plain+pos,ct_len-pos,&cl); if(!n)break; pos+=n;
-		if (cl>ct_len-pos || co != crypto_len || cl>sizeof(crypto)-crypto_len) break;
-		for (uint32_t i=0;i<cl;i++) crypto[crypto_len+i]=plain[pos+i];
+		if (cl>ct_len-pos || co != crypto_len || cl>sizeof(plain)-crypto_len) break;
+		for (uint32_t i=0;i<cl;i++) plain[crypto_len+i]=plain[pos+i];
 		crypto_len+=cl;
 		pos += cl;
 	}
 	if (ver_out) *ver_out = (uint16_t)(ver & 0xffffU);
-	uint16_t host_len=parse_tls_client_hello(crypto, crypto_len, out, cap);
+	uint16_t host_len=parse_tls_client_hello(plain, crypto_len, out, cap);
 	if (host_len) { if (flags_out) *flags_out |= NPU_AUDIT_L7_FLAG_SNI_DECRYPTED; return host_len; }
 	return quic_fallback_label(out, cap, version);
 }
@@ -682,7 +695,7 @@ static void capture_payload_head(struct parsed_pkt *out, const volatile uint8_t 
 		out->payload_head[index] = payload[index];
 }
 
-static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
+static __attribute__((noinline)) int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 			struct parsed_pkt *out)
 {
 	uint32_t off = 12;
@@ -858,7 +871,372 @@ static int parse_packet(const volatile uint8_t *pkt, uint32_t len,
 
 /* ---------- Core 5: PPE FOE DPI Auto-Clear with Peterson Lock ---------- */
 
+/* ---------- Pure-text SQM Helpers (unit-testable on host) ---------- */
+
+static uint32_t sqm_meter_rate_encode(uint32_t rate_kbps, uint32_t fast_tick_us)
+{
+	if (!rate_kbps || !fast_tick_us)
+		return 0U;
+	uint32_t q = rate_kbps / 125U;
+	uint32_t r = rate_kbps % 125U;
+	uint32_t raw = q * fast_tick_us + (r * fast_tick_us) / 125U;
+	if (raw == 0U)
+		raw = 1U;
+	if (raw > 0x00ffffffU)
+		raw = 0x00ffffffU;
+	return raw;
+}
+
+static uint32_t sqm_meter_bucket_exp(uint32_t bucket_kib)
+{
+	if (bucket_kib < 4U)
+		bucket_kib = 4U;
+	uint32_t burst = bucket_kib << 10;
+	uint32_t v = burst - 1U;
+	uint32_t fls = 0U;
+	while (v) {
+		v >>= 1;
+		fls++;
+	}
+	uint32_t exp = fls > 10U ? (fls - 10U) : 2U;
+	if (exp < 2U)
+		exp = 2U;
+	if (exp > 17U)
+		exp = 17U;
+	return exp;
+}
+
+static inline uint32_t sqm_bucket_exp_for_rate(uint32_t rate_kbps, uint32_t bucket_kib)
+{
+	uint32_t bucket = bucket_kib ? bucket_kib : 128U;
+	if (rate_kbps < 50000U) {
+		uint32_t cap = rate_kbps / 400U;
+		if (cap < 16U)
+			cap = 16U;
+		if (bucket > cap)
+			bucket = cap;
+	} else if (rate_kbps > 64000U) {
+		uint32_t minimum = rate_kbps / 500U;
+		if (minimum > 4096U)
+			minimum = 4096U;
+		if (bucket < minimum)
+			bucket = minimum;
+	}
+	return sqm_meter_bucket_exp(bucket);
+}
+
+static uint32_t sqm_compute_word10(uint32_t old_w10, uint32_t pse_port,
+				   uint32_t wan_pse_port, uint32_t wan_chan_ov,
+				   uint32_t dl_kbps, uint8_t sqm_class,
+				   uint32_t *wed_skipped)
+{
+	uint32_t w10 = old_w10 & ~(AIROHA_FOE_QID_MASK | AIROHA_FOE_SHAPER_MASK);
+	uint32_t qid = sqm_class & 7U;
+	uint32_t shaper = NPU_SQM_METER_NONE;
+	uint32_t is_ul = (wan_pse_port != 0U && pse_port == wan_pse_port) ? 1U : 0U;
+
+	if (pse_port == FE_PSE_PORT_GDM3) {
+		/* Wi-Fi WED v1 requires FOE QID == 0 and preserves WED channel */
+		if (qid != 0U && wed_skipped)
+			(*wed_skipped)++;
+		qid = 0U;
+	} else if (is_ul && wan_chan_ov > 0U && wan_chan_ov <= 32U) {
+		w10 = (w10 & ~AIROHA_FOE_CHAN_MASK) |
+		      (((wan_chan_ov - 1U) & 0x1fU) << AIROHA_FOE_CHAN_SHIFT);
+	}
+
+	if (sqm_class == NPU_SQM_CLASS_BULK)
+		shaper = is_ul ? NPU_SQM_METER_UL_BULK : NPU_SQM_METER_DL_BULK;
+	else if (sqm_class == NPU_SQM_CLASS_BT)
+		shaper = is_ul ? NPU_SQM_METER_UL_BT : NPU_SQM_METER_DL_BT;
+	else if (pse_port == FE_PSE_PORT_GDM3 && sqm_class < NPU_SQM_CLASS_Q0 && dl_kbps > 0U)
+		shaper = NPU_SQM_METER_DL_CEIL;
+
+	w10 |= (qid << AIROHA_FOE_QID_SHIFT) | (shaper << AIROHA_FOE_SHAPER_SHIFT);
+	return w10;
+}
+
+static uint32_t sqm_restore_word10(uint32_t old_w10, uint32_t pse_port,
+				   uint32_t wan_pse_port, uint32_t wan_chan_ov,
+				   uint32_t wan_chan_orig)
+{
+	uint32_t w10 = old_w10 & ~(AIROHA_FOE_QID_MASK | AIROHA_FOE_SHAPER_MASK);
+	if (wan_chan_ov > 0U && wan_pse_port != 0U && pse_port == wan_pse_port) {
+		w10 = (w10 & ~AIROHA_FOE_CHAN_MASK) |
+		      ((wan_chan_orig & 0x1fU) << AIROHA_FOE_CHAN_SHIFT);
+	}
+	return w10 | (NPU_SQM_METER_NONE << AIROHA_FOE_SHAPER_SHIFT);
+}
+
+static void sqm_normalize_key_v4(uint32_t sip, uint16_t sport,
+				 uint32_t dip, uint16_t dport,
+				 uint32_t *ip_lo, uint32_t *ip_hi,
+				 uint16_t *p_lo, uint16_t *p_hi)
+{
+	if (sip < dip || (sip == dip && sport <= dport)) {
+		*ip_lo = sip;
+		*ip_hi = dip;
+		*p_lo = sport;
+		*p_hi = dport;
+	} else {
+		*ip_lo = dip;
+		*ip_hi = sip;
+		*p_lo = dport;
+		*p_hi = sport;
+	}
+}
+
+static uint32_t sqm_pol_hash(uint32_t ip_lo, uint32_t ip_hi,
+			     uint16_t p_lo, uint16_t p_hi, uint8_t proto)
+{
+	uint32_t h = ip_lo ^ (ip_hi * 2654435761U);
+	h ^= ((uint32_t)p_lo << 16) | (uint32_t)p_hi;
+	h ^= (uint32_t)proto * 2246822519U;
+	h ^= h >> 16;
+	h *= 0x7feb352dU;
+	h ^= h >> 15;
+	return h & (NPU_SQM_FLOW_POL_CAP - 1U);
+}
+
+static uint8_t sqm_port_baseline_class(uint16_t sport, uint16_t dport, uint8_t proto)
+{
+	(void)proto;
+	if (sport == 53U || dport == 53U)
+		return NPU_SQM_CLASS_Q0;
+	if (sport == 123U || dport == 123U || sport == 22U || dport == 22U)
+		return NPU_SQM_CLASS_Q1;
+	return NPU_SQM_CLASS_INHERIT;
+}
+
+static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
+			   uint32_t ip_lo, uint32_t ip_hi,
+			   uint16_t p_lo, uint16_t p_hi,
+			   uint8_t proto, uint8_t ip_ver,
+			   uint8_t sqm_class, uint8_t flags,
+			   uint16_t app_idx, uint16_t cat_idx,
+			   uint32_t foe_hash, uint32_t ts_ms)
+{
+	uint32_t base = sqm_pol_hash(ip_lo, ip_hi, p_lo, p_hi, proto);
+	uint32_t chosen = base;
+	uint32_t oldest_age = 0U;
+
+	for (uint32_t probe = 0; probe < 4U; probe++) {
+		uint32_t idx = (base + probe) & (NPU_SQM_FLOW_POL_CAP - 1U);
+		volatile struct npu_sqm_flow_pol *e = &table[idx];
+		if ((e->flags & NPU_SQM_POL_VALID) &&
+		    e->ip_lo == ip_lo && e->ip_hi == ip_hi &&
+		    e->port_lo == p_lo && e->port_hi == p_hi &&
+		    e->proto == proto && e->ip_ver == ip_ver) {
+			chosen = idx;
+			break;
+		}
+		if (!(e->flags & NPU_SQM_POL_VALID)) {
+			chosen = idx;
+			break;
+		}
+		uint32_t age = ts_ms - e->ts_ms;
+		if (probe == 0U || age > oldest_age) {
+			oldest_age = age;
+			chosen = idx;
+		}
+	}
+
+	volatile struct npu_sqm_flow_pol *slot = &table[chosen];
+	uint32_t next_seq = (slot->seq + 1U) | 1U;
+	slot->seq = next_seq;
+	slot->ip_lo = ip_lo;
+	slot->ip_hi = ip_hi;
+	slot->port_lo = p_lo;
+	slot->port_hi = p_hi;
+	slot->proto = proto;
+	slot->ip_ver = ip_ver;
+	slot->sqm_class = sqm_class;
+	slot->flags = (uint8_t)(flags | NPU_SQM_POL_VALID);
+	slot->ts_ms = ts_ms;
+	slot->app_idx = app_idx;
+	slot->cat_idx = cat_idx;
+	slot->foe_hash_fwd = foe_hash;
+	slot->seq = next_seq + 1U;
+}
+
+static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
+			  uint32_t ip_lo, uint32_t ip_hi,
+			  uint16_t p_lo, uint16_t p_hi,
+			  uint8_t proto, uint8_t ip_ver,
+			  uint32_t now_ms, uint8_t *out_class)
+{
+	uint32_t base = sqm_pol_hash(ip_lo, ip_hi, p_lo, p_hi, proto);
+
+	for (uint32_t probe = 0; probe < 4U; probe++) {
+		uint32_t idx = (base + probe) & (NPU_SQM_FLOW_POL_CAP - 1U);
+		const volatile struct npu_sqm_flow_pol *e = &table[idx];
+		uint32_t s1 = e->seq;
+		if (s1 & 1U)
+			continue;
+		if (!(e->flags & NPU_SQM_POL_VALID))
+			continue;
+		if (e->ip_lo == ip_lo && e->ip_hi == ip_hi &&
+		    e->port_lo == p_lo && e->port_hi == p_hi &&
+		    e->proto == proto && e->ip_ver == ip_ver) {
+			uint8_t cls = e->sqm_class;
+			uint32_t ts = e->ts_ms;
+			if (e->seq != s1)
+				continue;
+			if ((uint32_t)(now_ms - ts) > 300000U)
+				return 0;
+			*out_class = cls;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void sqm_eval_dynamic_rates(const struct npu_sqm_cfg *cfg,
+				   uint32_t game_active,
+				   uint32_t wan_rx_kbps, uint32_t wan_tx_kbps,
+				   uint32_t lmgr_free_q0, uint32_t lmgr_free_q1,
+				   uint32_t now_ms,
+				   uint32_t *dl_bulk, uint32_t *dl_bt,
+				   uint32_t *ul_bulk, uint32_t *ul_bt,
+				   uint32_t *mode_out, uint32_t *reason_out)
+{
+	uint32_t bulk_idle = cfg->bulk_pct_idle ? cfg->bulk_pct_idle : 95U;
+	uint32_t bulk_game = cfg->bulk_pct_game ? cfg->bulk_pct_game : 60U;
+	uint32_t bt_idle = cfg->bt_pct_idle ? cfg->bt_pct_idle : 70U;
+	uint32_t bt_game = cfg->bt_pct_game ? cfg->bt_pct_game : 25U;
+	if (bulk_idle > 100U) bulk_idle = 100U;
+	if (bulk_game > bulk_idle) bulk_game = bulk_idle;
+	if (bt_idle > 100U) bt_idle = 100U;
+	if (bt_game > bt_idle) bt_game = bt_idle;
+
+	int rtt_spike = 0;
+	if ((cfg->flags & NPU_SQM_FLAG_RTT_PROBE) &&
+	    cfg->rtt_ms > 0U && cfg->rtt_base_ms > 0U) {
+		uint32_t thresh = cfg->rtt_thresh_ms ? cfg->rtt_thresh_ms : 15U;
+		if ((cfg->rtt_ts_ms == 0U || (uint32_t)(now_ms - cfg->rtt_ts_ms) < 5000U) &&
+		    cfg->rtt_ms > cfg->rtt_base_ms + thresh)
+			rtt_spike = 1;
+	}
+
+	int high_load = 0;
+	if ((cfg->dl_kbps > 0U && wan_rx_kbps >= (cfg->dl_kbps / 4U) * 3U) ||
+	    (cfg->ul_kbps > 0U && wan_tx_kbps >= (cfg->ul_kbps / 4U) * 3U) ||
+	    (lmgr_free_q0 > 0U && lmgr_free_q0 < 512U) ||
+	    (lmgr_free_q1 > 0U && lmgr_free_q1 < 512U))
+		high_load = 1;
+
+	uint32_t bulk_pct, bt_pct, mode, reason;
+	if (game_active) {
+		mode = NPU_SQM_MODE_GAME;
+		reason = NPU_SQM_REASON_GAME_ACTIVE;
+		bulk_pct = bulk_game;
+		bt_pct = bt_game;
+	} else if (rtt_spike) {
+		mode = NPU_SQM_MODE_RTT;
+		reason = NPU_SQM_REASON_RTT_SPIKE;
+		bulk_pct = bulk_game;
+		bt_pct = bt_game;
+	} else if (high_load) {
+		mode = NPU_SQM_MODE_CONGESTION;
+		reason = NPU_SQM_REASON_HIGH_LOAD;
+		bulk_pct = (bulk_idle + bulk_game) / 2U;
+		bt_pct = (bt_idle + bt_game) / 2U;
+	} else {
+		mode = NPU_SQM_MODE_IDLE;
+		reason = NPU_SQM_REASON_IDLE_RECOVER;
+		bulk_pct = bulk_idle;
+		bt_pct = bt_idle;
+	}
+
+	if (cfg->dl_kbps > 0U) {
+		uint32_t b = (cfg->dl_kbps / 100U) * bulk_pct + ((cfg->dl_kbps % 100U) * bulk_pct) / 100U;
+		uint32_t p = (cfg->dl_kbps / 100U) * bt_pct + ((cfg->dl_kbps % 100U) * bt_pct) / 100U;
+		*dl_bulk = b < 1000U ? 1000U : b;
+		*dl_bt = p < 500U ? 500U : p;
+	} else {
+		*dl_bulk = 0U;
+		*dl_bt = 0U;
+	}
+
+	if (cfg->ul_kbps > 0U) {
+		uint32_t b = (cfg->ul_kbps / 100U) * bulk_pct + ((cfg->ul_kbps % 100U) * bulk_pct) / 100U;
+		uint32_t p = (cfg->ul_kbps / 100U) * bt_pct + ((cfg->ul_kbps % 100U) * bt_pct) / 100U;
+		*ul_bulk = b < 1000U ? 1000U : b;
+		*ul_bt = p < 500U ? 500U : p;
+	} else {
+		*ul_bulk = 0U;
+		*ul_bt = 0U;
+	}
+
+	*mode_out = mode;
+	*reason_out = reason;
+}
+
+static uint32_t sqm_ramp_rate(uint32_t cur, uint32_t target)
+{
+	if (target == 0U || cur == 0U || target <= cur)
+		return target;
+	uint32_t step = target / 6U;
+	if (step < 1000U)
+		step = 1000U;
+	if (cur + step >= target)
+		return target;
+	return cur + step;
+}
+
 #ifndef NPU_AUDIT_HOST_TEST
+static int foe_bakery_acquire(volatile struct npu_audit_bakery_lock *b, uint32_t id)
+{
+	uint32_t start = rd_mcycle();
+
+	b->choosing[id] = 1U;
+	mem_fence();
+	uint32_t max_t = 0U;
+	for (uint32_t j = 0; j < 3U; j++) {
+		uint32_t t = b->ticket[j];
+		if (t > max_t)
+			max_t = t;
+	}
+	uint32_t my_t = max_t + 1U;
+	if (my_t == 0U)
+		my_t = 1U;
+	b->ticket[id] = my_t;
+	mem_fence();
+	b->choosing[id] = 0U;
+	mem_fence();
+
+	for (uint32_t j = 0; j < 3U; j++) {
+		if (j == id)
+			continue;
+		while (b->choosing[j]) {
+			if ((uint32_t)(rd_mcycle() - start) > 200U * NPU_CYCLES_PER_US) {
+				b->ticket[id] = 0U;
+				mem_fence();
+				return 0;
+			}
+		}
+		for (;;) {
+			uint32_t tj = b->ticket[j];
+			if (tj == 0U || tj > my_t || (tj == my_t && j > id))
+				break;
+			if ((uint32_t)(rd_mcycle() - start) > 200U * NPU_CYCLES_PER_US) {
+				b->ticket[id] = 0U;
+				mem_fence();
+				return 0;
+			}
+		}
+	}
+	mem_fence();
+	return 1;
+}
+
+static void foe_bakery_release(volatile struct npu_audit_bakery_lock *b, uint32_t id)
+{
+	mem_fence();
+	b->ticket[id] = 0U;
+	mem_fence();
+}
+
 static int sram_lock_acquire(volatile struct npu_audit_sram_lock *lock)
 {
 	uint32_t start = rd_mcycle();
@@ -898,30 +1276,46 @@ static int clear_foe_dpi_bit(uint32_t foe_hash, uint32_t foe_dram_base,
 			     volatile struct npu_audit_sram_lock *lock,
 			     volatile struct npu_audit_stats *stats)
 {
+	volatile struct npu_audit_bakery_lock *bakery =
+		(volatile struct npu_audit_bakery_lock *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK);
+
 	if (foe_hash >= NPU_AUDIT_FOE_MAX)
 		return 0;
 
+	if (!foe_bakery_acquire(bakery, 1U)) {
+		stats->dpi_clear_busy++;
+		return 0;
+	}
+
 	if (foe_hash >= NPU_AUDIT_FOE_SRAM_MAX) {
 		/* DRAM FOE entry: directly clear word[10] bit 7 */
-		if (!foe_dram_base)
+		if (!foe_dram_base) {
+			foe_bakery_release(bakery, 1U);
 			return 0;
+		}
 		uint32_t entry_addr = phys_to_uncached(foe_dram_base + foe_hash * 80U);
 		uint32_t ib1 = rd32(entry_addr);
-		if (((ib1 >> 28) & 3U) != 2U)
+		if (((ib1 >> 28) & 3U) != 2U) {
+			foe_bakery_release(bakery, 1U);
 			return 0;
+		}
 		uint32_t w10 = rd32(entry_addr + 40U);
-		if (!(w10 & AIROHA_FOE_DPI_BIT))
+		if (!(w10 & AIROHA_FOE_DPI_BIT)) {
+			foe_bakery_release(bakery, 1U);
 			return 1;
+		}
 		wr32(entry_addr + 40U, w10 & ~AIROHA_FOE_DPI_BIT);
 		mem_fence();
 		stats->dpi_clears_ok++;
 		stats->dpi_clears_dram++;
+		foe_bakery_release(bakery, 1U);
 		return 1;
 	}
 
 	/* SRAM FOE entry: serialize against ARM64 ppe_lock via Peterson lock */
 	if (!sram_lock_acquire(lock)) {
 		stats->dpi_clear_busy++;
+		foe_bakery_release(bakery, 1U);
 		return 0;
 	}
 
@@ -959,7 +1353,266 @@ static int clear_foe_dpi_bit(uint32_t foe_hash, uint32_t foe_dram_base,
 	}
 
 	sram_lock_release(lock);
+	foe_bakery_release(bakery, 1U);
 	return cleared;
+}
+
+static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
+			   volatile struct npu_audit_sram_lock *sram_lock,
+			   uint32_t core_idx, uint32_t wan_pse_port,
+			   uint32_t wan_chan_ov, uint32_t wan_chan_orig,
+			   uint32_t dl_kbps, uint8_t sqm_class, int restore,
+			   volatile struct npu_sqm_stats *sqm_stats,
+			   volatile uint8_t *foe_mark)
+{
+	volatile struct npu_audit_bakery_lock *bakery =
+		(volatile struct npu_audit_bakery_lock *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK);
+
+	if (foe_hash >= NPU_AUDIT_FOE_MAX)
+		return 0;
+	if (!foe_bakery_acquire(bakery, core_idx)) {
+		sqm_stats->foe_rewrite_fail++;
+		return 0;
+	}
+
+	int ok = 0;
+	if (foe_hash >= NPU_AUDIT_FOE_SRAM_MAX) {
+		if (!foe_dram_base) {
+			foe_bakery_release(bakery, core_idx);
+			return 0;
+		}
+		uint32_t ea = phys_to_uncached(foe_dram_base + foe_hash * 80U);
+		uint32_t ib1 = rd32(ea);
+		if (((ib1 >> 28) & 3U) == 2U) {
+			uint32_t ptype = (ib1 >> 25) & 7U;
+			uint32_t ib2_off = (ptype == 0U || ptype == 1U || ptype == 3U) ? 16U : 44U;
+			uint32_t ib2 = rd32(ea + ib2_off);
+			uint32_t pse_port = (ib2 >> 5) & 0xfU;
+			uint32_t old_w10 = rd32(ea + 40U);
+			uint32_t wed_sk = 0U;
+			uint32_t new_w10 = restore ?
+				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
+				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, &wed_sk);
+			if (new_w10 != old_w10) {
+				wr32(ea + 40U, new_w10);
+				mem_fence();
+				if (restore) {
+					sqm_stats->foe_restored++;
+				} else {
+					sqm_stats->foe_rewrite_ok++;
+					sqm_stats->class_rewrites[sqm_class & 7U]++;
+					if (wed_sk)
+						sqm_stats->wed_qid_skipped += wed_sk;
+				}
+			}
+			if (restore)
+				foe_mark[foe_hash] = 0U;
+			else
+				foe_mark[foe_hash] = (uint8_t)((foe_mark[foe_hash] & 0xf0U) | 0x08U | (sqm_class & 7U));
+			ok = 1;
+		}
+		foe_bakery_release(bakery, core_idx);
+		return ok;
+	}
+
+	if (!sram_lock_acquire(sram_lock)) {
+		sqm_stats->foe_rewrite_fail++;
+		foe_bakery_release(bakery, core_idx);
+		return 0;
+	}
+
+	uint32_t ppe_base = foe_hash < 8192U ? PPE1_BASE : PPE2_BASE;
+	uint32_t ctrl_reg = ppe_base + PPE_RAM_CTRL_OFF;
+	uint32_t entry_reg = ppe_base + PPE_RAM_ENTRY_OFF;
+	uint32_t words[20];
+
+	wr32(ctrl_reg, (foe_hash << 8) | 1U);
+	if (ppe_ram_wait(ctrl_reg)) {
+		for (uint32_t i = 0; i < 20; i++)
+			words[i] = rd32(entry_reg + i * 4U);
+		if (((words[0] >> 28) & 3U) == 2U) {
+			uint32_t ptype = (words[0] >> 25) & 7U;
+			uint32_t ib2 = (ptype == 0U || ptype == 1U || ptype == 3U) ? words[4] : words[11];
+			uint32_t pse_port = (ib2 >> 5) & 0xfU;
+			uint32_t old_w10 = words[10];
+			uint32_t wed_sk = 0U;
+			uint32_t new_w10 = restore ?
+				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
+				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, &wed_sk);
+			if (new_w10 != old_w10) {
+				words[10] = new_w10;
+				for (uint32_t i = 0; i < 20; i++)
+					wr32(entry_reg + i * 4U, words[i]);
+				mem_fence();
+				wr32(ctrl_reg, (foe_hash << 8) | 3U);
+				if (ppe_ram_wait(ctrl_reg)) {
+					if (foe_dram_base) {
+						uint32_t sh = phys_to_uncached(foe_dram_base + foe_hash * 80U);
+						wr32(sh + 40U, words[10]);
+					}
+					if (restore) {
+						sqm_stats->foe_restored++;
+					} else {
+						sqm_stats->foe_rewrite_ok++;
+						sqm_stats->class_rewrites[sqm_class & 7U]++;
+						if (wed_sk)
+							sqm_stats->wed_qid_skipped += wed_sk;
+					}
+					ok = 1;
+				} else {
+					sqm_stats->foe_rewrite_fail++;
+				}
+			} else {
+				ok = 1;
+			}
+			if (ok) {
+				if (restore)
+					foe_mark[foe_hash] = 0U;
+				else
+					foe_mark[foe_hash] = (uint8_t)((foe_mark[foe_hash] & 0xf0U) | 0x08U | (sqm_class & 7U));
+			}
+		}
+	} else {
+		sqm_stats->foe_rewrite_fail++;
+	}
+
+	sram_lock_release(sram_lock);
+	foe_bakery_release(bakery, core_idx);
+	return ok;
+}
+
+static int qdma_rl_wait(uint32_t qdma_base)
+{
+	for (uint32_t i = 0; i < 4000U; i++) {
+		if (rd32(qdma_base + QDMA_INGRESS_TRTCM_PAR) & 0x40000000U)
+			return 1;
+	}
+	return 0;
+}
+
+static int qdma_rl_read(uint32_t qdma_base, uint32_t meter_id, uint32_t ptype,
+			uint32_t *lo, uint32_t *hi)
+{
+	uint32_t cmd = ((ptype & 3U) << 28) | ((meter_id & 0xffU) << 16);
+	mem_fence();
+	wr32(qdma_base + QDMA_INGRESS_TRTCM_PAR, cmd);
+	if (!qdma_rl_wait(qdma_base))
+		return 0;
+	*lo = rd32(qdma_base + QDMA_INGRESS_TRTCM_LO);
+	if (hi)
+		*hi = rd32(qdma_base + QDMA_INGRESS_TRTCM_HI);
+	return 1;
+}
+
+static int qdma_rl_write_verify(uint32_t qdma_base, uint32_t meter_id,
+				uint32_t ptype, uint32_t lo, uint32_t hi,
+				int verify)
+{
+	uint32_t cmd = 0x80000000U | ((ptype & 3U) << 28) | ((meter_id & 0xffU) << 16);
+	uint32_t tries = verify ? 2U : 1U;
+
+	for (uint32_t t = 0; t < tries; t++) {
+		mem_fence();
+		wr32(qdma_base + QDMA_INGRESS_TRTCM_LO, lo);
+		wr32(qdma_base + QDMA_INGRESS_TRTCM_HI, hi);
+		mem_fence();
+		wr32(qdma_base + QDMA_INGRESS_TRTCM_PAR, cmd);
+		if (!qdma_rl_wait(qdma_base))
+			continue;
+		if (!verify)
+			return 1;
+		uint32_t rlo = 0U, rhi = 0U;
+		if (qdma_rl_read(qdma_base, meter_id, ptype, &rlo, &rhi) && rlo == lo)
+			return 1;
+	}
+	return 0;
+}
+
+static int sqm_prog_meter(uint32_t qdma_base, uint32_t meter_id,
+			  uint32_t rate_kbps, uint32_t bucket_kib,
+			  volatile struct npu_audit_sram_lock *meter_lock,
+			  volatile struct npu_sqm_stats *sqm_stats)
+{
+	if (!sram_lock_acquire(meter_lock)) {
+		sqm_stats->meter_prog_fail++;
+		return 0;
+	}
+
+	int ok = 1;
+	if (rate_kbps == 0U) {
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 0U, 0U, 0U, 1);
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 1U, 0U, 0U, 0);
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 2U, 0U, 0U, 0);
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 3U, 0U, 0U, 0);
+	} else {
+		uint32_t cfg = rd32(qdma_base + QDMA_INGRESS_TRTCM_CFG);
+		uint32_t fast_tick = cfg & 0xffffU;
+		if (!fast_tick)
+			fast_tick = 125U;
+		uint32_t token_rate = sqm_meter_rate_encode(rate_kbps, fast_tick);
+		uint32_t exp = sqm_bucket_exp_for_rate(rate_kbps, bucket_kib);
+
+		/* BIT(2) = TRTCM_METER_MODE (enabled, byte mode, fast tick) */
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 0U, 4U, 0U, 1);
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 1U, token_rate, 0U, 1);
+		ok &= qdma_rl_write_verify(qdma_base, meter_id, 2U, exp, 0U, 1);
+
+		/* Clamp/clear stale bucket balance after tightening rate or bucket */
+		uint32_t bal_lo = 0U, bal_hi = 0U;
+		if (qdma_rl_read(qdma_base, meter_id, 3U, &bal_lo, &bal_hi)) {
+			int exceed = 0;
+			if (exp < 16U) {
+				uint32_t max_lo = 1U << (exp + 16U);
+				if (bal_hi > 0U || bal_lo > max_lo)
+					exceed = 1;
+			} else {
+				uint32_t max_hi = 1U << (exp - 16U);
+				if (bal_hi > max_hi || (bal_hi == max_hi && bal_lo > 0U))
+					exceed = 1;
+			}
+			if (exceed)
+				qdma_rl_write_verify(qdma_base, meter_id, 3U, 0U, 0U, 0);
+		}
+	}
+
+	sram_lock_release(meter_lock);
+	if (ok)
+		sqm_stats->meter_prog_ok++;
+	else
+		sqm_stats->meter_prog_fail++;
+	return ok;
+}
+
+static void sqm_disable_all_meters(volatile struct npu_audit_sram_lock *meter_lock,
+				   volatile struct npu_sqm_stats *sqm_stats)
+{
+	for (uint32_t id = NPU_SQM_METER_DL_BULK; id <= NPU_SQM_METER_UL_CEIL; id++) {
+		sqm_prog_meter(QDMA0_BASE, id, 0U, 0U, meter_lock, sqm_stats);
+		sqm_prog_meter(QDMA1_BASE, id, 0U, 0U, meter_lock, sqm_stats);
+	}
+	sqm_stats->qdma0_bulk_kbps = 0U;
+	sqm_stats->qdma0_bt_kbps = 0U;
+	sqm_stats->qdma1_bulk_kbps = 0U;
+	sqm_stats->qdma1_bt_kbps = 0U;
+	sqm_stats->ul_bulk_kbps = 0U;
+	sqm_stats->ul_bt_kbps = 0U;
+}
+
+static void sqm_restore_all_foe(uint32_t foe_dram_base,
+				volatile struct npu_audit_sram_lock *sram_lock,
+				uint32_t wan_pse_port, uint32_t wan_chan_ov,
+				uint32_t wan_chan_orig,
+				volatile struct npu_sqm_stats *sqm_stats,
+				volatile uint8_t *foe_mark)
+{
+	for (uint32_t idx = 0; idx < NPU_AUDIT_FOE_MAX; idx++) {
+		if (foe_mark[idx] & 0x08U)
+			sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
+					wan_pse_port, wan_chan_ov, wan_chan_orig,
+					0U, 0U, 1, sqm_stats, foe_mark);
+		else if (foe_mark[idx])
+			foe_mark[idx] = 0U;
+	}
 }
 
 /* ---------- Core 5: Exclusive QDMA RX16 Polling & L7 DPI Engine ---------- */
@@ -1050,7 +1703,7 @@ static void emit_l7_event(volatile struct npu_audit_ring_meta *rings,
 	mem_fence();
 }
 
-static uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
+static __attribute__((noinline)) uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
 			       uint32_t ts_ms, uint32_t max_sample_pkts,
 			       uint32_t foe_dram_base,
 			       volatile struct npu_audit_sram_lock *lock,
@@ -1191,6 +1844,73 @@ static uint32_t poll_rx16_ring(struct rx16_ring_ctx *ctx, uint16_t qdma_id,
 	return handled;
 }
 
+static __attribute__((noinline)) void poll_prebind_ring(uint32_t ts_ms,
+			      volatile struct npu_audit_stats *stats,
+			      volatile struct npu_audit_ring_meta *rings,
+			      volatile struct npu_audit_l7_event *ev_ring)
+{
+	volatile struct npu_audit_prebind_hdr *phdr =
+		(volatile struct npu_audit_prebind_hdr *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_PREBIND_RING);
+	volatile struct npu_audit_prebind_slot *slots =
+		(volatile struct npu_audit_prebind_slot *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_PREBIND_RING + sizeof(*phdr));
+
+	uint32_t cap = phdr->capacity;
+	if (cap != NPU_AUDIT_PREBIND_CAP)
+		return;
+
+	uint32_t ridx = phdr->read_idx;
+	uint32_t widx = phdr->write_idx;
+	if (widx == ridx)
+		return;
+	if ((uint32_t)(widx - ridx) > cap)
+		ridx = widx - cap;
+
+	for (uint32_t batch = 0; ridx != widx && batch < 8U; batch++) {
+		uint32_t sidx = ridx % cap;
+		volatile struct npu_audit_prebind_slot *sl = &slots[sidx];
+		uint32_t seq = sl->seq;
+		mem_fence();
+		if (seq != ridx + 1U)
+			break;
+
+		uint32_t pkt_len = sl->pkt_len;
+		uint8_t sport = sl->sport;
+		if (pkt_len >= 34U && pkt_len <= NPU_AUDIT_PREBIND_DATA_MAX) {
+			struct parsed_pkt pkt;
+			int parsed = parse_packet(sl->data, pkt_len, &pkt);
+			stats->rx16_pkts++;
+			stats->rx16_crsn_dpi++;
+			if (pkt.l7_type != NPU_AUDIT_L7_NONE) {
+				if (pkt.l7_type == NPU_AUDIT_L7_TLS_SNI)
+					stats->l7_tls++;
+				else if (pkt.l7_type == NPU_AUDIT_L7_HTTP_HOST)
+					stats->l7_http++;
+				else if (pkt.l7_type == NPU_AUDIT_L7_DNS_QUERY)
+					stats->l7_dns++;
+				else if (pkt.l7_type == NPU_AUDIT_L7_QUIC_INIT ||
+					 pkt.l7_type == NPU_AUDIT_L7_QUIC_SNI)
+					stats->l7_quic++;
+				emit_l7_event(rings, ev_ring, ts_ms, 0U,
+					      NPU_AUDIT_FOE_PREBIND, 0x1bU, sport,
+					      (uint16_t)pkt_len, 1U, &pkt, sl->data);
+			} else {
+				stats->l7_other++;
+				if (parsed && pkt.payload_head_len) {
+					pkt.l7_type = NPU_AUDIT_L7_SAMPLE;
+					emit_l7_event(rings, ev_ring, ts_ms, 0U,
+						      NPU_AUDIT_FOE_PREBIND, 0x1bU, sport,
+						      (uint16_t)pkt_len, 1U, &pkt, sl->data);
+				}
+			}
+		}
+
+		ridx++;
+		phdr->consumed_pkts++;
+		phdr->read_idx = ridx;
+		mem_fence();
+	}
+}
+
 static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slot)
 {
 	volatile struct npu_audit_hdr *hdr =
@@ -1218,6 +1938,14 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RISK), sizeof(struct npu_audit_risk) / 4U);
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_RULES), (NPU_AUDIT_MAX_RULES * sizeof(struct npu_audit_rule)) / 4U);
 		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_DB), sizeof(struct npu_oaf_db_hdr) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG), sizeof(struct npu_sqm_cfg) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK), sizeof(struct npu_audit_bakery_lock) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_STATS), sizeof(struct npu_sqm_stats) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_V6), NPU_SQM_V6_CAP * sizeof(struct npu_sqm_v6_policy) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FLOW_POL), (NPU_SQM_FLOW_POL_CAP * sizeof(struct npu_sqm_flow_pol)) / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FOE_MARK), NPU_AUDIT_FOE_MAX / 4U);
+		zero_mem32((volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_PREBIND_RING), sizeof(struct npu_audit_prebind_hdr) / 4U);
+		((volatile struct npu_audit_prebind_hdr *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_PREBIND_RING))->capacity = NPU_AUDIT_PREBIND_CAP;
 		hdr->version = NPU_AUDIT_ABI_VERSION;
 		hdr->max_sample_pkts = NPU_AUDIT_DEF_MAX_SAMPLE_PKTS;
 		hdr->port_scan_thresh = NPU_AUDIT_DEF_PORT_SCAN_THRESH;
@@ -1290,6 +2018,7 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (ok1)
 			poll_rx16_ring(&q1, 1, ts_ms, max_pkts, foe_dram_base, lock,
 				       stats, rings, ev_ring, foe_pkt_cnt, foe_sig, 0);
+		poll_prebind_ring(ts_ms, stats, rings, ev_ring);
 
 		polls++;
 		if ((polls & 0x3ffU) == 0U) {
@@ -1328,10 +2057,93 @@ static uint32_t run_core5(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 /* ---------- Core 4: FOE L3/L4 Behavior, Anomaly & GDM MIB Engine ---------- */
 
+static volatile struct npu_sqm_v6_policy *sqm_v6_slot(const uint32_t *src, uint16_t sport,
+						      const uint32_t *dst, uint16_t dport, uint8_t proto)
+{
+	uint32_t hash = proto ^ sport ^ dport;
+	for (uint32_t word = 0; word < 4; word++)
+		hash = (hash ^ src[word] ^ dst[word]) * 2654435761U;
+	hash ^= hash >> 16;
+	volatile struct npu_sqm_v6_policy *table = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_V6);
+	return &table[hash & (NPU_SQM_V6_CAP - 1U)];
+}
+
+static void sqm_v6_store(const struct npu_audit_l7_event *event, uint8_t cls, uint32_t now)
+{
+	volatile struct npu_sqm_v6_policy *entry = sqm_v6_slot(event->src_ip, event->src_port,
+								event->dst_ip, event->dst_port, event->proto_l4);
+	entry->seq++;
+	mem_fence();
+	for (uint32_t word = 0; word < 4; word++) {
+		entry->src[word] = event->src_ip[word];
+		entry->dst[word] = event->dst_ip[word];
+	}
+	entry->sport = event->src_port;
+	entry->dport = event->dst_port;
+	entry->proto = event->proto_l4;
+	entry->cls = cls;
+	entry->ts_ms = now;
+	entry->valid = 1U;
+	mem_fence();
+	entry->seq++;
+}
+
+static uint8_t sqm_v6_lookup(uint32_t address, uint16_t sport, uint16_t dport, uint8_t proto, uint32_t now)
+{
+	uint32_t src[4], dst[4];
+	for (uint32_t word = 0; word < 4; word++) {
+		src[word] = rd32(address + 4U + word * 4U);
+		dst[word] = rd32(address + 20U + word * 4U);
+	}
+	const volatile struct npu_sqm_v6_policy *entry = sqm_v6_slot(src, sport, dst, dport, proto);
+	uint32_t seq = entry->seq;
+	mem_fence();
+	if (!(seq & 1U) && entry->valid && entry->proto == proto && now - entry->ts_ms <= 300000U) {
+		int forward = sport == entry->sport && dport == entry->dport;
+		int reverse = sport == entry->dport && dport == entry->sport;
+		for (uint32_t word = 0; word < 4; word++) {
+			forward &= src[word] == entry->src[word] && dst[word] == entry->dst[word];
+			reverse &= src[word] == entry->dst[word] && dst[word] == entry->src[word];
+		}
+		uint8_t cls = entry->cls;
+		mem_fence();
+		if ((forward || reverse) && seq == entry->seq && cls < NPU_SQM_CLASS_COUNT)
+			return cls;
+	}
+	return sqm_port_baseline_class(sport, dport, proto);
+}
+
+static volatile uint32_t *audit_client_v6(uint32_t index)
+{
+	return (volatile uint32_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_CLIENT_V6 + index * 16U);
+}
+
+static int same_v6(const volatile uint32_t *left, const uint32_t *right)
+{
+	for (uint32_t word = 0; word < 4; word++)
+		if (left[word] != right[word])
+			return 0;
+	return 1;
+}
+
+static void add_unique_v6(volatile struct npu_audit_client_set *set, volatile uint32_t *count,
+			  const uint32_t *address)
+{
+	uint32_t used = *count;
+	if (used >= NPU_AUDIT_CLIENT_SET_CAP)
+		return;
+	for (uint32_t index = 0; index < used; index++)
+		if (same_v6(set->destinations_v6[index], address))
+			return;
+	for (uint32_t word = 0; word < 4; word++)
+		set->destinations_v6[used][word] = address[word];
+	*count = used + 1U;
+}
+
 static int find_or_alloc_client(volatile struct npu_audit_client *clients,
 				volatile struct npu_audit_client_set *sets,
 				volatile struct npu_audit_ring_meta *rings,
-				uint32_t ip_hbo, uint32_t now_ms)
+				uint32_t ip_hbo, const uint32_t *src_v6, uint32_t now_ms)
 {
 	uint32_t count = rings->client_count;
 	int oldest = -1;
@@ -1341,7 +2153,9 @@ static int find_or_alloc_client(volatile struct npu_audit_client *clients,
 		count = NPU_AUDIT_MAX_CLIENTS;
 
 	for (uint32_t i = 0; i < count; i++) {
-		if (clients[i].ip_hbo == ip_hbo)
+		if (clients[i].ip_hbo == ip_hbo && (src_v6 ?
+		    clients[i].ip_ver == 6U && same_v6(audit_client_v6(i), src_v6) :
+		    clients[i].ip_ver != 6U))
 			return (int)i;
 		uint32_t age = now_ms - clients[i].last_seen_ms;
 		if (oldest < 0 || age > oldest_age) {
@@ -1360,6 +2174,10 @@ static int find_or_alloc_client(volatile struct npu_audit_client *clients,
 
 	zero_mem32((volatile uint32_t *)&clients[idx], sizeof(clients[idx]) / 4U);
 	zero_mem32((volatile uint32_t *)&sets[idx], sizeof(sets[idx]) / 4U);
+	if (src_v6)
+		for (uint32_t word = 0; word < 4; word++)
+			audit_client_v6(idx)[word] = src_v6[word];
+	clients[idx].ip_ver = src_v6 ? 6U : 4U;
 	clients[idx].ip_hbo = ip_hbo;
 	clients[idx].window_start_ms = now_ms;
 	clients[idx].last_seen_ms = now_ms;
@@ -1378,9 +2196,10 @@ static void add_unique_u16(volatile uint16_t *arr, volatile uint32_t *cnt_ptr,
 		if (arr[i] == val)
 			return;
 	}
-	if (cnt < NPU_AUDIT_CLIENT_SET_CAP)
+	if (cnt < NPU_AUDIT_CLIENT_SET_CAP) {
 		arr[cnt] = val;
-	*cnt_ptr = cnt + 1U;
+		*cnt_ptr = cnt + 1U;
+	}
 }
 
 static void add_unique_u32(volatile uint32_t *arr, volatile uint32_t *cnt_ptr,
@@ -1393,9 +2212,10 @@ static void add_unique_u32(volatile uint32_t *arr, volatile uint32_t *cnt_ptr,
 		if (arr[i] == val)
 			return;
 	}
-	if (cnt < NPU_AUDIT_CLIENT_SET_CAP)
+	if (cnt < NPU_AUDIT_CLIENT_SET_CAP) {
 		arr[cnt] = val;
-	*cnt_ptr = cnt + 1U;
+		*cnt_ptr = cnt + 1U;
+	}
 }
 
 #ifndef NPU_AUDIT_HOST_TEST
@@ -1405,7 +2225,7 @@ static void emit_alert(volatile struct npu_audit_ring_meta *rings,
 		       uint32_t ts_ms, uint32_t alert_type, uint32_t client_ip,
 		       uint32_t metric_val, uint32_t threshold,
 		       uint32_t sample_dip, uint32_t sample_dport,
-		       uint32_t active_flows)
+		       uint32_t active_flows, const volatile uint32_t *source, const volatile uint32_t *destination)
 {
 	uint32_t widx = rings->alert_write_idx;
 	uint32_t slot_idx = widx % NPU_AUDIT_ALERT_CAP;
@@ -1418,15 +2238,17 @@ static void emit_alert(volatile struct npu_audit_ring_meta *rings,
 	mem_fence();
 	al->ts_ms = ts_ms;
 	al->alert_type = alert_type;
-	al->proto = 0;
+	al->proto = source ? NPU_AUDIT_ALERT_V6 : 0U;
 	al->client_ip = client_ip;
 	al->metric_val = metric_val;
 	al->threshold = threshold;
 	al->sample_dst_ip = sample_dip;
 	al->sample_dst_port = sample_dport;
 	al->active_flows = active_flows;
-	for (uint32_t i = 0; i < 6; i++)
-		al->reserved[i] = 0;
+	for (uint32_t word = 0; word < 3; word++) {
+		al->reserved[word] = source ? source[word + 1U] : 0U;
+		al->reserved[word + 3U] = source ? destination[word + 1U] : 0U;
+	}
 
 	al->seq = widx + 1U;
 	mem_fence();
@@ -1468,6 +2290,16 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		(volatile uint16_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SEEN_SIG);
 	volatile struct npu_audit_client_set *sets =
 		(volatile struct npu_audit_client_set *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_CLIENT_SETS);
+	volatile struct npu_audit_sram_lock *sram_lock =
+		(volatile struct npu_audit_sram_lock *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SRAM_LOCK);
+	volatile struct npu_sqm_cfg *sqm_cfg =
+		(volatile struct npu_sqm_cfg *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG);
+	volatile struct npu_sqm_stats *sqm_stats =
+		(volatile struct npu_sqm_stats *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_STATS);
+	volatile struct npu_sqm_flow_pol *flow_pol =
+		(volatile struct npu_sqm_flow_pol *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FLOW_POL);
+	volatile uint8_t *foe_mark =
+		(volatile uint8_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FOE_MARK);
 
 	if (hdr->magic != NPU_AUDIT_MAGIC) {
 		zero_mem32((volatile uint32_t *)hdr, sizeof(*hdr) / 4U);
@@ -1515,10 +2347,27 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	uint32_t rem_cyc = 0;
 	uint32_t ts_ms = 0;
 	uint32_t last_mib_ms = 0;
+	uint32_t last_sqm_ms = 0;
+	uint32_t last_sec_ms = 0;
 	uint32_t cursor = 0;
 	uint32_t scans = 0;
 
 	uint32_t acc_bound = 0, acc_v4 = 0, acc_v6 = 0, acc_dpi = 0;
+	uint32_t acc_class_flows[NPU_SQM_CLASS_COUNT];
+	for (uint32_t c = 0; c < NPU_SQM_CLASS_COUNT; c++)
+		acc_class_flows[c] = 0U;
+	uint32_t acc_game_flows = 0U;
+	uint32_t was_sqm_en = 0U;
+	uint32_t prev_wan_rx = 0U, prev_wan_tx = 0U;
+	uint32_t cur_dl_bulk = 0U, cur_dl_bt = 0U, cur_ul_bulk = 0U, cur_ul_bt = 0U;
+	uint32_t cur_mode = NPU_SQM_MODE_IDLE;
+	int sec_tick = 0;
+
+	/* Arm Peterson meter_lock for kernel rx-meter synchronization */
+	sqm_cfg->meter_lock.npu_want = 0U;
+	mem_fence();
+	sqm_cfg->meter_lock.npu_active = 1U;
+	mem_fence();
 
 	hdr->core4_state = NPU_AUDIT_STATE_RUNNING;
 	mem_fence();
@@ -1537,6 +2386,60 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (win_ms < 500U || win_ms > 60000U)
 			win_ms = NPU_AUDIT_DEF_WINDOW_MS;
 
+		uint32_t sqm_en = sqm_cfg->enabled;
+		uint32_t wan_pse = sqm_cfg->wan_pse_port;
+		uint32_t wan_ch_ov = sqm_cfg->wan_chan_override;
+		uint32_t wan_ch_orig = sqm_cfg->wan_chan_orig;
+		uint32_t cfg_dl = sqm_cfg->dl_kbps;
+		uint32_t demote_en = sqm_cfg->auto_demote_en;
+		uint32_t demote_sec = sqm_cfg->auto_demote_sec ? sqm_cfg->auto_demote_sec : 3U;
+		if (demote_sec > 15U)
+			demote_sec = 15U;
+
+		/* Transition from enabled -> disabled: restore all modified FOE and meters */
+		if (!sqm_en && was_sqm_en) {
+			sqm_restore_all_foe(foe_dram_base, sram_lock, wan_pse, wan_ch_ov, wan_ch_orig, sqm_stats, foe_mark);
+			sqm_disable_all_meters(&sqm_cfg->meter_lock, sqm_stats);
+			sqm_stats->meter_pending = 0U;
+			sqm_stats->game_last_ms = 0U;
+			sqm_stats->qdma0_bulk_kbps = sqm_stats->qdma1_bulk_kbps = 0U;
+			sqm_stats->qdma0_bt_kbps = sqm_stats->qdma1_bt_kbps = 0U;
+			sqm_stats->ul_bulk_kbps = sqm_stats->ul_bt_kbps = 0U;
+			sqm_stats->dl_bucket_kib = sqm_stats->ul_bucket_kib = 0U;
+			sqm_stats->game_active = 0U;
+			sqm_stats->game_flows = 0U;
+			sqm_stats->mode_state = NPU_SQM_MODE_IDLE;
+			sqm_stats->last_adjust_reason = NPU_SQM_REASON_DISABLED;
+			sqm_stats->last_adjust_ms = ts_ms;
+			for (uint32_t c = 0; c < NPU_SQM_CLASS_COUNT; c++)
+				sqm_stats->class_flows[c] = 0U;
+			cur_dl_bulk = cur_dl_bt = cur_ul_bulk = cur_ul_bt = 0U;
+			was_sqm_en = 0U;
+			acc_game_flows = 0U;
+			cur_mode = NPU_SQM_MODE_IDLE;
+			for (uint32_t cls = 0; cls < NPU_SQM_CLASS_COUNT; cls++)
+				acc_class_flows[cls] = 0U;
+			mem_fence();
+			sqm_stats->active = 0U;
+		} else if (sqm_en && !was_sqm_en) {
+			sqm_stats->active = 1U;
+			sqm_stats->active_gen = 0U;
+			sqm_stats->last_adjust_reason = NPU_SQM_REASON_INIT;
+			sqm_stats->last_adjust_ms = ts_ms;
+			sample_gdm_mib(stats);
+			uint32_t bank_index = sqm_cfg->wan_gdm_idx & 3U;
+			prev_wan_rx = stats->gdm_rx_bytes[bank_index];
+			prev_wan_tx = stats->gdm_tx_bytes[bank_index];
+			last_sqm_ms = ts_ms;
+			was_sqm_en = 1U;
+			mem_fence();
+		}
+
+		if (cursor == 0U && (uint32_t)(ts_ms - last_sec_ms) >= 1000U) {
+			sec_tick = 1;
+			last_sec_ms = ts_ms;
+		}
+
 		/* Incremental scan: 256 FOE entries per tick from coherent DRAM */
 		uint32_t end = cursor + 256U;
 		for (uint32_t idx = cursor; idx < end; idx++) {
@@ -1545,6 +2448,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			uint32_t state = (ib1 >> 28) & 3U;
 			if (state != 2U) {
 				seen_sig[idx] = 0;
+				foe_mark[idx] = 0U;
 				continue;
 			}
 			acc_bound++;
@@ -1553,13 +2457,85 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			if (data & AIROHA_FOE_DPI_BIT)
 				acc_dpi++;
 
-			if (ptype == 0U || ptype == 1U || ptype == 3U) {
-				acc_v4++;
+			if (ptype == 0U || ptype == 1U || ptype == 3U || ptype == 5U) {
+				if (ptype == 5U)
+					acc_v6++;
+				else
+					acc_v4++;
 				uint32_t sip = rd32(ea + 4U);
 				uint32_t dip = rd32(ea + 8U);
-				uint32_t ports = rd32(ea + 12U);
+				uint32_t ports = rd32(ea + (ptype == 5U ? 36U : 12U));
 				uint16_t dport = (uint16_t)(ports & 0xffffU);
 				uint16_t sport = (uint16_t)(ports >> 16);
+
+				if (sqm_en) {
+					uint8_t proto = ((ib1 >> 30) & 1U) ? 17U : 6U;
+					uint32_t ib2 = rd32(ea + (ptype == 5U ? 44U : 16U));
+					uint32_t pse_port = (ib2 >> 5) & 0xfU;
+					uint32_t ip_lo, ip_hi;
+					uint16_t p_lo, p_hi;
+					uint8_t cls = NPU_SQM_CLASS_INHERIT;
+					int matched = 0, demoted = 0;
+
+					if (ptype == 5U) {
+						cls = sqm_v6_lookup(ea, sport, dport, proto, stats->uptime_ms);
+						matched = cls < NPU_SQM_CLASS_COUNT;
+					} else {
+						sqm_normalize_key_v4(sip, sport, dip, dport,
+								     &ip_lo, &ip_hi, &p_lo, &p_hi);
+						matched = sqm_pol_lookup(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
+									 proto, 4U, stats->uptime_ms, &cls);
+					}
+					if (!matched && ptype == 0U) {
+						uint32_t nsip = rd32(ea + 20U);
+						uint32_t ndip = rd32(ea + 24U);
+						uint32_t nports = rd32(ea + 28U);
+						uint16_t ndport = (uint16_t)(nports & 0xffffU);
+						uint16_t nsport = (uint16_t)(nports >> 16);
+						sqm_normalize_key_v4(nsip, nsport, ndip, ndport,
+								     &ip_lo, &ip_hi, &p_lo, &p_hi);
+						matched = sqm_pol_lookup(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
+									 proto, 4U, stats->uptime_ms, &cls);
+					}
+					if (!matched) {
+						uint8_t base_cls = sqm_port_baseline_class(sport, dport, proto);
+						if (base_cls < NPU_SQM_CLASS_COUNT) {
+							cls = base_cls;
+							matched = 1;
+						} else if (demote_en) {
+							uint8_t mk = foe_mark[idx];
+							uint8_t age = (uint8_t)(mk >> 4);
+							if (sec_tick && age < 15U) {
+								age++;
+								foe_mark[idx] = (uint8_t)((age << 4) | (mk & 0x0fU));
+							}
+							if (age >= demote_sec &&
+							    (sqm_stats->game_active || cur_mode != NPU_SQM_MODE_IDLE)) {
+								cls = NPU_SQM_CLASS_BULK;
+								demoted = 1;
+								matched = 1;
+							}
+						}
+					}
+					if (!matched || cls >= NPU_SQM_CLASS_COUNT)
+						cls = NPU_SQM_CLASS_Q3;
+					acc_class_flows[cls]++;
+					if (cls == NPU_SQM_CLASS_GAME)
+						acc_game_flows++;
+					uint32_t want = sqm_compute_word10(data, pse_port, wan_pse, wan_ch_ov, cfg_dl, cls, 0);
+					if (want != data) {
+						uint8_t previous = foe_mark[idx] & 0x0fU;
+						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
+								    wan_pse, wan_ch_ov, wan_ch_orig, cfg_dl,
+								    cls, 0, sqm_stats, foe_mark)) {
+							sqm_stats->foe_rev_sync++;
+							if (demoted && previous != (0x08U | NPU_SQM_CLASS_BULK))
+								sqm_stats->auto_demoted++;
+						}
+					} else if (!(foe_mark[idx] & 0x08U)) {
+						foe_mark[idx] = (uint8_t)((foe_mark[idx] & 0xf0U) | 0x08U | cls);
+					}
+				}
 
 				/* Track private LAN client sources (10/8, 172.16/12, 192.168/16) */
 				uint32_t b0 = sip >> 24;
@@ -1567,11 +2543,23 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 				int is_lan = (b0 == 10U) ||
 					     (b0 == 192U && b1 == 168U) ||
 					     (b0 == 172U && b1 >= 16U && b1 <= 31U);
-				if (!is_lan)
+				if (hdr->ctrl_flags & NPU_AUDIT_CLASSIFY_ONLY)
 					continue;
-
-				int cidx = find_or_alloc_client(clients, sets, rings,
-								sip, ts_ms);
+				uint32_t src_v6[4], dst_v6[4];
+				if (ptype == 5U) {
+					uint32_t uplink = sqm_en ? wan_pse : ((hdr->ctrl_flags >> 8) & 15U);
+					if (!uplink || ((rd32(ea + 44U) >> 5) & 15U) != uplink)
+						continue;
+					for (uint32_t word = 0; word < 4; word++) {
+						src_v6[word] = rd32(ea + 4U + word * 4U);
+						dst_v6[word] = rd32(ea + 20U + word * 4U);
+					}
+					dip = dst_v6[0];
+				} else if (!is_lan) {
+					continue;
+				}
+				int cidx = find_or_alloc_client(clients, sets, rings, sip,
+								ptype == 5U ? src_v6 : 0, ts_ms);
 				clients[cidx].last_seen_ms = ts_ms;
 				sets[cidx].active_acc++;
 
@@ -1585,20 +2573,30 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 				uint16_t sig = (uint16_t)(((sip ^ dip ^
 							    ((uint32_t)sport << 1) ^ dport) & 0xffffU) | 1U);
+				if (ptype == 5U) {
+					uint32_t hash = sig;
+					for (uint32_t word = 0; word < 4; word++)
+						hash = (hash ^ src_v6[word] ^ dst_v6[word]) * 2654435761U;
+					sig = (uint16_t)((hash ^ (hash >> 16)) | 1U);
+				}
 				if (seen_sig[idx] != sig) {
 					seen_sig[idx] = sig;
 					clients[cidx].new_flows_win++;
-					if (ptype == 0U || ptype == 3U)
+					if (ptype == 0U || ptype == 3U || ptype == 5U)
 						add_unique_u16(sets[cidx].dports,
 							       &clients[cidx].uniq_dports,
 							       dport);
-					add_unique_u32(sets[cidx].dips,
-						       &clients[cidx].uniq_dips,
-						       dip);
+					if (ptype == 5U) {
+						add_unique_v6(&sets[cidx], &clients[cidx].uniq_dips, dst_v6);
+						for (uint32_t word = 0; word < 4; word++)
+							sets[cidx].sample_v6[word] = dst_v6[word];
+					} else {
+						add_unique_u32(sets[cidx].dips, &clients[cidx].uniq_dips, dip);
+					}
 					sets[cidx].sample_dip = dip;
 					sets[cidx].sample_dport = dport;
 				}
-			} else if (ptype == 4U || ptype == 5U || ptype == 7U) {
+			} else if (ptype == 4U || ptype == 7U) {
 				acc_v6++;
 			}
 		}
@@ -1626,6 +2624,13 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 			uint32_t live_clients = 0;
 			for (uint32_t i = 0; i < ccount; i++) {
+				if ((uint32_t)(ts_ms - clients[i].window_start_ms) >= win_ms) {
+					clients[i].window_start_ms = ts_ms;
+					clients[i].new_flows_win = 0;
+					clients[i].uniq_dports = 0;
+					clients[i].uniq_dips = 0;
+				}
+				const volatile uint32_t *source = clients[i].ip_ver == 6U ? audit_client_v6(i) : 0;
 				uint32_t af = sets[i].active_acc;
 				clients[i].active_flows = af;
 				sets[i].active_acc = 0;
@@ -1641,7 +2646,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						   NPU_AUDIT_ALERT_PORT_SCAN,
 						   clients[i].ip_hbo,
 						   clients[i].uniq_dports, ps_th,
-						   sets[i].sample_dip, sets[i].sample_dport, af);
+						   sets[i].sample_dip, sets[i].sample_dport, af, source, sets[i].sample_v6);
 				}
 				if (clients[i].uniq_dips >= fo_th &&
 				    (clients[i].cooldown_ms[1] == 0U ||
@@ -1652,7 +2657,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						   NPU_AUDIT_ALERT_HIGH_FANOUT,
 						   clients[i].ip_hbo,
 						   clients[i].uniq_dips, fo_th,
-						   sets[i].sample_dip, sets[i].sample_dport, af);
+						   sets[i].sample_dip, sets[i].sample_dport, af, source, sets[i].sample_v6);
 				}
 				if (af >= fl_th &&
 				    (clients[i].cooldown_ms[2] == 0U ||
@@ -1663,7 +2668,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						   NPU_AUDIT_ALERT_FLOW_FLOOD,
 						   clients[i].ip_hbo,
 						   af, fl_th,
-						   sets[i].sample_dip, sets[i].sample_dport, af);
+						   sets[i].sample_dip, sets[i].sample_dport, af, source, sets[i].sample_v6);
 				}
 			}
 
@@ -1676,6 +2681,17 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			acc_v4 = 0;
 			acc_v6 = 0;
 			acc_dpi = 0;
+			if (sqm_en) {
+				for (uint32_t c = 0; c < NPU_SQM_CLASS_COUNT; c++) {
+					sqm_stats->class_flows[c] = acc_class_flows[c];
+					acc_class_flows[c] = 0U;
+				}
+				sqm_stats->game_flows = acc_game_flows;
+				if (acc_game_flows > 0U)
+					sqm_stats->game_last_ms = ts_ms;
+				acc_game_flows = 0U;
+			}
+			sec_tick = 0;
 			mem_fence();
 		}
 
@@ -1684,7 +2700,125 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			last_mib_ms = ts_ms;
 			mem_fence();
 		}
+
+		if (sqm_en && (uint32_t)(ts_ms - last_sqm_ms) >= 100U) {
+			uint32_t dt_ms = ts_ms - last_sqm_ms;
+			last_sqm_ms = ts_ms;
+			if (!dt_ms)
+				dt_ms = 100U;
+
+			sample_gdm_mib(stats);
+			uint32_t gidx = sqm_cfg->wan_gdm_idx & 3U;
+			uint32_t rx_now = stats->gdm_rx_bytes[gidx];
+			uint32_t tx_now = stats->gdm_tx_bytes[gidx];
+			uint32_t rx_delta = rx_now - prev_wan_rx;
+			uint32_t tx_delta = tx_now - prev_wan_tx;
+			prev_wan_rx = rx_now;
+			prev_wan_tx = tx_now;
+
+			uint32_t rx_kbps = (rx_delta / dt_ms) * 8U + ((rx_delta % dt_ms) * 8U) / dt_ms;
+			uint32_t tx_kbps = (tx_delta / dt_ms) * 8U + ((tx_delta % dt_ms) * 8U) / dt_ms;
+			uint32_t lmgr0 = rd32(QDMA0_BASE + QDMA_LMGR_FREE_OFF) & 0x3ffffU;
+			uint32_t lmgr1 = rd32(QDMA1_BASE + QDMA_LMGR_FREE_OFF) & 0x3ffffU;
+			uint32_t p7_oq = rd32(FE_BASE + FE_PSE_P7_OQ_OFF);
+
+			sqm_stats->wan_rx_kbps = rx_kbps;
+			sqm_stats->wan_tx_kbps = tx_kbps;
+			sqm_stats->lmgr_free_q0 = lmgr0;
+			sqm_stats->lmgr_free_q1 = lmgr1;
+			sqm_stats->pse_p7_oq = p7_oq;
+
+			uint32_t hold_ms = sqm_cfg->game_hold_ms ? sqm_cfg->game_hold_ms : 3000U;
+			uint32_t g_act = (sqm_stats->game_flows > 0U ||
+					  (sqm_stats->game_last_ms > 0U &&
+					   (uint32_t)(ts_ms - sqm_stats->game_last_ms) < hold_ms)) ? 1U : 0U;
+			sqm_stats->game_active = g_act;
+
+			struct npu_sqm_cfg cfg_copy;
+			for (uint32_t b = 0; b < sizeof(cfg_copy); b++)
+				((uint8_t *)&cfg_copy)[b] = ((const volatile uint8_t *)sqm_cfg)[b];
+
+			uint32_t tgt_dl_bulk = 0U, tgt_dl_bt = 0U, tgt_ul_bulk = 0U, tgt_ul_bt = 0U;
+			uint32_t next_mode = NPU_SQM_MODE_IDLE, reason = NPU_SQM_REASON_NONE;
+			sqm_eval_dynamic_rates(&cfg_copy, g_act, rx_kbps, tx_kbps,
+					       lmgr0, lmgr1, ts_ms,
+					       &tgt_dl_bulk, &tgt_dl_bt,
+					       &tgt_ul_bulk, &tgt_ul_bt,
+					       &next_mode, &reason);
+
+			int cfg_changed = (cfg_copy.gen != sqm_stats->active_gen);
+			uint32_t next_dl_bulk = cfg_changed ? tgt_dl_bulk : sqm_ramp_rate(cur_dl_bulk, tgt_dl_bulk);
+			uint32_t next_dl_bt = cfg_changed ? tgt_dl_bt : sqm_ramp_rate(cur_dl_bt, tgt_dl_bt);
+			uint32_t next_ul_bulk = cfg_changed ? tgt_ul_bulk : sqm_ramp_rate(cur_ul_bulk, tgt_ul_bulk);
+			uint32_t next_ul_bt = cfg_changed ? tgt_ul_bt : sqm_ramp_rate(cur_ul_bt, tgt_ul_bt);
+			uint32_t bkt = cfg_copy.bucket_kib ? cfg_copy.bucket_kib : 128U;
+
+			if (cfg_changed || sqm_stats->meter_pending || next_dl_bulk != cur_dl_bulk || next_dl_bt != cur_dl_bt ||
+			    next_ul_bulk != cur_ul_bulk || next_ul_bt != cur_ul_bt) {
+				int programmed = 1;
+				sqm_stats->meter_pending = 1U;
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_DL_BULK, next_dl_bulk, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_DL_BT, next_dl_bt, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_DL_BULK, next_dl_bulk, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_DL_BT, next_dl_bt, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_UL_BULK, next_ul_bulk, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_UL_BT, next_ul_bt, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_UL_BULK, next_ul_bulk, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_UL_BT, next_ul_bt, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_DL_CEIL, cfg_copy.dl_kbps, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_DL_CEIL, cfg_copy.dl_kbps, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_UL_CEIL, cfg_copy.ul_kbps, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_UL_CEIL, cfg_copy.ul_kbps, bkt,
+					       &sqm_cfg->meter_lock, sqm_stats);
+				if (!programmed || sqm_cfg->gen != cfg_copy.gen || !sqm_cfg->enabled)
+					continue;
+				sqm_stats->dl_bucket_kib = next_dl_bulk ? 1U << sqm_bucket_exp_for_rate(next_dl_bulk, bkt) : 0U;
+				sqm_stats->ul_bucket_kib = next_ul_bulk ? 1U << sqm_bucket_exp_for_rate(next_ul_bulk, bkt) : 0U;
+				cur_dl_bulk = next_dl_bulk;
+				cur_dl_bt = next_dl_bt;
+				cur_ul_bulk = next_ul_bulk;
+				cur_ul_bt = next_ul_bt;
+				sqm_stats->qdma0_bulk_kbps = cur_dl_bulk;
+				sqm_stats->qdma0_bt_kbps = cur_dl_bt;
+				sqm_stats->qdma1_bulk_kbps = cur_dl_bulk;
+				sqm_stats->qdma1_bt_kbps = cur_dl_bt;
+				sqm_stats->ul_bulk_kbps = cur_ul_bulk;
+				sqm_stats->ul_bt_kbps = cur_ul_bt;
+				sqm_stats->active_gen = cfg_copy.gen;
+				sqm_stats->last_adjust_reason = cfg_changed ? NPU_SQM_REASON_INIT : reason;
+				sqm_stats->last_adjust_ms = ts_ms;
+				sqm_stats->adjust_count++;
+				mem_fence();
+				sqm_stats->meter_pending = 0U;
+			}
+			cur_mode = next_mode;
+			sqm_stats->mode_state = next_mode;
+			mem_fence();
+		}
 	}
+
+	if (was_sqm_en) {
+		sqm_restore_all_foe(foe_dram_base, sram_lock, sqm_cfg->wan_pse_port,
+				    sqm_cfg->wan_chan_override, sqm_cfg->wan_chan_orig,
+				    sqm_stats, foe_mark);
+		sqm_disable_all_meters(&sqm_cfg->meter_lock, sqm_stats);
+		sqm_stats->active = 0U;
+		sqm_stats->last_adjust_reason = NPU_SQM_REASON_DISABLED;
+	}
+	sqm_cfg->meter_lock.npu_want = 0U;
+	sqm_cfg->meter_lock.npu_active = 0U;
+	mem_fence();
 
 	sample_gdm_mib(stats);
 	hdr->core4_scans = scans;
@@ -1968,6 +3102,15 @@ static int c6_copy_event(const volatile struct npu_audit_l7_event *source,
 	return event->seq == cursor + 1U && source->seq == event->seq;
 }
 
+static uint32_t audit_identity(const volatile struct npu_audit_client *clients, uint32_t index)
+{
+	uint32_t key = clients[index].ip_hbo;
+	if (clients[index].ip_ver == 6U)
+		for (uint32_t word = 1; word < 4; word++)
+			key = (key ^ audit_client_v6(index)[word]) * 2654435761U;
+	return key;
+}
+
 static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slot)
 {
 	(void)arg;
@@ -1984,6 +3127,12 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	volatile struct npu_audit_event_class *classes = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_EVENT_CLASS);
 	volatile struct npu_audit_oaf_telem *telem = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_OAF_TELEM);
 	const volatile struct npu_audit_http_target *targets = (const volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_HTTP_TARGETS);
+	volatile struct npu_audit_stats *stats = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_STATS);
+	volatile struct npu_audit_sram_lock *sram_lock = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SRAM_LOCK);
+	volatile struct npu_sqm_cfg *sqm_cfg = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG);
+	volatile struct npu_sqm_stats *sqm_stats = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_STATS);
+	volatile struct npu_sqm_flow_pol *flow_pol = (volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FLOW_POL);
+	volatile uint8_t *foe_mark = (volatile uint8_t *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FOE_MARK);
 	uint32_t wait_start = rd_mcycle();
 	while (hdr->magic != NPU_AUDIT_MAGIC && slot->cmd != NPU_AUX_CMD_STOP &&
 	       (uint32_t)(rd_mcycle() - wait_start) < 200U * NPU_CYCLES_PER_MS) { }
@@ -2014,7 +3163,7 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	uint32_t now_ms = c6->core6_heartbeat;
 	uint32_t client_ips[NPU_AUDIT_MAX_CLIENTS];
 	for (uint32_t client = 0; client < NPU_AUDIT_MAX_CLIENTS; client++)
-		client_ips[client] = clients[client].ip_hbo;
+		client_ips[client] = audit_identity(clients, client);
 	while (slot->cmd != NPU_AUX_CMD_STOP) {
 		uint32_t cycles = rd_mcycle(), delta = cycles - previous_cycles;
 		previous_cycles = cycles;
@@ -2081,12 +3230,67 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 				oaf_count(telem, &event, app, cat);
 				mem_fence();
 				telem->seq++;
+
+				if (sqm_cfg->enabled) {
+					uint8_t cls = NPU_SQM_CLASS_INHERIT;
+					if (valid_layout && app != NPU_OAF_UNCLASSIFIED && cat < layout.cat_count) {
+						const volatile uint8_t *base = (const volatile uint8_t *)db;
+						const volatile struct npu_oaf_app *apps = (const volatile void *)(base + layout.apps_off);
+						const volatile struct npu_oaf_cat *cats = (const volatile void *)(base + layout.cats_off);
+						cls = apps[app].sqm_class;
+						if (cls == NPU_SQM_CLASS_INHERIT)
+							cls = cats[cat].sqm_class;
+						if (cls >= NPU_SQM_CLASS_COUNT)
+							cls = NPU_SQM_CLASS_Q3;
+					} else {
+						cls = sqm_port_baseline_class(event.src_port, event.dst_port, event.proto_l4);
+					}
+					if (cls < NPU_SQM_CLASS_COUNT) {
+						uint32_t foe_base = stats->foe_tb_base;
+						if (event.ip_ver == 6U) {
+							sqm_v6_store(&event, cls, stats->uptime_ms);
+						} else if (event.ip_ver == 4U) {
+							uint32_t ip_lo, ip_hi;
+							uint16_t p_lo, p_hi;
+							sqm_normalize_key_v4(event.src_ip[0], event.src_port,
+									     event.dst_ip[0], event.dst_port,
+									     &ip_lo, &ip_hi, &p_lo, &p_hi);
+							sqm_pol_upsert(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
+								       event.proto_l4, 4U, cls, 0U,
+								       app, cat, event.foe_hash, stats->uptime_ms);
+							if (event.foe_hash < NPU_AUDIT_FOE_MAX && foe_base) {
+								uint32_t ea = phys_to_uncached(foe_base + (uint32_t)event.foe_hash * 80U);
+								uint32_t ib1 = rd32(ea);
+								if (((ib1 >> 28) & 3U) == 2U && (((ib1 >> 25) & 7U) == 0U)) {
+									uint32_t osip = rd32(ea + 4U);
+									uint32_t odip = rd32(ea + 8U);
+									uint32_t oports = rd32(ea + 12U);
+									uint16_t odport = (uint16_t)(oports & 0xffffU);
+									uint16_t osport = (uint16_t)(oports >> 16);
+									uint32_t olo, ohi;
+									uint16_t oplo, ophi;
+									sqm_normalize_key_v4(osip, osport, odip, odport,
+											     &olo, &ohi, &oplo, &ophi);
+									if (olo != ip_lo || ohi != ip_hi || oplo != p_lo || ophi != p_hi)
+										sqm_pol_upsert(flow_pol, olo, ohi, oplo, ophi,
+											       event.proto_l4, 4U, cls, 0U,
+											       app, cat, event.foe_hash, stats->uptime_ms);
+								}
+							}
+						}
+						if (event.foe_hash < NPU_AUDIT_FOE_MAX && foe_base)
+							sqm_rewrite_foe(event.foe_hash, foe_base, sram_lock, 2U,
+									sqm_cfg->wan_pse_port, sqm_cfg->wan_chan_override,
+									sqm_cfg->wan_chan_orig, sqm_cfg->dl_kbps,
+									cls, 0, sqm_stats, foe_mark);
+					}
+				}
 			}
 		}
 		uint32_t active = rings->client_count;
 		if (active > NPU_AUDIT_MAX_CLIENTS) active = NPU_AUDIT_MAX_CLIENTS;
 		for (uint32_t client = 0; client < active; client++) {
-			uint32_t ip = clients[client].ip_hbo;
+			uint32_t ip = audit_identity(clients, client);
 			if (client_ips[client] == ip) continue;
 			client_ips[client] = ip;
 			risk->score[client] = 0;
@@ -2095,6 +3299,10 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			risk->flow_flood[client] = 0;
 			risk->watch_hits[client] = 0;
 			risk->last_ms[client] = now_ms;
+		}
+		if (hdr->ctrl_flags & NPU_AUDIT_CLASSIFY_ONLY) {
+			l7_cursor = l7_write;
+			alert_cursor = alert_write;
 		}
 		uint32_t rules_active = c6->rules_active;
 		if (rules_active > NPU_AUDIT_MAX_RULES) rules_active = NPU_AUDIT_MAX_RULES;
@@ -2131,7 +3339,9 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 				c6->rule_hits_total++;
 				rules[rule_index].match_count++;
 				for (uint32_t client = 0; client < active; client++) {
-					if (event.ip_ver != 4U || clients[client].ip_hbo != event.src_ip[0]) continue;
+					if (clients[client].ip_hbo != event.src_ip[0]) continue;
+					if (event.ip_ver == 6U ? clients[client].ip_ver != 6U ||
+					    !same_v6(audit_client_v6(client), event.src_ip) : clients[client].ip_ver == 6U) continue;
 					c6_add_risk(risk, client, c6_severity_points(rule.severity), 0, now_ms);
 					if (risk->watch_hits[client] != 65535U) risk->watch_hits[client]++;
 					break;
@@ -2148,6 +3358,10 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			    alert.alert_type < 1U || alert.alert_type > 3U) continue;
 			for (uint32_t client = 0; client < active; client++) {
 				if (clients[client].ip_hbo != alert.client_ip) continue;
+				if (alert.proto & NPU_AUDIT_ALERT_V6) {
+					uint32_t source_ip[4] = { alert.client_ip, alert.reserved[0], alert.reserved[1], alert.reserved[2] };
+					if (clients[client].ip_ver != 6U || !same_v6(audit_client_v6(client), source_ip)) continue;
+				} else if (clients[client].ip_ver == 6U) continue;
 				uint32_t points = alert.alert_type == NPU_AUDIT_ALERT_PORT_SCAN ? 30U :
 					(alert.alert_type == NPU_AUDIT_ALERT_HIGH_FANOUT ? 25U : 20U);
 				c6_add_risk(risk, client, points, alert.alert_type, now_ms);

@@ -38,6 +38,32 @@ static bool valid_range(uint16_t min, uint16_t max)
 	return min ? min <= max : max == 0;
 }
 
+static uint8_t parse_sqm_tag(const char *tag)
+{
+	if (!tag)
+		return NPU_SQM_CLASS_INHERIT;
+	if (*tag == '@')
+		tag++;
+	size_t len = strcspn(tag, " \t\r\n#");
+	if (len == 2 && !strncasecmp(tag, "bt", 2))
+		return NPU_SQM_CLASS_BT;
+	if (len == 4 && !strncasecmp(tag, "bulk", 4))
+		return NPU_SQM_CLASS_BULK;
+	if (len == 2 && !strncasecmp(tag, "q4", 2))
+		return NPU_SQM_CLASS_Q4;
+	if (len == 2 && !strncasecmp(tag, "q3", 2))
+		return NPU_SQM_CLASS_Q3;
+	if (len == 2 && !strncasecmp(tag, "q2", 2))
+		return NPU_SQM_CLASS_Q2;
+	if (len == 2 && !strncasecmp(tag, "q1", 2))
+		return NPU_SQM_CLASS_Q1;
+	if (len == 2 && !strncasecmp(tag, "q0", 2))
+		return NPU_SQM_CLASS_Q0;
+	if (len == 4 && !strncasecmp(tag, "game", 4))
+		return NPU_SQM_CLASS_GAME;
+	return NPU_SQM_CLASS_INHERIT;
+}
+
 static bool host_char(unsigned char ch)
 {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
@@ -111,10 +137,15 @@ static int bound_error(void)
 	return -1;
 }
 
-static int add_cat(struct oaf_builder *builder, const char *name, uint16_t id)
+static int add_cat(struct oaf_builder *builder, const char *name, uint16_t id, uint8_t sqm_class)
 {
-	for (uint32_t index = 0; index < builder->cats; index++)
-		if (!strcmp(builder->cat[index].name, name)) return (int)index;
+	for (uint32_t index = 0; index < builder->cats; index++) {
+		if (!strcmp(builder->cat[index].name, name)) {
+			if (sqm_class < NPU_SQM_CLASS_COUNT)
+				builder->cat[index].sqm_class = sqm_class;
+			return (int)index;
+		}
+	}
 	if (builder->cats == NPU_OAF_MAX_CATS || strlen(name) >= sizeof(builder->cat[0].name))
 		return bound_error();
 	for (uint32_t index = 0; index < builder->cats; index++) {
@@ -131,11 +162,12 @@ static int add_cat(struct oaf_builder *builder, const char *name, uint16_t id)
 	}
 	struct npu_oaf_cat *cat = &builder->cat[builder->cats];
 	cat->cat_id = id;
+	cat->sqm_class = sqm_class < NPU_SQM_CLASS_COUNT ? sqm_class : NPU_SQM_CLASS_Q3;
 	strcpy(cat->name, name);
 	return (int)builder->cats++;
 }
 
-static int add_app(struct oaf_builder *builder, uint32_t id, const char *name, int cat, bool overlay)
+static int add_app(struct oaf_builder *builder, uint32_t id, const char *name, int cat, uint8_t sqm_class, bool overlay)
 {
 	for (uint32_t index = 0; index < builder->apps; index++) {
 		if (builder->app[index].app_id != id) continue;
@@ -143,6 +175,8 @@ static int add_app(struct oaf_builder *builder, uint32_t id, const char *name, i
 			errno = EINVAL;
 			return -1;
 		}
+		if (sqm_class < NPU_SQM_CLASS_COUNT)
+			builder->app[index].sqm_class = sqm_class;
 		return (int)index;
 	}
 	if (builder->apps == NPU_OAF_MAX_APPS || strlen(name) >= sizeof(builder->app[0].name))
@@ -150,6 +184,7 @@ static int add_app(struct oaf_builder *builder, uint32_t id, const char *name, i
 	struct npu_oaf_app *app = &builder->app[builder->apps];
 	app->app_id = id;
 	app->cat_idx = (uint16_t)cat;
+	app->sqm_class = sqm_class < NPU_SQM_CLASS_COUNT ? sqm_class : NPU_SQM_CLASS_INHERIT;
 	strcpy(app->name, name);
 	return (int)builder->apps++;
 }
@@ -307,10 +342,16 @@ static int parse_cfg(struct oaf_builder *builder, const char *path, bool optiona
 		if (!strncmp(text, "#class", 6) && isspace((unsigned char)text[6])) {
 			char *name = trim(text + 6);
 			char *tag = strchr(name, '@');
-			if (tag) *tag = 0;
+			uint8_t cat_sqm = NPU_SQM_CLASS_Q3;
+			if (tag) {
+				uint8_t parsed_tag = parse_sqm_tag(tag);
+				if (parsed_tag < NPU_SQM_CLASS_COUNT)
+					cat_sqm = parsed_tag;
+				*tag = 0;
+			}
 			name = trim(name);
 			if (!*name) goto invalid;
-			cat = add_cat(builder, name, 0);
+			cat = add_cat(builder, name, 0, cat_sqm);
 			if (cat < 0) goto line_error;
 		} else if (*text && *text != '#') {
 			uint32_t id;
@@ -323,7 +364,7 @@ static int parse_cfg(struct oaf_builder *builder, const char *path, bool optiona
 			*blocks++ = 0;
 			name = trim(name);
 			if (!*name) goto invalid;
-			int app = add_app(builder, id, name, cat, true);
+			int app = add_app(builder, id, name, cat, NPU_SQM_CLASS_INHERIT, true);
 			if (app < 0) goto line_error;
 			blocks = trim(blocks);
 			while (*blocks == '[') {
@@ -333,7 +374,13 @@ static int parse_cfg(struct oaf_builder *builder, const char *path, bool optiona
 				if (parse_block(builder, app, blocks)) goto line_error;
 				blocks = trim(end);
 			}
-			if (*blocks && *blocks != '@' && *blocks != '#') goto invalid;
+			if (*blocks == '@') {
+				uint8_t app_sqm = parse_sqm_tag(blocks);
+				if (app_sqm < NPU_SQM_CLASS_COUNT)
+					builder->app[app].sqm_class = app_sqm;
+			} else if (*blocks && *blocks != '#') {
+				goto invalid;
+			}
 		}
 	}
 	if (feof(file) && !ferror(file)) {
@@ -367,11 +414,11 @@ static int merge_db(struct oaf_builder *builder, const struct npu_oaf_db_hdr *db
 	const struct npu_oaf_rule *rules = (const void *)(base + db->rules_off);
 	int cat_map[NPU_OAF_MAX_CATS], app_map[NPU_OAF_MAX_APPS];
 	for (uint32_t index = 0; index < db->cat_count; index++) {
-		cat_map[index] = add_cat(builder, cats[index].name, cats[index].cat_id);
+		cat_map[index] = add_cat(builder, cats[index].name, cats[index].cat_id, cats[index].sqm_class);
 		if (cat_map[index] < 0) return -1;
 	}
 	for (uint32_t index = 0; index < db->app_count; index++) {
-		app_map[index] = add_app(builder, apps[index].app_id, apps[index].name, cat_map[apps[index].cat_idx], false);
+		app_map[index] = add_app(builder, apps[index].app_id, apps[index].name, cat_map[apps[index].cat_idx], apps[index].sqm_class, false);
 		if (app_map[index] < 0) return -1;
 	}
 	for (uint32_t index = 0; index < db->rule_count; index++) {

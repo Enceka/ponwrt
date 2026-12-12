@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 NPU_AUDIT_MAGIC = 0x4E505541
-NPU_AUDIT_ABI_VERSION = 3
+NPU_AUDIT_ABI_VERSION = 4
 
 OFF_HDR = 0x00000
 OFF_LOCK = 0x00040
@@ -24,6 +24,7 @@ OFF_CORE6 = 0x4F000
 OFF_RULES = 0x50000
 OFF_RULE_HITS = 0x54000
 OFF_RISK = 0x58000
+OFF_CLIENT_V6 = 0x58400
 OFF_OAF_DB = 0x60000
 OFF_EVENT_CLASS = 0xC0000
 OFF_OAF_TELEM = 0xC2000
@@ -101,7 +102,7 @@ class Target:
             capture_output=True,
         ).stdout
 
-    def read_shm(self, size=0x58400):
+    def read_shm(self, size=0x58800):
         blocks = (size + 4095) // 4096
         return self.run(
             f'dd if=/sys/kernel/debug/airoha_npu_aux/shm bs=4096 count={blocks} 2>/dev/null'
@@ -143,7 +144,7 @@ def load_rules(tgt, path):
     entries = json.loads(path.read_text())
     table = encode_rules(entries)
     current = decode_shm(tgt.read_shm())
-    if current['hdr']['magic'] != NPU_AUDIT_MAGIC or current['hdr']['version'] not in (2, NPU_AUDIT_ABI_VERSION):
+    if current['hdr']['magic'] != NPU_AUDIT_MAGIC or current['hdr']['version'] not in (2, 3, NPU_AUDIT_ABI_VERSION):
         raise ValueError('Rule loading requires a running ABI v2/v3 auditor')
     generation = (current['core6']['rules_gen'] + 1) | 1
     tgt.write_shm(OFF_CORE6 + 16, struct.pack('<II', generation & 0xffffffff, 0))
@@ -226,7 +227,8 @@ def decode_shm(buf):
             continue
         clients.append(
             {
-                'ip': v4_str(cf[0]),
+                'ip': ip_str(6, struct.unpack_from('<4I', buf, OFF_CLIENT_V6 + i * 16))
+                      if cf[11] == 6 and len(buf) >= OFF_CLIENT_V6 + (i + 1) * 16 else v4_str(cf[0]),
                 'active_flows': cf[1],
                 'new_flows_win': cf[2],
                 'uniq_dports': cf[3],
@@ -255,10 +257,11 @@ def decode_shm(buf):
                     'seq': af[0],
                     'ts_ms': af[1],
                     'type': ALERT_NAMES.get(af[2], f'UNKNOWN({af[2]})'),
-                    'client_ip': v4_str(af[4]),
+                    'client_ip': ip_str(6, (af[4], *af[10:13])) if af[3] & 0x80000000 else v4_str(af[4]),
                     'metric': af[5],
                     'threshold': af[6],
-                    'sample_dst': f'{v4_str(af[7])}:{af[8]}',
+                    'sample_dst': f'[{ip_str(6, (af[7], *af[13:16]))}]:{af[8]}'
+                                  if af[3] & 0x80000000 else f'{v4_str(af[7])}:{af[8]}',
                     'active_flows': af[9],
                 }
             )
@@ -268,7 +271,7 @@ def decode_shm(buf):
         lw = rings['l7_write_idx']
         start_l = max(0, lw - L7_CAP)
         for idx in range(start_l, lw):
-            abi_v3 = hdr['version'] == NPU_AUDIT_ABI_VERSION
+            abi_v3 = hdr['version'] >= 3
             ef = struct.unpack_from(L7_FMT if abi_v3 else L7_FMT_V2, buf, OFF_L7 + (idx % L7_CAP) * 160)
             if ef[0] != idx + 1:
                 continue

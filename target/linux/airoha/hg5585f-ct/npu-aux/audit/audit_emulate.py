@@ -35,6 +35,94 @@ def build_rfc_quic_packet():
     return b'\0' * 12 + b'\x08\x00' + ip + udp
 
 
+def emulate_core4(binary_path):
+    machine = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
+    for address, size in [(0x84400000, 0x40000), (0x44400000, 0x320000),
+                          (0x1fb50000, 0x10000), (0x5a300000, 0x280000)]:
+        machine.mem_map(address, size)
+    blob = Path(binary_path).read_bytes()
+    machine.mem_write(0x84420000, blob)
+    base = 0x44520000
+    config, stats = base + 0xc6000, base + 0xc7000
+    table = 0x5a440000
+
+    def write(address, value):
+        machine.mem_write(address, struct.pack('<I', value))
+
+    def read(address):
+        return struct.unpack('<I', machine.mem_read(address, 4))[0]
+
+    write(0x1fb50e20, 0x9a440000)
+    write(base, NPU_AUDIT_MAGIC)
+    write(base + 4, NPU_AUDIT_ABI_VERSION)
+    write(config + 16, 7)
+    write(config + 20, 1)
+    write(config + 24, 100000)
+    write(config + 28, 500000)
+    write(config + 64, 2)
+    for index in range(40):
+        entry = table + 80 * index
+        write(entry, 2 << 28)
+        write(entry + 4, 0x0a0a0a0a)
+        write(entry + 8, 0x01010101 + min(index, 32))
+        write(entry + 12, ((45000 + index) << 16) | 53)
+    src, dst = [0x20010db8, 0, 0, 1], [0x20010db8, 0, 0, 2]
+    for index, (left, right, sport, dport) in enumerate([(src, dst, 50000, 443), (dst, src, 443, 50000)]):
+        entry = table + (40 + index) * 80
+        write(entry + 44, (2 if index == 0 else 9) << 5)
+        machine.mem_write(entry, struct.pack('<10I', (2 << 28) | (5 << 25), *left, *right, sport << 16 | dport))
+
+    def complete_meter(_machine, _access, address, _size, _value, _data):
+        write(address, read(address) | 0x40000000)
+
+    ticks = 0
+    elapsed = 0
+    seeded = False
+
+    def cycle(_machine, address, _size, _data):
+        nonlocal ticks, elapsed, seeded
+        ticks += 1
+        register = (read(address) >> 7) & 31
+        elapsed += 100 if ticks <= 4 or seeded else 1
+        machine.reg_write(UC_RISCV_REG_X0 + register, (elapsed * 800000) & 0xffffffff)
+        machine.reg_write(UC_RISCV_REG_PC, address + 4)
+        if ticks == 4:
+            assert read(stats + 44 * 4) and not read(stats + 4)
+            for port in (0x1fb54074, 0x1fb56074):
+                machine.hook_add(UC_HOOK_MEM_READ, complete_meter, begin=port, end=port + 3)
+        if read(base + 48) == 1 and not seeded:
+            seeded = True
+            assert read(stats + 4) == 7 and not read(stats + 44 * 4)
+            assert read(stats + 12) == 0 and read(stats + 26 * 4) == 40
+            snapshot = decode_shm(bytes(machine.mem_read(base, 0x58800)))
+            assert [client['ip'] for client in snapshot['clients']] == ['10.10.10.10', '2001:db8::1']
+            assert read(base + OFF_CLIENTS + 16) == 32
+            assert read(base + OFF_RINGS + 16) == 1
+            machine.mem_write(table, bytes(40 * 80))
+            key = 6 ^ 50000 ^ 443
+            for left, right in zip(src, dst):
+                key = ((key ^ left ^ right) * 2654435761) & 0xffffffff
+            slot = (key ^ (key >> 16)) & 511
+            machine.mem_write(base + 0x59000 + 48 * slot,
+                              struct.pack('<8IHHBBHII', *src, *dst, 50000, 443, 6, 7, 1, 0, 2))
+        if read(base + 48) == 2:
+            assert read(stats + 12) == 2 and read(stats + 27 * 4) == 2
+            assert read(base + OFF_CLIENTS + 16) == 0
+            assert read(base + OFF_RINGS + 16) == 1
+            machine.emu_stop()
+
+    for offset in range(0, len(blob) - 3, 2):
+        if struct.unpack_from('<I', blob, offset)[0] & 0xfffff07f == 0xb0002073:
+            address = 0x84420000 + offset
+            machine.hook_add(UC_HOOK_CODE, cycle, begin=address, end=address)
+    machine.reg_write(UC_RISCV_REG_SP, 0x84410000)
+    machine.reg_write(UC_RISCV_REG_A0, 4)
+    machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
+    machine.emu_start(0x84420000, 0x84400000, count=30000000)
+    assert seeded and read(base + 48) == 2, ticks
+    print('Unicorn Core 4 PASS: meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
+
+
 def emulate_core5(binary_path, quic=False, upgrade=False):
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     for base, size in [
@@ -273,6 +361,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('binary', type=Path)
     binary = ap.parse_args().binary
+    emulate_core4(binary)
     emulate_core5(binary)
     emulate_core5(binary, quic=True)
     emulate_core5(binary, upgrade=True)

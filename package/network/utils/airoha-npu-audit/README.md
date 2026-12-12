@@ -1,6 +1,6 @@
 # Airoha NPU audit service
 
-`airoha-npu-audit` controls the ABI v3 auditor on auxiliary cores 4/5/6.
+`airoha-npu-audit` controls the ABI v4 auditor on auxiliary cores 4/5/6.
 The native CLI and packaged RV32 firmware share the header in
 `target/linux/airoha/hg5585f-ct/npu-aux/audit/npu_audit_abi.h`.
 The firmware requires the auxiliary NPU, reserved RX16 and PPE DPI kernel
@@ -10,6 +10,53 @@ The service is disabled by default. Configure `/etc/config/airoha_npu_audit`,
 set `global.enabled=1`, then enable/start `/etc/init.d/airoha-npu-audit`.
 Reload hot-loads rules while cores keep running; changed thresholds or DPI
 mode restart the session. Restart resets counters, events, rules and risk.
+SQM can keep the shared engine running with audit disabled. In that mode
+Core 6 classifies samples for QoS and skips watchlist processing. Core 4
+skips client tracking. The CLI keeps classification samples private and
+returns empty event, client, alert and rule-hit lists. LuCI history
+collection pauses. Enabling audit again
+starts a new session. Port scan and fanout thresholds accept 5 through 32
+distinct values. Higher legacy settings are capped at 32 on service start.
+
+IPv6 five-tuple flows use a separate 512-slot bidirectional policy cache.
+Client accounting uses the resolved WAN PSE egress port to select outbound
+IPv6 flows. The service skips IPv6 client accounting without a known WAN
+port. Reapply the service after changing WAN topology.
+
+Use `airoha-npu-audit sqm-status --json` to compare `config_gen` with
+`active_gen`. While `meter_pending` is set, displayed rates and bulk bucket
+sizes are from the last complete update. An SQM apply waits for Core 4
+acknowledgement. Long-connection demotion is opt-in and uses connection age
+during congestion or protection. AN7581 CPU initialization disables per-flow
+byte counters. DSCP marking remains unavailable.
+
+On a warm reboot the reserved RAM can contain the previous session's
+heartbeats and active meters. Check the auxiliary core states alongside
+the shared header. A stopped Core 4 cannot acknowledge a meter reset.
+With SQM active, disabling WRED clears the WAN bank's WRED bit. Stopping
+SQM restores the bank's original settings, which may include active WRED.
+
+### Routed UDP check on macOS
+
+Connect separate interfaces to the LAN and WAN networks. From the
+`target/linux/airoha/hg5585f-ct/npu-aux/audit` directory, substitute the
+interface names and addresses for the test network. Use the router's WAN
+IPv4 address for `--nat`.
+
+```sh
+python3 sqm_path_probe.py --lan en6 --client 192.0.2.20 \
+  --wan en4 --server 198.51.100.30 --nat 198.51.100.1 \
+  --client-tos 32 --initial-tos 184 --tos 184 --count 300
+```
+
+The probe checks the NAT peer, warms the flow with 100 packets, then
+reports round-trip percentiles, loss and the TOS byte received in each
+direction. Set `--initial-tos 0` to change the reply TOS after warmup.
+Check the matching bound entries in `/sys/kernel/debug/ppe/entries` during
+the run. On the CT board the low 15 bits of bound IB1 advanced once per
+second during traffic and froze at idle. Use those bits for last activity
+only. Verify Wi-Fi queue selection independently with per-TID counters.
+
 The package ships no OAF or watchlist rules and installs an empty
 `/etc/airoha-npu-audit/` directory.
 

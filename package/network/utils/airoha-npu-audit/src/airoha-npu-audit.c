@@ -26,7 +26,8 @@
 #define AUX DEBUGFS_ROOT "/airoha_npu_aux/"
 #define DPI DEBUGFS_ROOT "/ppe/audit_dpi_mode"
 #define PPE_CONFIG DEBUGFS_ROOT "/ppe/config"
-#define SNAP_END (NPU_AUDIT_OFF_RISK + sizeof(struct npu_audit_risk))
+#define SQM_QOS DEBUGFS_ROOT "/ppe/sqm_qos"
+#define SNAP_END (NPU_AUDIT_OFF_CLIENT_V6 + NPU_AUDIT_MAX_CLIENTS * 16U)
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "SHM requires little endian");
 
@@ -45,6 +46,12 @@ struct snapshot {
 	struct npu_audit_event_class classes[NPU_AUDIT_L7_CAP];
 	struct npu_audit_oaf_telem telem;
 	bool loaded, have_telem;
+	struct npu_sqm_cfg sqm_cfg;
+	struct npu_sqm_stats sqm_stats;
+	bool have_sqm;
+	uint32_t q_tx[2][8], q_drop[2][8];
+	uint32_t q_chan[2], chan_rate[2];
+	bool q_armed[2], wred_en[2];
 };
 
 static void pause_poll(void)
@@ -166,12 +173,65 @@ static int wait_ppe(void)
 	return -1;
 }
 
+static int wait_sqm(int fd, bool enabled, uint32_t generation)
+{
+	struct npu_sqm_stats stats;
+	for (unsigned int poll = 0; poll < 150; poll++) {
+		if (transfer(fd, &stats, sizeof(stats), NPU_AUDIT_OFF_SQM_STATS, false))
+			return -1;
+		if (enabled ? stats.active && !stats.meter_pending && stats.active_gen == generation : !stats.active)
+			return 0;
+		pause_poll();
+	}
+	errno = ETIMEDOUT;
+	return -1;
+}
+
+static int stop_sqm_hw(void)
+{
+	/* Reserved RAM can retain RUNNING and active across a warm reboot.
+	 * Only a live Core 4 can acknowledge a meter shutdown. */
+	struct aux_core cores[3];
+	if (read_aux(cores))
+		return -1;
+	int fd = open(AUX "shm", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	struct npu_sqm_cfg cfg;
+	struct npu_audit_hdr header;
+	int result = transfer(fd, &header, sizeof(header), 0, false);
+	if (!result && cores[0].state == 2 && header.magic == NPU_AUDIT_MAGIC &&
+	    header.version == NPU_AUDIT_ABI_VERSION) {
+		result = transfer(fd, &cfg, sizeof(cfg), NPU_AUDIT_OFF_SQM_CFG, false);
+		if (!result && cfg.enabled) {
+			cfg.enabled = 0;
+			result = transfer(fd, &cfg.enabled, sizeof(cfg.enabled),
+					  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, enabled), true);
+		}
+		if (!result && header.core4_state == NPU_AUDIT_STATE_RUNNING)
+			result = wait_sqm(fd, false, 0);
+	}
+	int saved = errno;
+	close(fd);
+	if (result) {
+		errno = saved;
+		return -1;
+	}
+	if (!access(SQM_QOS, F_OK))
+		return write_text(SQM_QOS, "reset\n");
+	return errno == ENOENT ? 0 : -1;
+}
+
 static int stop_audit(void)
 {
 	struct aux_core cores[3];
 	int failed = 0, saved = 0;
 	if (access(AUX "ctrl", F_OK) && errno == ENOENT && access(DPI, F_OK))
 		return 0;
+	if (stop_sqm_hw()) {
+		failed = -1;
+		saved = errno;
+	}
 	if (write_text(DPI, "0\n"))
 		return -1;
 	for (int core = 6; core >= 4; core--) {
@@ -401,7 +461,7 @@ static int load_oaf(const char *db_path, const char *cfg_path)
 }
 
 static int start_audit(const char *firmware, uint32_t mode, uint32_t port_scan,
-		       uint32_t fanout, uint32_t flood, uint32_t samples, const char *rule_file,
+		       uint32_t fanout, uint32_t flood, uint32_t samples, uint32_t flags, const char *rule_file,
 		       const char *db_path, const char *cfg_path)
 {
 	struct stat info;
@@ -443,10 +503,13 @@ static int start_audit(const char *firmware, uint32_t mode, uint32_t port_scan,
 	}
 	output = -1;
 	shm = open(AUX "shm", O_RDWR | O_CLOEXEC);
-	if (shm < 0 || write_text(AUX "ctrl", "run 5 84420000 1\n") || wait_core(shm, 5))
+	/* Invalidate any previous handshake before the new Core 5 initializes SHM. */
+	uint32_t invalid_magic = 0;
+	if (shm < 0 || transfer(shm, &invalid_magic, sizeof(invalid_magic), 0, true) ||
+	    write_text(AUX "ctrl", "run 5 84420000 1\n") || wait_core(shm, 5))
 		goto cleanup;
-	uint32_t thresholds[4] = { samples, port_scan, fanout, flood };
-	if (transfer(shm, thresholds, sizeof(thresholds), offsetof(struct npu_audit_hdr, max_sample_pkts), true))
+	uint32_t thresholds[5] = { flags, samples, port_scan, fanout, flood };
+	if (transfer(shm, thresholds, sizeof(thresholds), offsetof(struct npu_audit_hdr, ctrl_flags), true))
 		goto cleanup;
 	char command[64];
 	snprintf(command, sizeof(command), "run 4 84420000 %x\n", (port_scan & 255) | ((fanout & 255) << 8));
@@ -583,8 +646,45 @@ static int read_oaf_snapshot(int fd, struct snapshot *snapshot)
 	return 0;
 }
 
+static void read_sqm_qos_file(struct snapshot *snapshot)
+{
+	FILE *file = fopen(SQM_QOS, "r");
+	if (!file)
+		return;
+	char line[256];
+	while (fgets(line, sizeof(line), file)) {
+		unsigned int bank, ch, en, rate, bkt, mode;
+		unsigned int q[8];
+		if (sscanf(line, "wred qdma=%u enabled=%u", &bank, &en) == 2 && bank < 2) {
+			snapshot->wred_en[bank] = !!en;
+		} else if (sscanf(line, "chan qdma=%u ch=%u rate_kbps=%u bucket_kib=%u mode=%u",
+				  &bank, &ch, &rate, &bkt, &mode) == 5 && bank < 2) {
+			if (rate > snapshot->chan_rate[bank])
+				snapshot->chan_rate[bank] = rate;
+		} else if (sscanf(line, "queue_tx qdma=%u ch=%u %u %u %u %u %u %u %u %u",
+				  &bank, &ch, &q[0], &q[1], &q[2], &q[3],
+				  &q[4], &q[5], &q[6], &q[7]) == 10 && bank < 2) {
+			snapshot->q_armed[bank] = true;
+			snapshot->q_chan[bank] = ch;
+			for (int i = 0; i < 8; i++)
+				snapshot->q_tx[bank][i] = q[i];
+		} else if (sscanf(line, "queue_drop qdma=%u ch=%u %u %u %u %u %u %u %u %u",
+				  &bank, &ch, &q[0], &q[1], &q[2], &q[3],
+				  &q[4], &q[5], &q[6], &q[7]) == 10 && bank < 2) {
+			for (int i = 0; i < 8; i++)
+				snapshot->q_drop[bank][i] = q[i];
+		}
+	}
+	fclose(file);
+}
+
 static int read_snapshot(struct snapshot *snapshot, bool full)
 {
+	if (read_aux(snapshot->aux))
+		return -1;
+	if (snapshot->aux[0].state != 2 && snapshot->aux[1].state != 2 &&
+	    snapshot->aux[2].state != 2)
+		goto hardware;
 	int fd = open(AUX "shm", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
@@ -595,11 +695,20 @@ static int read_snapshot(struct snapshot *snapshot, bool full)
 	const struct npu_audit_hdr *header = (const void *)snapshot->data;
 	if (!result && full && header->magic == NPU_AUDIT_MAGIC && header->version == NPU_AUDIT_ABI_VERSION)
 		result = read_oaf_snapshot(fd, snapshot);
+	if (!result && header->magic == NPU_AUDIT_MAGIC && header->version >= 4U) {
+		if (!transfer(fd, &snapshot->sqm_cfg, sizeof(snapshot->sqm_cfg), NPU_AUDIT_OFF_SQM_CFG, false) &&
+		    !transfer(fd, &snapshot->sqm_stats, sizeof(snapshot->sqm_stats), NPU_AUDIT_OFF_SQM_STATS, false))
+			snapshot->have_sqm = true;
+	}
 	int saved = errno;
 	close(fd);
 	errno = saved;
-	if (result || read_aux(snapshot->aux))
+	if (result)
 		return -1;
+	if (snapshot->aux[0].state != 2)
+		memset(&snapshot->sqm_stats, 0, sizeof(snapshot->sqm_stats));
+hardware:
+	read_sqm_qos_file(snapshot);
 	FILE *file = fopen(DPI, "r");
 	if (!file)
 		return -1;
@@ -618,6 +727,7 @@ static bool is_running(const struct snapshot *snapshot)
 	const struct npu_audit_hdr *header = REGION(snapshot, npu_audit_hdr, 0);
 	const struct npu_audit_core6_hdr *core6 = REGION(snapshot, npu_audit_core6_hdr, NPU_AUDIT_OFF_CORE6_HDR);
 	return header->magic == NPU_AUDIT_MAGIC && header->version == NPU_AUDIT_ABI_VERSION &&
+		snapshot->aux[0].state == 2 && snapshot->aux[1].state == 2 && snapshot->aux[2].state == 2 &&
 		header->core4_state == 2 && header->core5_state == 2 && core6->core6_state == 2 &&
 		!header->core4_error && !header->core5_error && !core6->core6_error &&
 		!snapshot->aux[0].fault_mcause && !snapshot->aux[1].fault_mcause && !snapshot->aux[2].fault_mcause;
@@ -706,6 +816,75 @@ static void print_oaf(const struct snapshot *snapshot)
 	putchar(']');
 }
 
+static const char *sqm_mode_name(uint32_t m)
+{
+	static const char *const names[] = { "idle", "game", "congestion", "rtt" };
+	return m < 4 ? names[m] : "idle";
+}
+
+static const char *sqm_reason_name(uint32_t r)
+{
+	static const char *const names[] = { "none", "init", "idle_recover", "game_active", "high_load", "rtt_spike", "disabled" };
+	return r < 7 ? names[r] : "none";
+}
+
+static void print_sqm(const struct snapshot *snapshot)
+{
+	const struct npu_sqm_cfg *c = &snapshot->sqm_cfg;
+	const struct npu_sqm_stats *s = &snapshot->sqm_stats;
+	printf(",\"sqm\":{\"config_gen\":%u,\"active_gen\":%u,\"meter_pending\":%u,"
+	       "\"wan_bank\":%u,\"wan_chan\":%u,\"dl_bucket_kib\":%u,\"ul_bucket_kib\":%u,",
+	       c->gen, s->active_gen, s->meter_pending, c->wan_bank, c->wan_chan,
+	       s->dl_bucket_kib, s->ul_bucket_kib);
+	printf("\"available\":%s,\"enabled\":%s,\"active\":%s,\"mode_state\":%u,\"mode_name\":\"%s\","
+	       "\"last_adjust_reason\":%u,\"reason_name\":\"%s\",\"last_adjust_ms\":%u,\"adjust_count\":%u,"
+	       "\"ul_kbps\":%u,\"dl_kbps\":%u,\"bulk_pct_idle\":%u,\"bulk_pct_game\":%u,"
+	       "\"bt_pct_idle\":%u,\"bt_pct_game\":%u,\"bucket_kib\":%u,\"auto_demote_en\":%s,"
+	       "\"auto_demote_sec\":%u,\"game_hold_ms\":%u,\"wan_pse_port\":%u,\"wan_gdm_idx\":%u,"
+	       "\"flags\":%u,\"rtt_ms\":%u,\"rtt_base_ms\":%u,\"rtt_thresh_ms\":%u,"
+	       "\"game_active\":%s,\"game_flows\":%u,\"game_last_ms\":%u,"
+	       "\"wan_rx_kbps\":%u,\"wan_tx_kbps\":%u,\"lmgr_free_q0\":%u,\"lmgr_free_q1\":%u,\"pse_p7_oq\":%u,"
+	       "\"qdma0_bulk_kbps\":%u,\"qdma0_bt_kbps\":%u,\"qdma1_bulk_kbps\":%u,\"qdma1_bt_kbps\":%u,"
+	       "\"ul_bulk_kbps\":%u,\"ul_bt_kbps\":%u,"
+	       "\"foe_rewrite_ok\":%u,\"foe_rewrite_fail\":%u,\"foe_rev_sync\":%u,\"foe_restored\":%u,"
+	       "\"auto_demoted\":%u,\"meter_prog_ok\":%u,\"meter_prog_fail\":%u,\"wed_qid_skipped\":%u,"
+	       "\"wred\":[%s,%s],\"queue_armed\":[%s,%s],\"queue_chan\":[%u,%u],\"chan_rate\":[%u,%u],\"class_flows\":[",
+	       snapshot->have_sqm ? "true" : "false", c->enabled ? "true" : "false", s->active ? "true" : "false",
+	       s->mode_state, sqm_mode_name(s->mode_state),
+	       s->last_adjust_reason, sqm_reason_name(s->last_adjust_reason), s->last_adjust_ms, s->adjust_count,
+	       c->ul_kbps, c->dl_kbps, c->bulk_pct_idle, c->bulk_pct_game,
+	       c->bt_pct_idle, c->bt_pct_game, c->bucket_kib, c->auto_demote_en ? "true" : "false",
+	       c->auto_demote_sec, c->game_hold_ms, c->wan_pse_port, c->wan_gdm_idx,
+	       c->flags, c->rtt_ms, c->rtt_base_ms, c->rtt_thresh_ms,
+	       s->game_active ? "true" : "false", s->game_flows, s->game_last_ms,
+	       s->wan_rx_kbps, s->wan_tx_kbps, s->lmgr_free_q0, s->lmgr_free_q1, s->pse_p7_oq,
+	       s->qdma0_bulk_kbps, s->qdma0_bt_kbps, s->qdma1_bulk_kbps, s->qdma1_bt_kbps,
+	       s->ul_bulk_kbps, s->ul_bt_kbps,
+	       s->foe_rewrite_ok, s->foe_rewrite_fail, s->foe_rev_sync, s->foe_restored,
+	       s->auto_demoted, s->meter_prog_ok, s->meter_prog_fail, s->wed_qid_skipped,
+	       snapshot->wred_en[0] ? "true" : "false", snapshot->wred_en[1] ? "true" : "false",
+	       snapshot->q_armed[0] ? "true" : "false", snapshot->q_armed[1] ? "true" : "false",
+	       snapshot->q_chan[0], snapshot->q_chan[1], snapshot->chan_rate[0], snapshot->chan_rate[1]);
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", s->class_flows[i]);
+	printf("],\"class_rewrites\":[");
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", s->class_rewrites[i]);
+	printf("],\"queue_tx\":[[");
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", snapshot->q_tx[0][i]);
+	printf("],[");
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", snapshot->q_tx[1][i]);
+	printf("]],\"queue_drop\":[[");
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", snapshot->q_drop[0][i]);
+	printf("],[");
+	for (int i = 0; i < 8; i++)
+		printf("%s%u", i ? "," : "", snapshot->q_drop[1][i]);
+	printf("]]}");
+}
+
 static void print_json(const struct snapshot *snapshot, bool full, uint32_t limit)
 {
 	const struct npu_audit_hdr *header = REGION(snapshot, npu_audit_hdr, 0);
@@ -746,16 +925,24 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 		puts("}");
 		return;
 	}
+	/* SQM still consumes L7 samples internally when auditing is off. */
+	bool classify_only = header->ctrl_flags & NPU_AUDIT_CLASSIFY_ONLY;
+	if (classify_only)
+		limit = 0;
 	const struct npu_audit_risk *risk = REGION(snapshot, npu_audit_risk, NPU_AUDIT_OFF_RISK);
 	const struct npu_audit_client *clients = REGION(snapshot, npu_audit_client, NPU_AUDIT_OFF_CLIENTS);
 	printf(",\"clients\":[");
 	bool comma = false;
-	for (unsigned int index = 0; index < NPU_AUDIT_MAX_CLIENTS; index++) {
+	for (unsigned int index = 0; !classify_only && index < NPU_AUDIT_MAX_CLIENTS; index++) {
 		const struct npu_audit_client *client = &clients[index];
 		if (!client->ip_hbo || !client->active_flows)
 			continue;
 		printf("%s{\"ip\":", comma ? "," : ""); comma = true;
-		json_v4(client->ip_hbo); putchar(',');
+		if (client->ip_ver == 6)
+			json_ip((const uint32_t *)(snapshot->data + NPU_AUDIT_OFF_CLIENT_V6 + index * 16U), 6);
+		else
+			json_v4(client->ip_hbo);
+		putchar(',');
 		FIELD(client, active_flows); FIELD(client, new_flows_win); FIELD(client, uniq_dports); FIELD(client, uniq_dips);
 		FIELD(client, last_seen_ms); FIELD(client, alert_mask);
 		printf("\"risk_score\":%u,\"port_scan_hits\":%u,\"high_fanout_hits\":%u,\"flow_flood_hits\":%u,\"watch_hits\":%u}",
@@ -784,7 +971,7 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 		       event->flags & NPU_AUDIT_L7_FLAG_SNI_DECRYPTED ? "true" : "false", event->pkt_len, event->ip_ver, event->dpi_cleared ? "true" : "false");
 		json_ip(event->src_ip, event->ip_ver); printf(",\"dst_ip\":"); json_ip(event->dst_ip, event->ip_ver);
 		printf(",\"src_port\":%u,\"dst_port\":%u,\"host\":", event->src_port, event->dst_port);
-		bool abi_v3 = header->version == NPU_AUDIT_ABI_VERSION;
+		bool abi_v3 = header->version >= 3U;
 		size_t capacity = abi_v3 ? sizeof(event->host) : sizeof(event->host) + sizeof(event->payload_head);
 		json_string((const char *)event + offsetof(struct npu_audit_l7_event, host),
 		            event->host_len < capacity ? event->host_len : capacity);
@@ -808,9 +995,12 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 		printf("%s{", comma ? "," : ""); comma = true;
 		FIELD(alert, seq); FIELD(alert, ts_ms); printf("\"type\":");
 		const char *name = alert_name(alert->alert_type);
-		json_string(name, strlen(name)); printf(",\"client_ip\":"); json_v4(alert->client_ip);
+		unsigned int version = alert->proto & NPU_AUDIT_ALERT_V6 ? 6 : 4;
+		uint32_t source[4] = { alert->client_ip, alert->reserved[0], alert->reserved[1], alert->reserved[2] };
+		uint32_t destination[4] = { alert->sample_dst_ip, alert->reserved[3], alert->reserved[4], alert->reserved[5] };
+		json_string(name, strlen(name)); printf(",\"client_ip\":"); json_ip(source, version);
 		printf(",\"metric\":%u,\"threshold\":%u,\"sample_dst_ip\":", alert->metric_val, alert->threshold);
-		json_v4(alert->sample_dst_ip);
+		json_ip(destination, version);
 		printf(",\"sample_dst_port\":%u,\"active_flows\":%u}", alert->sample_dst_port, alert->active_flows);
 	}
 	printf("],\"rule_hits\":["); comma = false;
@@ -837,7 +1027,197 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 	}
 	putchar(']');
 	print_oaf(snapshot);
+	print_sqm(snapshot);
 	puts("}");
+}
+
+struct sqm_apply_args {
+	uint32_t ul_kbps, dl_kbps;
+	uint32_t bulk_idle, bulk_game, bt_idle, bt_game;
+	uint32_t bucket_kib, auto_demote, auto_demote_sec, game_hold_ms;
+	int wan_bank, wan_chan, wan_pse_port, wan_gdm_idx;
+	int lan_bank, lan_chan;
+	uint32_t wan_chan_ov, wan_chan_orig;
+	uint32_t wred, rtt_probe, rtt_base_ms, rtt_thresh_ms, dscp_mark;
+};
+
+static uint32_t sqm_scaled_bucket(uint32_t rate_kbps, uint32_t bucket_kib)
+{
+	uint32_t b = bucket_kib ? bucket_kib : 128U;
+	if (rate_kbps > 0U && rate_kbps < 50000U) {
+		uint32_t cap = rate_kbps / 400U;
+		if (cap < 16U)
+			cap = 16U;
+		if (b > cap)
+			b = cap;
+	}
+	return b;
+}
+
+static int sqm_apply(const struct sqm_apply_args *a)
+{
+	if (ensure_debugfs())
+		return -1;
+	int wan_bank = a->wan_bank >= 0 ? a->wan_bank : 1;
+	int wan_chan = a->wan_chan >= 0 ? a->wan_chan : 2;
+	int wan_pse = a->wan_pse_port >= 0 ? a->wan_pse_port : 2;
+	int wan_gdm = a->wan_gdm_idx >= 0 ? a->wan_gdm_idx : 1;
+
+	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark) {
+		errno = EINVAL;
+		return -1;
+	}
+	struct npu_audit_hdr header;
+	int check_fd = open(AUX "shm", O_RDONLY | O_CLOEXEC);
+	if (check_fd < 0)
+		return -1;
+	int check = transfer(check_fd, &header, sizeof(header), 0, false);
+	close(check_fd);
+	struct aux_core cores[3];
+	if (check || read_aux(cores) || cores[0].state != 2 ||
+	    header.magic != NPU_AUDIT_MAGIC || header.version != NPU_AUDIT_ABI_VERSION ||
+	    header.core4_state != NPU_AUDIT_STATE_RUNNING) {
+		errno = ENODEV;
+		return -1;
+	}
+	if (access(SQM_QOS, W_OK) || stop_sqm_hw())
+		return -1;
+	{
+		char cmd[128];
+		uint32_t ul_bkt = sqm_scaled_bucket(a->ul_kbps, a->bucket_kib);
+		uint32_t dl_bkt = sqm_scaled_bucket(a->dl_kbps, a->bucket_kib);
+		if (a->lan_bank >= 0 && a->lan_chan >= 0 &&
+		    !(a->lan_bank == wan_bank && a->lan_chan == wan_chan)) {
+			snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
+				 a->lan_bank, a->lan_chan, a->dl_kbps, dl_bkt);
+			if (write_text(SQM_QOS, cmd))
+				goto reset;
+		}
+		snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
+			 wan_bank, wan_chan, a->ul_kbps, ul_bkt);
+		if (write_text(SQM_QOS, cmd))
+			goto reset;
+		snprintf(cmd, sizeof(cmd), "wred %d %u\n", wan_bank, a->wred);
+		if (write_text(SQM_QOS, cmd))
+			goto reset;
+	}
+
+	int fd = open(AUX "shm", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		goto reset;
+	struct npu_sqm_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	if (transfer(fd, &cfg, sizeof(cfg), NPU_AUDIT_OFF_SQM_CFG, false)) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		goto reset;
+	}
+	cfg.enabled = 0;
+	cfg.wan_bank = wan_bank;
+	cfg.wan_chan = wan_chan;
+	cfg.rtt_ms = cfg.rtt_ts_ms = 0;
+	cfg.ul_kbps = a->ul_kbps;
+	cfg.dl_kbps = a->dl_kbps;
+	cfg.bulk_pct_idle = a->bulk_idle;
+	cfg.bulk_pct_game = a->bulk_game;
+	cfg.bt_pct_idle = a->bt_idle;
+	cfg.bt_pct_game = a->bt_game;
+	cfg.bucket_kib = a->bucket_kib;
+	cfg.auto_demote_en = a->auto_demote;
+	cfg.auto_demote_sec = a->auto_demote_sec;
+	cfg.game_hold_ms = a->game_hold_ms;
+	cfg.wan_pse_port = (uint32_t)wan_pse;
+	cfg.wan_gdm_idx = (uint32_t)wan_gdm;
+	cfg.flags = a->rtt_probe ? NPU_SQM_FLAG_RTT_PROBE : 0U;
+	cfg.rtt_base_ms = a->rtt_base_ms;
+	cfg.rtt_thresh_ms = a->rtt_thresh_ms;
+	cfg.wan_chan_override = a->wan_chan_ov;
+	cfg.wan_chan_orig = a->wan_chan_orig;
+	cfg.gen++;
+	off_t off = (off_t)(NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, gen));
+	int result = transfer(fd, &cfg.gen, sizeof(cfg) - offsetof(struct npu_sqm_cfg, gen), off, true);
+	cfg.enabled = 1;
+	if (!result)
+		result = transfer(fd, &cfg.enabled, sizeof(cfg.enabled),
+				  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, enabled), true);
+	if (!result)
+		result = wait_sqm(fd, true, cfg.gen);
+	int saved = errno;
+	close(fd);
+	if (!result)
+		return 0;
+	errno = saved;
+reset:
+	saved = errno;
+	if (stop_sqm_hw())
+		perror("sqm cleanup");
+	errno = saved;
+	return -1;
+}
+
+static int sqm_update_rtt(uint32_t rtt_ms, uint32_t base_ms, bool has_base)
+{
+	int fd = open(AUX "shm", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	struct npu_audit_stats stats;
+	struct npu_sqm_cfg cfg;
+	int result = transfer(fd, &stats, sizeof(stats), NPU_AUDIT_OFF_STATS, false);
+	if (!result)
+		result = transfer(fd, &cfg, sizeof(cfg), NPU_AUDIT_OFF_SQM_CFG, false);
+	if (!result) {
+		cfg.rtt_ms = rtt_ms;
+		if (has_base)
+			cfg.rtt_base_ms = base_ms;
+		else if (!cfg.rtt_base_ms || rtt_ms < cfg.rtt_base_ms)
+			cfg.rtt_base_ms = rtt_ms;
+		cfg.rtt_ts_ms = stats.uptime_ms;
+		off_t off = (off_t)(NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, rtt_ms));
+		result = transfer(fd, &cfg.rtt_ms, 4 * sizeof(uint32_t), off, true);
+	}
+	int saved = errno;
+	close(fd);
+	errno = saved;
+	return result;
+}
+
+static int show_sqm_status(bool json)
+{
+	if ((access(AUX "shm", F_OK) && errno == ENOENT) || (access(DPI, F_OK) && errno == ENOENT)) {
+		puts("{\"available\":false,\"running\":false}");
+		return 0;
+	}
+	struct snapshot *snapshot = calloc(1, sizeof(*snapshot));
+	if (!snapshot)
+		return -1;
+	int result = read_snapshot(snapshot, false);
+	if (!result) {
+		if (json) {
+			printf("{\"available\":true,\"running\":%s", is_running(snapshot) ? "true" : "false");
+			print_sqm(snapshot);
+			puts("}");
+		} else {
+			const struct npu_sqm_cfg *c = &snapshot->sqm_cfg;
+			const struct npu_sqm_stats *s = &snapshot->sqm_stats;
+			printf("NPU SQM: %s mode=%s reason=%s ul=%ukbps dl=%ukbps game_active=%u game_flows=%u\n"
+			       "Meters: dl_bulk=%u dl_bt=%u ul_bulk=%u ul_bt=%u (prog ok=%u fail=%u)\n"
+			       "FOE: rewrite_ok=%u rev_sync=%u restored=%u auto_demoted=%u wed_qid_skip=%u\n"
+			       "WAN: rx=%ukbps tx=%ukbps lmgr_q0=%u lmgr_q1=%u\n",
+			       s->active ? "ACTIVE" : "OFF", sqm_mode_name(s->mode_state),
+			       sqm_reason_name(s->last_adjust_reason), c->ul_kbps, c->dl_kbps,
+			       s->game_active, s->game_flows,
+			       s->qdma0_bulk_kbps, s->qdma0_bt_kbps, s->ul_bulk_kbps, s->ul_bt_kbps,
+			       s->meter_prog_ok, s->meter_prog_fail,
+			       s->foe_rewrite_ok, s->foe_rev_sync, s->foe_restored,
+			       s->auto_demoted, s->wed_qid_skipped,
+			       s->wan_rx_kbps, s->wan_tx_kbps, s->lmgr_free_q0, s->lmgr_free_q1);
+		}
+	}
+	int saved = errno;
+	free(snapshot);
+	errno = saved;
+	return result;
 }
 
 static int show_status(bool json, bool full, uint32_t limit)
@@ -877,21 +1257,37 @@ static int show_status(bool json, bool full, uint32_t limit)
 
 static void usage(const char *program)
 {
-	fprintf(stderr, "Usage: %s start [--firmware PATH] [--dpi-mode 0|1|2] [--port-scan 1..255] [--fanout 1..255] [--flow-flood N] [--max-sample-pkts 1..63] [--rules FILE] [--oaf-db PATH] [--oaf-cfg PATH]\n"
+	fprintf(stderr, "Usage: %s start [--firmware PATH] [--dpi-mode 0|1|2] [--audit 0|1] [--wan-pse-port N] [--port-scan 5..32] [--fanout 5..32] [--flow-flood N] [--max-sample-pkts 1..63] [--rules FILE] [--oaf-db PATH] [--oaf-cfg PATH]\n"
 	        "       %s stop | rules-load FILE | status [--json] | snapshot [--json] [--limit 0..512]\n"
-	        "       %s compile-db CFG DB | oaf-load [--db PATH] [--cfg PATH] | oaf-clear\n", program, program, program);
+	        "       %s compile-db CFG DB | oaf-load [--db PATH] [--cfg PATH] | oaf-clear\n"
+	        "       %s sqm-apply [--ul-kbps N] [--dl-kbps N] [--bulk-idle PCT] [--bulk-game PCT] [--bt-idle PCT] [--bt-game PCT] [--bucket-kib N] [--auto-demote 0|1] [--game-hold-ms N] [--wan-bank 0|1] [--wan-chan N] [--wan-pse-port N] [--wan-gdm-idx 0..3] [--lan-bank 0|1] [--lan-chan N] [--wred 0|1] [--rtt-probe 0|1] [--rtt-thresh-ms N]\n"
+	        "       %s sqm-stop | sqm-status [--json] | sqm-rtt RTT_MS [BASE_MS]\n", program, program, program, program, program);
 }
 
 int main(int argc, char **argv)
 {
 	static const struct option options[] = {
 		{ "firmware", required_argument, NULL, 'f' }, { "dpi-mode", required_argument, NULL, 'd' },
+		{ "audit", required_argument, NULL, 1024 },
 		{ "port-scan", required_argument, NULL, 'p' }, { "fanout", required_argument, NULL, 'a' },
 		{ "flow-flood", required_argument, NULL, 'w' }, { "max-sample-pkts", required_argument, NULL, 'm' },
 		{ "rules", required_argument, NULL, 'r' }, { "json", no_argument, NULL, 'j' },
 		{ "db", required_argument, NULL, 'D' }, { "cfg", required_argument, NULL, 'C' },
 		{ "oaf-db", required_argument, NULL, 'D' }, { "oaf-cfg", required_argument, NULL, 'C' },
-		{ "limit", required_argument, NULL, 'l' }, { NULL, 0, NULL, 0 }
+		{ "limit", required_argument, NULL, 'l' },
+		{ "ul-kbps", required_argument, NULL, 1001 }, { "dl-kbps", required_argument, NULL, 1002 },
+		{ "bulk-idle", required_argument, NULL, 1003 }, { "bulk-game", required_argument, NULL, 1004 },
+		{ "bt-idle", required_argument, NULL, 1005 }, { "bt-game", required_argument, NULL, 1006 },
+		{ "bucket-kib", required_argument, NULL, 1007 }, { "auto-demote", required_argument, NULL, 1008 },
+		{ "auto-demote-sec", required_argument, NULL, 1009 }, { "game-hold-ms", required_argument, NULL, 1010 },
+		{ "wan-bank", required_argument, NULL, 1011 }, { "wan-chan", required_argument, NULL, 1012 },
+		{ "wan-pse-port", required_argument, NULL, 1013 }, { "wan-gdm-idx", required_argument, NULL, 1014 },
+		{ "lan-bank", required_argument, NULL, 1015 }, { "lan-chan", required_argument, NULL, 1016 },
+		{ "wred", required_argument, NULL, 1017 }, { "rtt-probe", required_argument, NULL, 1018 },
+		{ "rtt-base-ms", required_argument, NULL, 1019 }, { "rtt-thresh-ms", required_argument, NULL, 1020 },
+		{ "dscp-mark", required_argument, NULL, 1021 },
+		{ "wan-chan-ov", required_argument, NULL, 1022 }, { "wan-chan-orig", required_argument, NULL, 1023 },
+		{ NULL, 0, NULL, 0 }
 	};
 	if (argc < 2) {
 		usage(argv[0]);
@@ -903,17 +1299,36 @@ int main(int argc, char **argv)
 		perror(argv[1]);
 		return 1;
 	}
+	if (!strcmp(argv[1], "sqm-rtt")) {
+		uint32_t rtt_ms = 0, base_ms = 0;
+		if (argc < 3 || argc > 4 || number(argv[2], 1, 60000, &rtt_ms)) goto invalid;
+		if (argc == 4 && number(argv[3], 1, 60000, &base_ms)) goto invalid;
+		if (!sqm_update_rtt(rtt_ms, base_ms, argc == 4)) return 0;
+		perror(argv[1]);
+		return 1;
+	}
 	bool start = !strcmp(argv[1], "start"), status = !strcmp(argv[1], "status");
 	bool snapshot = !strcmp(argv[1], "snapshot"), stop = !strcmp(argv[1], "stop");
 	bool rules = !strcmp(argv[1], "rules-load"), json = false;
 	bool load = !strcmp(argv[1], "oaf-load"), clear = !strcmp(argv[1], "oaf-clear");
+	bool sq_apply = !strcmp(argv[1], "sqm-apply"), sq_stop = !strcmp(argv[1], "sqm-stop");
+	bool sq_status = !strcmp(argv[1], "sqm-status");
 	const char *firmware = "/lib/firmware/airoha/npu_audit.bin", *rule_file = NULL;
 	const char *db_path = OAF_DEFAULT_DB, *cfg_path = OAF_DEFAULT_CFG;
-	uint32_t mode = 1, port_scan = 20, fanout = 30, flood = 128, samples = 8, limit = 100;
+	uint32_t audit = 1, audit_pse = 0, mode = 1, port_scan = 20, fanout = 30, flood = 128, samples = 8, limit = 100;
+	struct sqm_apply_args sq = {
+		.ul_kbps = 100000, .dl_kbps = 500000,
+		.bulk_idle = 95, .bulk_game = 60, .bt_idle = 70, .bt_game = 25,
+		.bucket_kib = 128, .auto_demote = 0, .auto_demote_sec = 3, .game_hold_ms = 3000,
+		.wan_bank = -1, .wan_chan = -1, .wan_pse_port = -1, .wan_gdm_idx = -1,
+		.lan_bank = -1, .lan_chan = -1,
+		.wred = 1, .rtt_probe = 0, .rtt_base_ms = 0, .rtt_thresh_ms = 15, .dscp_mark = 0,
+	};
 	int option;
 	optind = 2;
 	while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
-		if (option == 'j' && (status || snapshot))
+		uint32_t tmp;
+		if (option == 'j' && (status || snapshot || sq_status))
 			json = true;
 		else if (option == 'D' && (start || load))
 			db_path = optarg;
@@ -926,20 +1341,49 @@ int main(int argc, char **argv)
 			case 'f': firmware = optarg; break;
 			case 'r': rule_file = optarg; break;
 			case 'd': if (number(optarg, 0, 2, &mode)) goto invalid; break;
-			case 'p': if (number(optarg, 1, 255, &port_scan)) goto invalid; break;
-			case 'a': if (number(optarg, 1, 255, &fanout)) goto invalid; break;
-			case 'w': if (number(optarg, 1, UINT32_MAX, &flood)) goto invalid; break;
+			case 1013: if (number(optarg, 0, 15, &audit_pse)) goto invalid; break;
+			case 1024: if (number(optarg, 0, 1, &audit)) goto invalid; break;
+			case 'p': if (number(optarg, 5, NPU_AUDIT_CLIENT_SET_CAP, &port_scan)) goto invalid; break;
+			case 'a': if (number(optarg, 5, NPU_AUDIT_CLIENT_SET_CAP, &fanout)) goto invalid; break;
+			case 'w': if (number(optarg, 16, 4096, &flood)) goto invalid; break;
 			case 'm': if (number(optarg, 1, NPU_AUDIT_MAX_SAMPLE_PKTS, &samples)) goto invalid; break;
+			default: goto invalid;
+			}
+		} else if (sq_apply) {
+			switch (option) {
+			case 1001: if (number(optarg, 0, 10000000, &sq.ul_kbps)) goto invalid; break;
+			case 1002: if (number(optarg, 0, 10000000, &sq.dl_kbps)) goto invalid; break;
+			case 1003: if (number(optarg, 10, 100, &sq.bulk_idle)) goto invalid; break;
+			case 1004: if (number(optarg, 10, 100, &sq.bulk_game)) goto invalid; break;
+			case 1005: if (number(optarg, 5, 100, &sq.bt_idle)) goto invalid; break;
+			case 1006: if (number(optarg, 5, 100, &sq.bt_game)) goto invalid; break;
+			case 1007: if (number(optarg, 4, 1024, &sq.bucket_kib)) goto invalid; break;
+			case 1008: if (number(optarg, 0, 1, &sq.auto_demote)) goto invalid; break;
+			case 1009: if (number(optarg, 1, 15, &sq.auto_demote_sec)) goto invalid; break;
+			case 1010: if (number(optarg, 500, 30000, &sq.game_hold_ms)) goto invalid; break;
+			case 1011: if (number(optarg, 0, 1, &tmp)) goto invalid; sq.wan_bank = (int)tmp; break;
+			case 1012: if (number(optarg, 0, 31, &tmp)) goto invalid; sq.wan_chan = (int)tmp; break;
+			case 1013: if (number(optarg, 0, 15, &tmp)) goto invalid; sq.wan_pse_port = (int)tmp; break;
+			case 1014: if (number(optarg, 0, 3, &tmp)) goto invalid; sq.wan_gdm_idx = (int)tmp; break;
+			case 1015: if (number(optarg, 0, 1, &tmp)) goto invalid; sq.lan_bank = (int)tmp; break;
+			case 1016: if (number(optarg, 0, 31, &tmp)) goto invalid; sq.lan_chan = (int)tmp; break;
+			case 1017: if (number(optarg, 0, 1, &sq.wred)) goto invalid; break;
+			case 1018: if (number(optarg, 0, 1, &sq.rtt_probe)) goto invalid; break;
+			case 1019: if (number(optarg, 0, 5000, &sq.rtt_base_ms)) goto invalid; break;
+			case 1020: if (number(optarg, 1, 1000, &sq.rtt_thresh_ms)) goto invalid; break;
+			case 1021: if (number(optarg, 0, 1, &sq.dscp_mark)) goto invalid; break;
+			case 1022: if (number(optarg, 0, 32, &sq.wan_chan_ov)) goto invalid; break;
+			case 1023: if (number(optarg, 0, 31, &sq.wan_chan_orig)) goto invalid; break;
 			default: goto invalid;
 			}
 		} else goto invalid;
 	}
 	if (rules && optind + 1 == argc)
 		rule_file = argv[optind++];
-	if (optind != argc || (!start && !status && !snapshot && !stop && !rules && !load && !clear) || (rules && !rule_file))
+	if (optind != argc || (!start && !status && !snapshot && !stop && !rules && !load && !clear && !sq_apply && !sq_stop && !sq_status) || (rules && !rule_file))
 		goto invalid;
 	int lock = -1, result;
-	if (start || stop || rules || load || clear) {
+	if (start || stop || rules || load || clear || sq_apply || sq_stop) {
 		lock = open(AUDIT_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 		if (lock < 0 || flock(lock, LOCK_EX)) {
 			perror("audit lock");
@@ -948,18 +1392,25 @@ int main(int argc, char **argv)
 		}
 	}
 	if (start)
-		result = start_audit(firmware, mode, port_scan, fanout, flood, samples, rule_file, db_path, cfg_path);
+		result = start_audit(firmware, mode, port_scan, fanout, flood, samples,
+				     (audit_pse << 8) | (audit ? 0U : NPU_AUDIT_CLASSIFY_ONLY), rule_file, db_path, cfg_path);
 	else if (stop)
 		result = stop_audit();
 	else if (rules)
 		result = load_rules(rule_file);
 	else if (load || clear)
 		result = load_oaf(clear ? NULL : db_path, clear ? NULL : cfg_path);
+	else if (sq_apply)
+		result = sqm_apply(&sq);
+	else if (sq_stop)
+		result = stop_sqm_hw();
+	else if (sq_status)
+		result = show_sqm_status(json);
 	else
 		result = show_status(json, snapshot, limit);
 	if (result)
 		perror(argv[1]);
-	else if (start || stop || rules)
+	else if (start || stop || rules || sq_apply || sq_stop)
 		printf("%s: OK\n", argv[1]);
 	if (lock >= 0)
 		close(lock);

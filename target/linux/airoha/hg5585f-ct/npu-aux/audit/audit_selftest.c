@@ -502,6 +502,61 @@ int main(int argc, char **argv)
 	assert(parse_packet(pkt, plen, &res) == 1 && res.l7_type == NPU_AUDIT_L7_NONE);
 	assert(res.payload_head_len == sizeof(signature) && !memcmp(res.payload_head, signature, sizeof(signature)));
 	puts("PASS 12: TCP payload signature bytes limited to L4 payload");
+
+	/* 13. SQM meter encoding, WED QID=0 protection, bidirectional flow policy & dynamic rates */
+	assert(sqm_meter_rate_encode(100000U, 125U) == 100000U);
+	assert(sqm_meter_rate_encode(50000U, 250U) == 100000U);
+	assert(sqm_meter_bucket_exp(128U) == 7U);
+	assert(sqm_meter_bucket_exp(256U) == 8U);
+	assert(sqm_meter_bucket_exp(4U) == 2U);
+
+	uint32_t wed_sk = 0;
+	uint32_t w10 = 0x007f0880U; /* dpi=1, ch=1, shaper=0x7f */
+	uint32_t w_game = sqm_compute_word10(w10, 2U, 2U, 0U, 300000U, NPU_SQM_CLASS_GAME, &wed_sk);
+	assert(((w_game >> 8) & 7U) == 7U && ((w_game >> 16) & 0xffU) == NPU_SQM_METER_NONE && wed_sk == 0U);
+	uint32_t w_bulk_dl = sqm_compute_word10(w10, 9U, 2U, 0U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	assert(((w_bulk_dl >> 8) & 7U) == 1U && ((w_bulk_dl >> 16) & 0xffU) == NPU_SQM_METER_DL_BULK);
+	uint32_t w_bulk_ul = sqm_compute_word10(w10, 2U, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	assert(((w_bulk_ul >> 8) & 7U) == 1U && ((w_bulk_ul >> 11) & 0x1fU) == 2U && ((w_bulk_ul >> 16) & 0xffU) == NPU_SQM_METER_UL_BULK);
+	uint32_t w_wed = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	assert(((w_wed >> 8) & 7U) == 0U && ((w_wed >> 11) & 0x1fU) == 1U && ((w_wed >> 16) & 0xffU) == NPU_SQM_METER_DL_BULK && wed_sk == 1U);
+	uint32_t w_wed_q3 = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_Q3, &wed_sk);
+	assert(((w_wed_q3 >> 8) & 7U) == 0U && ((w_wed_q3 >> 16) & 0xffU) == NPU_SQM_METER_DL_CEIL);
+	uint32_t w_rest = sqm_restore_word10(w_bulk_ul, 2U, 2U, 3U, 0U);
+	assert(((w_rest >> 8) & 7U) == 0U && ((w_rest >> 11) & 0x1fU) == 0U && ((w_rest >> 16) & 0xffU) == NPU_SQM_METER_NONE && (w_rest & 0x80U));
+
+	static struct npu_sqm_flow_pol pol_tbl[NPU_SQM_FLOW_POL_CAP];
+	memset(pol_tbl, 0, sizeof(pol_tbl));
+	uint32_t lo1, hi1, lo2, hi2;
+	uint16_t pl1, ph1, pl2, ph2;
+	sqm_normalize_key_v4(0x0a0a0a0aU, 54321, 0x01020304U, 443, &lo1, &hi1, &pl1, &ph1);
+	sqm_normalize_key_v4(0x01020304U, 443, 0x0a0a0a0aU, 54321, &lo2, &hi2, &pl2, &ph2);
+	assert(lo1 == lo2 && hi1 == hi2 && pl1 == pl2 && ph1 == ph2);
+	sqm_pol_upsert(pol_tbl, lo1, hi1, pl1, ph1, 6, 4, NPU_SQM_CLASS_GAME, 0, 10, 1, 100, 1000);
+	uint8_t out_cls = 0;
+	assert(sqm_pol_lookup(pol_tbl, lo2, hi2, pl2, ph2, 6, 4, 2000, &out_cls) == 1 && out_cls == NPU_SQM_CLASS_GAME);
+	assert(sqm_port_baseline_class(50000, 53, 17) == NPU_SQM_CLASS_Q0);
+	assert(sqm_port_baseline_class(50000, 22, 6) == NPU_SQM_CLASS_Q1);
+	assert(sqm_port_baseline_class(50000, 443, 6) == NPU_SQM_CLASS_INHERIT);
+
+	struct npu_sqm_cfg scfg;
+	memset(&scfg, 0, sizeof(scfg));
+	scfg.dl_kbps = 500000; scfg.ul_kbps = 100000;
+	scfg.bulk_pct_idle = 95; scfg.bulk_pct_game = 60;
+	scfg.bt_pct_idle = 70; scfg.bt_pct_game = 25;
+	scfg.flags = NPU_SQM_FLAG_RTT_PROBE; scfg.rtt_base_ms = 10; scfg.rtt_thresh_ms = 15;
+	uint32_t dlb, dlt, ulb, ult, mode, reason;
+	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	assert(mode == NPU_SQM_MODE_IDLE && dlb == 475000 && dlt == 350000 && ulb == 95000);
+	sqm_eval_dynamic_rates(&scfg, 1, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	assert(mode == NPU_SQM_MODE_GAME && dlb == 300000 && dlt == 125000 && ulb == 60000);
+	scfg.rtt_ms = 35;
+	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	assert(mode == NPU_SQM_MODE_RTT && dlb == 300000);
+	assert(sqm_ramp_rate(300000, 475000) > 300000 && sqm_ramp_rate(300000, 475000) < 475000);
+	assert(sqm_ramp_rate(475000, 300000) == 300000);
+	puts("PASS 13: SQM meter encoding, WED QID=0 guard, bidirectional policy & dynamic rates");
+
 	if (argc > 1) test_real_oaf(argv[1]);
 	puts("ALL NPU AUDIT SELFTESTS PASSED!");
 	return 0;

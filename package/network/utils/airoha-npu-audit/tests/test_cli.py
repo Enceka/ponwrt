@@ -30,7 +30,7 @@ def main():
 
         assert json.loads(run('status', '--json')) == {'available': False, 'running': False}
         memory = bytearray(0x100000)
-        struct.pack_into('<16I', memory, 0, 0x4e505541, 3, 0, 8, 20, 30, 128, 5000,
+        struct.pack_into('<16I', memory, 0, 0x4e505541, 4, 0, 8, 20, 30, 128, 5000,
                          2, 2, 10, 20, 30, 40, 0, 0)
         struct.pack_into('<16I', memory, 0x100, 2, 0, 512, 0, 1, 0, 128, 0, 1, 64, 0, 1, 0, 128, 0, 0)
         struct.pack_into('<12I', memory, 0x200, 0x0a0a0a0a, 22, 22, 22, 1, 10, 0, 1, 0, 0, 0, 0)
@@ -53,6 +53,39 @@ def main():
             for core in (4, 5, 6)))
         data = json.loads(run('snapshot', '--json'))
         assert data['running'] and data['available']
+        classify_only = memory.copy()
+        struct.pack_into('<I', classify_only, 8, 0x101)
+        (aux / 'shm').write_bytes(classify_only)
+        private = json.loads(run('snapshot', '--json', '--limit', '512'))
+        assert private['running'] and private['rings']['l7_write_idx'] == 2
+        assert all(private[key] == [] for key in ('clients', 'events', 'alerts', 'rule_hits'))
+        (aux / 'shm').write_bytes(memory)
+        sqm = json.loads(run('sqm-status', '--json'))['sqm']
+        assert sqm['available'] and not sqm['active'] and not sqm['meter_pending']
+        assert sqm['config_gen'] == sqm['active_gen'] == 0
+        qos = root / 'ppe/sqm_qos'
+        qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")
+        assert json.loads(run('sqm-status', '--json'))['sqm']['wred'] == [True, False]
+        # A warm reboot can leave a complete, apparently active ABI in reserved RAM.
+        live = (aux / 'status').read_text()
+        stale = memory.copy()
+        struct.pack_into('<I', stale, 0xc7000, 1)
+        (aux / 'shm').write_bytes(stale)
+        for count in (1, 3):
+            (aux / 'status').write_text(live.replace('state=0x00000002', 'state=0x00000001', count))
+            status = json.loads(run('sqm-status', '--json'))
+            assert not status['running'] and not status['sqm']['active']
+            run('sqm-apply', success=False)
+            assert qos.read_text().startswith('wred qdma=0')
+        assert not json.loads(run('snapshot', '--json'))['events']
+        run('sqm-stop')
+        assert qos.read_text().startswith('reset')
+        (aux / 'status').write_text(live)
+        (aux / 'shm').write_bytes(memory)
+        qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")
+        for invalid in [('--bulk-game', '96'), ('--bt-game', '71'), ('--dscp-mark', '1')]:
+            run('sqm-apply', *invalid, success=False)
+            assert qos.read_text().startswith('wred qdma=0')
         assert data['events'][0]['seq'] == 2 and data['events'][1]['seq'] == 1
         assert data['events'][0]['src_ip'] == '2001:db8::1'
         assert data['events'][1]['src_ip'] == '10.10.10.10'
@@ -63,6 +96,18 @@ def main():
         assert data['clients'][0]['risk_score'] == 70
         assert data['clients'][0]['port_scan_hits'] == 1
         assert data['alerts'][0]['type'] == 'PORT_SCAN'
+        with (aux / 'shm').open('r+b') as file:
+            file.seek(0x200 + 44)
+            file.write(struct.pack('<I', 6))
+            file.seek(0x58400)
+            file.write(struct.pack('<4I', 0x20010db8, 0, 0, 1))
+            file.seek(0x1000)
+            file.write(struct.pack('<16I', 1, 10, 1, 0x80000000, 0x20010db8, 22, 20,
+                                   0x20010db8, 8443, 22, 0, 0, 1, 0, 0, 2))
+        ipv6 = json.loads(run('snapshot', '--json'))
+        assert ipv6['clients'][0]['ip'] == ipv6['alerts'][0]['client_ip'] == '2001:db8::1'
+        assert ipv6['alerts'][0]['sample_dst_ip'] == '2001:db8::2'
+        (aux / 'shm').write_bytes(memory)
         assert len(json.loads(run('snapshot', '--limit', '1'))['events']) == 1
         assert not json.loads(run('snapshot', '--limit', '0'))['events']
         assert 'aux' in json.loads(run('status', '--json'))
