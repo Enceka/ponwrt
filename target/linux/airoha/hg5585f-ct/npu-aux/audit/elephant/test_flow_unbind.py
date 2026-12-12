@@ -57,10 +57,44 @@ def udp_state(lines):
     return rows, hardware, software
 
 
-def observe(phase, ports, mapping):
+def verify_dump(table, text, targets):
+    previous = -1
+    size = 0
+    missing = targets.copy()
+    rows = text.splitlines(keepends=True)
+    for number, line in enumerate(rows, 1):
+        match = re.fullmatch(r'([0-9a-fA-F]{5}) (UNB|BND|FIN) ([1-9][0-9]*) 1\n', line)
+        check(match, f'{table} malformed row {number}')
+        slot, state, length = match.groups()
+        index = int(slot, 16)
+        check(index > previous, f'{table} duplicate or reversed slot {slot}')
+        previous = index
+        check(table != 'bind' or state == 'BND', f'bind unexpected state at {slot}')
+        if state == 'BND':
+            missing.discard(index)
+        size += int(length) + 1
+    check(size > 4096, f'{table} only {size} bytes')
+    check(not missing, f'{table} missing {len(missing)} bound slots')
+    return dict(rows=len(rows), bytes=size, targets=len(targets))
+
+
+def check_dumps(targets):
+    summary = r"""awk '{
+        if ($1 !~ /^[0-9a-fA-F]+$/ || length($1) != 5 || $2 !~ /^(UNB|BND|FIN)$/) exit 1
+        complete = ($0 ~ / ib1=[0-9a-f]+ ib2=[0-9a-f]+ packets=[0-9]+ bytes=[0-9]+$/)
+        print $1, $2, length($0), (complete && length($(NF-3)) == 12 && length($(NF-2)) == 12)
+    }' """
+    return {table: verify_dump(table, remote(summary + table), targets) for table in ('entries', 'bind')}
+
+
+def observe(phase, ports, mapping, slots=None):
     rows, hardware, software = udp_state(snapshot())
-    bound = [len(bindings(rows, port, mapping[index], PORT)) if index in mapping else 0
+    pairs = [bindings(rows, port, mapping[index], PORT) if index in mapping else {}
              for index, port in enumerate(ports)]
+    bound = list(map(len, pairs))
+    if slots is not None:
+        slots.clear()
+        slots.update(int(row['slot'], 16) for pair in pairs for row in pair.values())
     expected = {(port, mapping.get(index)) for index, port in enumerate(ports)}
     hardware &= expected
     software &= expected
@@ -72,18 +106,19 @@ def observe(phase, ports, mapping):
     return len(hardware), sum(bound)
 
 
-def exercise(phase, ports):
+def exercise(phase, ports, slots=None):
     with neighbours(ports) as (mapping, replies, errors):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             time.sleep(.4)
             check(not errors, errors)
-            if min(replies) >= 50 and observe(phase, ports, mapping) == (len(ports), 2 * len(ports)):
+            if min(replies) >= 50 and observe(phase, ports, mapping, slots) == (len(ports), 2 * len(ports)):
                 return mapping
         raise RuntimeError(f'{phase} failed to bind both directions')
 
 
-def run(fresh_batches=0):
+def run(fresh_batches=0, verify_dumps=False):
+    check(not verify_dumps or fresh_batches > 0, '--verify-dumps requires --fresh-batches')
     state = status()
     check(state['ready'] and not any(state[key] for key in ('active', 'arming', 'isolated')), state)
     check(TABLE not in remote('nft list tables'), 'lab table already present')
@@ -94,9 +129,14 @@ def run(fresh_batches=0):
         count = 50 * fresh_batches
         ports = [port for port in range(48000, 49000) if port not in used][:count]
         check(len(ports) == count, 'wait for previous UDP sessions to expire')
+        slots = set() if verify_dumps else None
         for offset in range(0, count, 50):
-            exercise(f'fresh{offset}', ports[offset:offset + 50])
-        print(json.dumps(dict(passed=True, connections=count)))
+            exercise(f'fresh{offset}', ports[offset:offset + 50], slots if offset == count - 50 else None)
+        result = dict(passed=True, connections=count)
+        if verify_dumps:
+            check(len(slots) == 100, 'expected 100 distinct final batch slots')
+            result['dumps'] = check_dumps(slots)
+        print(json.dumps(result))
         return
     check(not any(' BND ' in line or 'OFFLOAD]' in line for line in lines), 'lab endpoint busy')
     ports = [port for port in range(48000, 49000) if port not in used][:80]
@@ -120,4 +160,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fresh-batches', type=int, choices=range(1, 17), default=0,
                         help='test batches of 50 new UDP flows without modifying the flowtable')
+    parser.add_argument('--verify-dumps', action='store_true',
+                        help='check entries and bind after all --fresh-batches')
     run(**vars(parser.parse_args()))

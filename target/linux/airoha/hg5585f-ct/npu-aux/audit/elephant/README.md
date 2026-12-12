@@ -65,6 +65,10 @@ ABI 4 可选区 `0xfd000` 前 64 字节由内核发布，序号奇数表示更�
 
 JSONL 的 `seconds` 在申请 IFC 时重新计时，`counts` 依次为 LAN 发包、WAN 收到并回送、LAN 收到。压力模式允许限速丢包，其他两种要求全部往返。硬件行取自 `entries`，`ifc_status.qid` 是上次采样的值，两者可能相差一窗。
 
+### CT 调试流表分页
+
+在默认流表、IFC 空闲时运行 `python3 -B test_flow_unbind.py --fresh-batches 16 --verify-dumps`。每批 50 条自有 UDP 连接，逐批核对硬件卸载和双向绑定。最后分别检查 `entries`、`bind` 的输出超过一页、每行字段完整、槽号按十六进制严格递增，并包含末批全部 100 个绑定槽。`bind` 只允许 BND。两次读取期间其他连接可以变化，报告分别记录行数、字节数和目标槽数。
+
 ### 已分类 UDP 流的优先级
 
 仅用于独占 CT 台架，使用 `--pressure` 同方向的 20 Mbps 配置，旧时长降级关闭。测试入口 `python3 -B test_ifc_udp_policy.py up 47852`，下行将 `up` 换成 `down`。每次用新的 LAN 源端口 47850–47899，等上次硬件绑定和游戏保持期结束。临时将 `audit_dpi_mode` 从 1 改成 2 以采样实验端口，退出时写回 1。测试期间请勿并行启动其他 IFC 工具。
