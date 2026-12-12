@@ -36,15 +36,49 @@ static inline int ifc_key_valid(volatile const struct npu_ifc_observer *b,
 	       b->sip == sip && b->dip == dip && b->ports == ports;
 }
 
+static inline int ifc_sample_current(volatile const struct npu_ifc_observer *box,
+		uint32_t seen, uint32_t epoch, uint32_t qid)
+{
+	uint32_t published = box->seq;
+	if (!seen || (seen & 1U) || box->ack != seen || !epoch || box->epoch != epoch)
+		return 0;
+	if (published == seen)
+		return 1;
+	uint32_t next = seen == 0xfffffffeU ? 2U : seen + 2U;
+	return qid == NPU_SQM_CLASS_BULK && (published == next - 1U || published == next);
+}
+
+static inline int ifc_pressure_ready(volatile const struct npu_sqm_cfg *cfg,
+		volatile const struct npu_sqm_stats *stats)
+{
+	return cfg->enabled && stats->active && cfg->gen == stats->active_gen && !stats->meter_pending;
+}
+
 static inline int ifc_pressure(uint32_t direction, volatile const struct npu_sqm_cfg *cfg,
-		volatile const struct npu_sqm_stats *stats, uint32_t drain_kbps)
+		volatile const struct npu_sqm_stats *stats, uint32_t retained)
 {
 	uint32_t cap = direction == 1U ? cfg->ul_kbps : cfg->dl_kbps;
 	uint32_t rate = direction == 1U ? stats->wan_tx_kbps : stats->wan_rx_kbps;
-	return (direction == 1U || direction == 2U) && cfg->enabled && stats->active &&
-	       cfg->gen == stats->active_gen && !stats->meter_pending && cap &&
-	       (stats->game_active || rate >= cap - cap / 4U ||
-	        (direction == 2U && drain_kbps >= cap - cap / 4U));
+	return (direction == 1U || direction == 2U) && ifc_pressure_ready(cfg, stats) && cap &&
+	       (stats->game_active || rate >= cap - cap / 4U || (retained & direction));
+}
+
+struct ifc_load_history {
+	uint32_t latest, previous;
+};
+
+static inline uint32_t ifc_sample_load(struct ifc_load_history *history,
+		volatile const struct npu_sqm_cfg *cfg, volatile const struct npu_sqm_stats *stats,
+		uint32_t elapsed_ms)
+{
+	if (!ifc_pressure_ready(cfg, stats) || stats->game_active || elapsed_ms >= 300U) {
+		history->latest = history->previous = 0;
+		return 0;
+	}
+	uint32_t retained = history->latest | history->previous;
+	history->previous = history->latest;
+	history->latest = ifc_pressure(1, cfg, stats, 0) | (ifc_pressure(2, cfg, stats, 0) << 1);
+	return retained;
 }
 
 /* CT wired GDM1/GDM4 use QDMA0. Only replace the loss policer when
@@ -63,11 +97,14 @@ static inline int ifc_tcp_shaped(volatile const struct npu_sqm_cfg *cfg,
 
 /* WAN ingress can slow before the wired egress drains. Only retain an
  * existing Q1/127 TCP lease. LAN traffic alone must never trigger Q1. */
-static inline uint32_t ifc_drain_rate(volatile const struct npu_sqm_cfg *cfg,
+static inline uint32_t ifc_tcp_retained(volatile const struct npu_sqm_cfg *cfg,
 		uint32_t ib1, uint32_t pse, uint32_t chan, uint32_t qid, uint32_t meter,
-		uint32_t lan_tx_kbps)
+		uint32_t lan_tx_kbps, uint32_t recent)
 {
-	return pse == 9U && qid == NPU_SQM_CLASS_BULK && meter == NPU_SQM_METER_NONE &&
-	       ifc_tcp_shaped(cfg, 1U, ib1, qid, pse, chan) ? lan_tx_kbps : 0U;
+	if (meter != NPU_SQM_METER_NONE || !ifc_tcp_shaped(cfg, 1U, ib1, qid, pse, chan))
+		return 0;
+	if (pse == 9U && lan_tx_kbps >= cfg->dl_kbps - cfg->dl_kbps / 4U)
+		return 2U;
+	return recent & (pse == 1U ? 1U : 2U);
 }
 #endif

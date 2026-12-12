@@ -124,6 +124,12 @@ static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,
 		    bool write, u32 *words, int count)
 {
 	static const int sizes[] = { 2, 3, 1 };
+	if (bank == 3) {
+		assert(eth == &hw && !write && !page && count == 4);
+		assert(id >= IFC_GROUP && id < IFC_GROUP + IFC_CAPACITY);
+		memset(words, 0, count * sizeof(*words));
+		return 0;
+	}
 	assert(eth == &hw && id < 64 && bank <= 2);
 	assert(bank < 2 ? page < 9 && count == 2 : page < 3 && count == sizes[page]);
 	calls++;
@@ -143,6 +149,13 @@ static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,
 	return calls == timeout_at ? -ETIMEDOUT : 0;
 }
 
+struct seq_file {
+	void *private;
+	char text[2048];
+};
+#define seq_printf(file, ...) snprintf((file)->text + strlen((file)->text), \
+				       sizeof((file)->text) - strlen((file)->text), __VA_ARGS__)
+#define seq_putc(file, value) seq_printf(file, "%c", value)
 #include "ifc_functions.h"
 
 static void reset(void)
@@ -198,6 +211,65 @@ static void begin(void)
 		assert(groups[i].permit && boxes[i][8] == 1);
 	}
 	calls = 0;
+}
+
+static void status_revocation(void)
+{
+	struct seq_file output = { .private = groups };
+	begin();
+	pool.eligible = 2;
+	pool.measured_mask = BIT(0) | BIT(1);
+	groups->tcp = groups->bounded = true;
+	groups->raw_ms = 120;
+	for (unsigned int index = 0; index < 2; index++) {
+		struct airoha_ifc *group = &groups[index];
+		group->pair[0].generation = group->pair[1].generation = 1;
+		group->samples = 1;
+		group->migrated = true;
+		group->pair[0].qid = 1;
+		boxes[index][17] = group->seq;
+		boxes[index][18] = 15000;
+		boxes[index][19] = 2;
+	}
+	assert(!ifc_status_show(&output, NULL));
+	assert(strstr(output.text, " kbps=15000 decision=2 "));
+	assert(strstr(output.text, " kbps2=15000 decision2=2 qid2=1"));
+	assert(strstr(output.text, " measured=2 "));
+	assert(strstr(output.text, " ms=120 "));
+	groups[0].permit = NULL;
+	boxes[0][8] = 0;
+	output.text[0] = 0;
+	assert(!ifc_status_show(&output, NULL));
+	assert(strstr(output.text, " ack=0 kbps=0 decision=0 "));
+	assert(strstr(output.text, " migrated=0 rejected=0 qid=0 "));
+	assert(!strstr(output.text, " ms="));
+	assert(strstr(output.text, " measured=1 "));
+	assert(strstr(output.text, " kbps2=15000 decision2=2 qid2=1"));
+	pool.measured_mask = BIT(0);
+	boxes[1][19] = 0;
+	output.text[0] = 0;
+	assert(!ifc_status_show(&output, NULL));
+	assert(strstr(output.text, " measured=0 "));
+	pool.measured_mask |= BIT(1);
+	boxes[1][19] = 2;
+	groups[0].permit = boxes[0] + 8;
+	boxes[0][8] = 1;
+	groups[1].pair[1].generation++;
+	output.text[0] = 0;
+	assert(!ifc_status_show(&output, NULL));
+	assert(strstr(output.text, " kbps=15000 decision=2 "));
+	assert(strstr(output.text, " migrated2=0 "));
+	assert(strstr(output.text, " ack2=0 kbps2=0 decision2=0 qid2=0"));
+	assert(strstr(output.text, " measured=1 "));
+	groups[0].pair[0].generation++;
+	output.text[0] = 0;
+	assert(!ifc_status_show(&output, NULL));
+	assert(strstr(output.text, " measured=0 "));
+	assert(!strstr(output.text, "15000"));
+	assert(pool.measured_mask == (BIT(0) | BIT(1)));
+	assert(!ifc_set(groups, 0));
+	verify_stop(false);
+	puts("PASS IFC status suppresses revoked permits and stale generations independently");
 }
 
 static void ownership(void)
@@ -279,20 +351,102 @@ static void mixed_leases(void)
 	puts("PASS TCP/UDP tuple collisions, protocol-specific backoff, TCAM and mailbox rotation");
 }
 
+static void tcp_relearn(unsigned int direction)
+{
+	struct ifc_choice *choice = pool.choices;
+	struct airoha_ifc *peer = groups + 1;
+	u32 decision = 0;
+
+	reset();
+	pool.persistent = true;
+	pool.preferred = groups->direction = direction;
+	groups->dpi_epoch = ppe.audit_dpi_epoch;
+	assert(!ifc_candidates(groups, &pool));
+	choice->pair[0].tcp = choice->pair[1].tcp = true;
+	ifc_assign(groups, choice, jiffies);
+	ifc_assign(peer, choice + 1, jiffies);
+	assert(!ifc_start(groups, direction));
+	groups->migrated = peer->migrated = true;
+	groups->samples = peer->samples = 8;
+	groups->pair[direction].slot = 12;
+	groups->pair[direction].qid = 1;
+	choice->used = false;
+	choice->pair[!direction].generation++;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	choice->pair[!direction].generation--;
+	choice->used = false;
+	choice->pair[direction].slot = 12;
+	choice->pair[direction].generation++;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	choice->pair[direction].generation--;
+	choice->used = false;
+	choice->pair[direction].slot = direction;
+	choice->pair[direction].nat.ports++;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	choice->pair[direction].nat.ports--;
+	choice->used = false;
+	choice->pair[direction].qid = 7;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	choice->pair[direction].qid = 3;
+	choice->used = false;
+	groups->bounded = groups->tcp = false;
+	for (unsigned int side = 0; side < 2; side++)
+		groups->pair[side].tcp = choice->pair[side].tcp = false;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	groups->bounded = groups->tcp = true;
+	for (unsigned int side = 0; side < 2; side++)
+		groups->pair[side].tcp = choice->pair[side].tcp = true;
+	choice->used = false;
+	pool.persistent = false;
+	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	pool.persistent = true;
+	peer->permit = boxes[1] + 8;
+	boxes[1][8] = direction + 1;
+	boxes[1][19] = 1;
+	u32 peer_lease = peer->lease;
+	for (unsigned int scan = 0; scan < 3; scan++) {
+		boxes[1][17] = peer->seq;
+		ifc_schedule(groups);
+		assert(!pool.cursor && !ifc_deferred(&pool, choice));
+		assert(groups->active && !groups->permit && !groups->samples);
+		assert(!groups->migrated && !boxes[0][8] && !boxes[0][2]);
+		assert(peer->lease == peer_lease && peer->samples == 9 + scan);
+		assert(peer->permit && pool.measured_mask == BIT(1));
+		if (scan < 2)
+			assert(!groups->lease && !rows[0].action[2][0]);
+		jiffies += 510;
+	}
+	assert(groups->lease == 3 && groups->pair[direction].qid == 3);
+	assert(rows[0].action[2][0] & BIT(31));
+	choice->used = false;
+	choice->pair[direction].slot = 13;
+	assert(!ifc_poll_group(groups, &pool, &decision));
+	assert(groups->migrated && !groups->permit && !decision);
+	choice->used = false;
+	choice->pair[direction].stamp++;
+	assert(!ifc_poll_group(groups, &pool, &decision));
+	assert(groups->samples == 1 && groups->permit && !decision);
+	assert(boxes[0][2] == 3 && boxes[0][9] == 13);
+	assert(!ifc_stop(groups));
+	verify_stop(false);
+	puts("PASS persistent TCP relearn, new qualification, baseline and uninterrupted peer");
+}
+
 static void scheduler(void)
 {
 	static const u32 delays[] = { 5000, 10000, 20000, 30000, 30000 };
 	begin();
 	pool.persistent = true;
 	pool.until = jiffies + 60 * HZ;
-	pool.previous = pool.eligible = pool.measured = 2;
+	pool.previous = pool.eligible = 2;
+	pool.measured_mask = BIT(0) | BIT(1);
 	candidate_result = -ENOSPC;
 	for (u32 index = 0; index < ARRAY_SIZE(delays); index++) {
 		groups->work.pending = 0;
 		ifc_schedule(groups);
 		verify_stop(false);
 		assert(pool.persistent && pool.mask == 3 && groups->arming);
-		assert(!pool.previous && !pool.eligible && !pool.waiting && !pool.measured);
+		assert(!pool.previous && !pool.eligible && !pool.waiting && !pool.measured_mask);
 		assert(!groups->failures && !groups->rejected && pool.overflow == index + 1);
 		assert(pool.retry_ms == delays[index] && groups->work.pending == delays[index]);
 		jiffies += groups->work.pending;
@@ -328,8 +482,11 @@ static void scheduler(void)
 
 int main(void)
 {
+	status_revocation();
 	ownership();
 	mixed_leases();
+	tcp_relearn(0);
+	tcp_relearn(1);
 	scheduler();
 	/* 64 action checks, 2 saves, then 2 installs with readback. */
 	const int setup = 64 + 2 * 21, install = 12 + 21;

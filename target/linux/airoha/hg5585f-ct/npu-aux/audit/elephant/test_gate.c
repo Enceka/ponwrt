@@ -36,6 +36,24 @@ int main(void)
 	assert(ifc_owner(&b, &other, 18) == 1);
 	other.direction = 0;
 	assert(ifc_owner(&b, &other, 18) == -1);
+	b.epoch = 5;
+	b.seq = b.ack = 8;
+	assert(ifc_sample_current(&b, 8, 5, 3));
+	for (b.seq = 9; b.seq <= 10; b.seq++) {
+		assert(ifc_sample_current(&b, 8, 5, 1));
+		assert(!ifc_sample_current(&b, 8, 5, 3));
+		assert(!ifc_sample_current(&b, 8, 6, 1));
+		assert(!ifc_sample_current(&b, 6, 5, 1));
+	}
+	assert(!ifc_sample_current(&b, 8, 5, 1));
+	b.ack = 0xfffffffeU;
+	b.seq = 1;
+	assert(ifc_sample_current(&b, b.ack, 5, 1));
+	b.seq = 2;
+	assert(ifc_sample_current(&b, b.ack, 5, 1));
+	b.ack = 0;
+	assert(!ifc_sample_current(&b, 0xfffffffeU, 5, 1));
+	assert(!ifc_sample_current(&b, 0, 5, 1));
 #define VALID() ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 1, 1)
 	assert(VALID());
 	b.gen_hi = 0;
@@ -85,8 +103,8 @@ int main(void)
 	st.active_gen = cfg.gen;
 	st.game_active = 0;
 	cfg.dl_kbps = 20000;
-#define DRAIN(ib1, pse, ch, qid, m) ifc_drain_rate(&cfg, ib1, pse, ch, qid, m, 15000)
-	assert(DRAIN(0x20000000, 9, 0, 1, 127) == 15000);
+#define DRAIN(ib1, pse, ch, qid, m) ifc_tcp_retained(&cfg, ib1, pse, ch, qid, m, 15000, 0)
+	assert(DRAIN(0x20000000, 9, 0, 1, 127) == 2);
 	assert(!DRAIN(0x20000000, 9, 0, 3, 127));
 	assert(!DRAIN(0x20000000, 9, 0, 1, 64));
 	assert(!DRAIN(0x20000000, 9, 1, 1, 127));
@@ -95,11 +113,44 @@ int main(void)
 	assert(ifc_pressure(2, &cfg, &st, DRAIN(0x20000000, 9, 0, 1, 127)));
 	assert(!ifc_pressure(2, &cfg, &st, DRAIN(0x20000000, 9, 0, 3, 127)));
 	assert(!ifc_pressure(2, &cfg, &st, DRAIN(0x60000000, 9, 0, 1, 127)));
-	assert(ifc_pressure(2, &cfg, &st, 15000));
-	assert(!ifc_pressure(2, &cfg, &st, 14999));
-	assert(!ifc_pressure(1, &cfg, &st, 15000));
+	assert(!ifc_tcp_retained(&cfg, 0x20000000, 9, 0, 1, 127, 14999, 0));
+	assert(!ifc_pressure(1, &cfg, &st, 2));
+	struct ifc_load_history history = {0};
+	st.wan_tx_kbps = 17995;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	st.wan_tx_kbps = 14456;
+	for (uint32_t dip = 1; dip <= 3; dip++) {
+		uint32_t recent = ifc_sample_load(&history, &cfg, &st, 100);
+		uint32_t retained = ifc_tcp_retained(&cfg, 0x20000000, 1, 2, 1, 127, 0, recent);
+		assert(!ifc_pressure(1, &cfg, &st, 0));
+		assert(ifc_pressure(1, &cfg, &st, retained) == (dip < 3));
+		assert(!ifc_pressure(2, &cfg, &st, retained));
+		assert(!ifc_tcp_retained(&cfg, 0x20000000, 9, 0, 1, 127, 0, recent));
+		assert(!ifc_tcp_retained(&cfg, 0x20000000, 1, 2, 3, 127, 0, recent));
+		assert(!ifc_tcp_retained(&cfg, 0x20000000, 1, 2, 1, 66, 0, recent));
+		assert(!ifc_tcp_retained(&cfg, 0x60000000, 1, 2, 1, 127, 0, recent));
+	}
+	st.wan_rx_kbps = 15000;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	st.wan_rx_kbps = 0;
+	uint32_t recent = ifc_sample_load(&history, &cfg, &st, 100);
+	assert(ifc_tcp_retained(&cfg, 0x20000000, 9, 0, 1, 127, 0, recent) == 2);
+	assert(!ifc_tcp_retained(&cfg, 0x20000000, 1, 2, 1, 127, 0, recent));
+	st.game_active = 1;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	st.game_active = 0;
+	st.wan_tx_kbps = st.wan_rx_kbps = 15000;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	assert(ifc_sample_load(&history, &cfg, &st, 100) == 3);
+	assert(!ifc_sample_load(&history, &cfg, &st, 300));
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	cfg.gen++;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	st.active_gen = cfg.gen;
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
 	st.meter_pending = 1;
-	assert(!ifc_pressure(2, &cfg, &st, 15000));
+	assert(!ifc_sample_load(&history, &cfg, &st, 100));
+	assert(!ifc_pressure(2, &cfg, &st, 2));
 	cfg.wan_bank = 1;
 	assert(!SHAPED(1, 2) && !SHAPED(9, 0));
 	cfg.wan_bank = 0;

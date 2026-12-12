@@ -2553,7 +2553,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	activity->magic = NPU_UDP_ACTIVITY_MAGIC;
 	volatile struct npu_ifc_map *map = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC_MAP);
 	uint32_t map_seq = 0, map_gen = 0, map_ms = 0, map_word = 0;
-	uint32_t map_drain = 0;
+	struct ifc_load_history ifc_load = {0};
+	uint32_t recent_load = 0, map_retained = 0;
 	int publish = 0;
 	map->magic = map->seq = 0;
 	volatile struct npu_ifc_observer *boxes[NPU_IFC_GROUPS];
@@ -2618,6 +2619,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			was_sqm_en = 0U;
 			acc_game_flows = 0U;
 			hold_windows = 0U;
+			ifc_load.latest = ifc_load.previous = recent_load = 0;
 			cur_mode = NPU_SQM_MODE_IDLE;
 			for (uint32_t cls = 0; cls < NPU_SQM_CLASS_COUNT; cls++)
 				acc_class_flows[cls] = 0U;
@@ -2645,7 +2647,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (!cursor) {
 			publish = !map_seq || ts_ms - map_ms >= 100U;
 			map_gen = sqm_cfg->gen;
-			map_drain = 0;
+			map_retained = 0;
 			poll_games = sqm_en && (!last_game_poll || ts_ms - last_game_poll >= 100U);
 			if (poll_games) {
 				last_game_poll = ts_ms;
@@ -2731,20 +2733,19 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						} else if (g >= 0) {
 							ifc = boxes[g];
 							/* The exact lease supersedes age only for its own slot. */
-							uint32_t seq = ifc->seq;
-							uint32_t drain = ifc_drain_rate(sqm_cfg, ib1, pse_port,
+							uint32_t qid = (data & AIROHA_FOE_QID_MASK) >> AIROHA_FOE_QID_SHIFT;
+							uint32_t retained = ifc_tcp_retained(sqm_cfg, ib1, pse_port,
 								(data & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT,
-								(data & AIROHA_FOE_QID_MASK) >> AIROHA_FOE_QID_SHIFT,
+								qid,
 								(data & AIROHA_FOE_SHAPER_MASK) >> AIROHA_FOE_SHAPER_SHIFT,
-								lan_gen == sqm_cfg->gen ? lan_tx_kbps : 0U);
-							if (seq && !(seq & 1U) && seq == seen_ifc[g] && seq == ifc->ack &&
-							    ifc->decision == BULK && ts_ms - last_ifc[g] <= 1250U &&
+								lan_gen == sqm_cfg->gen ? lan_tx_kbps : 0U, recent_load);
+							if (ifc->decision == BULK && ts_ms - last_ifc[g] <= 1250U &&
 							    ifc->policy_gen == sqm_cfg->gen &&
 							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, pse_port, wan_pse) &&
-							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, drain) && ifc->seq == seq) {
-								if (drain)
-									map_drain = drain;
-								exact_seq = seq;
+							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, retained) &&
+							    ifc_sample_current(ifc, seen_ifc[g], meters[g].generation, qid)) {
+								map_retained |= retained;
+								exact_seq = seen_ifc[g];
 								cls = NPU_SQM_CLASS_BULK;
 								demoted = matched = 1;
 							}
@@ -2865,8 +2866,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 				map->seq = 0;
 				mem_fence();
 				map->gen = map_gen == sqm_cfg->gen && sqm_en && !demote_en ? map_gen : 0;
-				map->pressure = NPU_IFC_MAP_TCP | ifc_pressure(1, sqm_cfg, sqm_stats, 0) |
-					(ifc_pressure(2, sqm_cfg, sqm_stats, map_drain) << 1);
+				map->pressure = NPU_IFC_MAP_TCP | ifc_pressure(1, sqm_cfg, sqm_stats, map_retained) |
+					(ifc_pressure(2, sqm_cfg, sqm_stats, map_retained) << 1);
 				map->magic = NPU_IFC_MAP_MAGIC;
 				mem_fence();
 				if (!++map_seq)
@@ -3018,6 +3019,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			for (uint32_t b = 0; b < sizeof(cfg_copy); b++)
 				((uint8_t *)&cfg_copy)[b] = ((const volatile uint8_t *)sqm_cfg)[b];
 
+			recent_load = ifc_sample_load(&ifc_load, &cfg_copy, sqm_stats, dt_ms);
 			uint32_t tgt_dl_bulk = 0U, tgt_dl_bt = 0U, tgt_ul_bulk = 0U, tgt_ul_bt = 0U;
 			uint32_t next_mode = NPU_SQM_MODE_IDLE, reason = NPU_SQM_REASON_NONE;
 			if (cfg_copy.gen != sqm_stats->active_gen)

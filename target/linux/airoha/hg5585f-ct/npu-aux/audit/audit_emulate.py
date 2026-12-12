@@ -35,13 +35,31 @@ def build_rfc_quic_packet():
     return b'\0' * 12 + b'\x08\x00' + ip + udp
 
 
-def emulate_core4(binary_path):
+def core4_machine(binary_path):
     machine = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     for address, size in [(0x84400000, 0x40000), (0x44400000, 0x320000),
                           (0x1fb50000, 0x10000), (0x5a300000, 0x280000)]:
         machine.mem_map(address, size)
     blob = Path(binary_path).read_bytes()
     machine.mem_write(0x84420000, blob)
+    machine.mem_write(0x1fb50e20, struct.pack('<I', 0x9a440000))
+    machine.mem_write(0x44520000, struct.pack('<II', NPU_AUDIT_MAGIC, NPU_AUDIT_ABI_VERSION))
+    machine.reg_write(UC_RISCV_REG_SP, 0x84410000)
+    machine.reg_write(UC_RISCV_REG_A0, 4)
+    machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
+    return machine, blob
+
+
+def run_core4(machine, blob, cycle):
+    for offset in range(0, len(blob) - 3, 2):
+        if struct.unpack_from('<I', blob, offset)[0] & 0xfffff07f == 0xb0002073:
+            address = 0x84420000 + offset
+            machine.hook_add(UC_HOOK_CODE, cycle, begin=address, end=address)
+    machine.emu_start(0x84420000, 0x84400000, count=50000000)
+
+
+def emulate_core4(binary_path):
+    machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats = base + 0xc6000, base + 0xc7000
     table = 0x5a440000
@@ -52,9 +70,6 @@ def emulate_core4(binary_path):
     def read(address):
         return struct.unpack('<I', machine.mem_read(address, 4))[0]
 
-    write(0x1fb50e20, 0x9a440000)
-    write(base, NPU_AUDIT_MAGIC)
-    write(base + 4, NPU_AUDIT_ABI_VERSION)
     write(config + 16, 7)
     write(config + 20, 1)
     write(config + 24, 100000)
@@ -66,11 +81,49 @@ def emulate_core4(binary_path):
         write(entry + 4, 0x0a0a0a0a)
         write(entry + 8, 0x01010101 + min(index, 32))
         write(entry + 12, ((45000 + index) << 16) | 53)
-    src, dst = [0x20010db8, 0, 0, 1], [0x20010db8, 0, 0, 2]
-    for index, (left, right, sport, dport) in enumerate([(src, dst, 50000, 443), (dst, src, 443, 50000)]):
-        entry = table + (40 + index) * 80
-        write(entry + 44, (2 if index == 0 else 9) << 5)
-        machine.mem_write(entry, struct.pack('<10I', (2 << 28) | (5 << 25), *left, *right, sport << 16 | dport))
+    src, dst = (0x20010db8, 0, 0, 1), (0x20010db8, 0, 0, 2)
+    v6_cases = []
+    v6_policies = {}
+
+    def v6_slot(left, right, sport, dport, proto):
+        key = proto ^ sport ^ dport
+        for source, destination in zip(left, right):
+            key = ((key ^ source ^ destination) * 2654435761) & 0xffffffff
+        return (key ^ (key >> 16)) & 511
+
+    def add_v6(label, flow, pse, queue):
+        left, right, sport, dport, proto = flow
+        entry = table + (40 + len(v6_cases)) * 80
+        binding = (2 << 28) | (5 << 25) | (int(proto == 17) << 30)
+        channel = 8 if pse == 3 else 0
+        machine.mem_write(entry, struct.pack('<12I', binding, *left, *right,
+                          sport << 16 | dport, channel << 11, pse << 5))
+        v6_cases.append((label, entry, pse, queue, channel))
+
+    for name, proto, port in (('TCP', 6, 50000), ('UDP', 17, 50001)):
+        forward = (src, dst, port, 443, proto)
+        reverse = (dst, src, 443, port, proto)
+        slot = v6_slot(*forward)
+        assert slot not in v6_policies and v6_slot(*reverse) == slot
+        v6_policies[slot] = struct.pack('<8IHHBBHII', *src, *dst, port, 443, proto, 7, 1, 0, 2)
+        add_v6(name + ' forward', forward, 2, 7)
+        add_v6(name + ' reverse', reverse, 9, 7)
+        add_v6(name + ' WED reverse', reverse, 3, 0)
+        for index, field in enumerate(('source', 'destination')):
+            for word in range(4):
+                changed = list(reverse)
+                address = list(changed[index])
+                address[word] ^= 1 << 25
+                changed[index] = tuple(address)
+                assert v6_slot(*changed) == slot
+                add_v6(f'{name} reverse {field}[{word}]', changed, 9, 3)
+        mask = next(delta for delta in range(1, 65536)
+                    if v6_slot(dst, src, 443 ^ delta, port, proto) == slot)
+        for index, field in ((2, 'sport'), (3, 'dport')):
+            changed = list(reverse)
+            changed[index] ^= mask
+            assert v6_slot(*changed) == slot
+            add_v6(f'{name} reverse {field}', changed, 9, 3)
 
     def complete_meter(_machine, _access, address, _size, _value, _data):
         write(address, read(address) | 0x40000000)
@@ -177,15 +230,21 @@ def emulate_core4(binary_path):
                 binding = 0x21000000 if index == 33 else 0x61000000
                 machine.mem_write(entry, struct.pack('<5I', binding, 0x01010101, 0x02020202,
                                   (45001 << 16) | port, pse << 5))
-            key = 6 ^ 50000 ^ 443
-            for left, right in zip(src, dst):
-                key = ((key ^ left ^ right) * 2654435761) & 0xffffffff
-            slot = (key ^ (key >> 16)) & 511
-            machine.mem_write(base + 0x59000 + 48 * slot,
-                              struct.pack('<8IHHBBHII', *src, *dst, 50000, 443, 6, 7, 1, 0, 2))
+            for slot, record in v6_policies.items():
+                machine.mem_write(base + 0x59000 + 48 * slot, record)
+            for label, entry, pse, queue, channel in v6_cases:
+                data = read(entry + 40)
+                assert (data >> 8) & 7 == (0 if pse == 3 else 3), label
+                if queue == 3:
+                    write(entry + 40, data | (7 << 8))
         if read(base + 48) == 2:
             assert step == 14
-            assert read(stats + 12) == 2 and read(stats + 27 * 4) == 2
+            for label, entry, pse, queue, channel in v6_cases:
+                data = read(entry + 40)
+                actual = ((data >> 8) & 7, (data >> 11) & 31, (data >> 16) & 255)
+                assert actual == (queue, channel, 127), (label, actual, queue, channel)
+                assert read(entry + 44) == pse << 5, label
+            assert read(stats + 12) == 6 and read(stats + 27 * 4) == 6
             assert read(base + OFF_CLIENTS + 16) == 0
             assert read(base + OFF_RINGS + 16) == 1
         if read(base + 48) == 3:
@@ -196,17 +255,100 @@ def emulate_core4(binary_path):
             assert not any(machine.mem_read(bitmap + 24, 509 * 4))
             machine.emu_stop()
 
-    for offset in range(0, len(blob) - 3, 2):
-        if struct.unpack_from('<I', blob, offset)[0] & 0xfffff07f == 0xb0002073:
-            address = 0x84420000 + offset
-            machine.hook_add(UC_HOOK_CODE, cycle, begin=address, end=address)
-    machine.reg_write(UC_RISCV_REG_SP, 0x84410000)
-    machine.reg_write(UC_RISCV_REG_A0, 4)
-    machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
-    machine.emu_start(0x84420000, 0x84400000, count=30000000)
+    run_core4(machine, blob, cycle)
     assert seeded and activity_step == 11 and read(base + 48) == 3, ticks
+    print(f'Unicorn Core 4 PASS: {len(v6_cases)} IPv6 TCP/UDP cases, bidirectional Q7, WED Q0 and same-slot address/port isolation')
     print('Unicorn Core 4 PASS: unbound UDP game hold, stale generation, age, retirement and Q3 exclusion')
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
+
+
+def emulate_ifc_refresh(binary_path):
+    machine, blob = core4_machine(binary_path)
+    base = 0x44520000
+    config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
+    slot = 4096
+    entry, ctrl = 0x5a300000 + 80 * slot, 0x1fb50f1c
+    source, destination, ports = 0x0a0a1402, 0x0a0a1401, 47776 << 16 | 47863
+    elapsed = visits = 0
+    queues = []
+
+    def write(address, *values):
+        machine.mem_write(address, struct.pack(f'<{len(values)}I', *values))
+
+    def read(address):
+        return struct.unpack('<I', machine.mem_read(address, 4))[0]
+
+    def publish(sample):
+        machine.mem_write(box, struct.pack('<4IQQ', 2 * sample + 2, 0x49464354, 9,
+                          sample * 500, sample * 1158000, sample * 1000))
+
+    def complete_meter(_machine, _access, address, _size, _value, _data):
+        write(address, read(address) | 0x40000000)
+
+    def complete_sram(_machine, _access, address, _size, _value, _data):
+        command = read(address)
+        assert command >> 8 == slot, hex(command)
+        if command & 2:
+            queues.append((read(ctrl + 4 + 40) >> 8) & 7)
+        else:
+            machine.mem_write(ctrl + 4, bytes(machine.mem_read(entry, 80)))
+        write(address, command | 0x80000000)
+
+    def cycle(_machine, address, _size, _data):
+        nonlocal elapsed
+        elapsed += 1
+        register = (read(address) >> 7) & 31
+        machine.reg_write(UC_RISCV_REG_X0 + register, (elapsed * 800000) & 0xffffffff)
+        machine.reg_write(UC_RISCV_REG_PC, address + 4)
+        write(0x1fb5065c, elapsed * 2250)
+        if elapsed in (110, 120, 130, 140):
+            publish((elapsed - 110) // 10)
+
+    def scan(_machine, _access, _address, _size, _value, _data):
+        nonlocal visits
+        if elapsed < 140:
+            return
+        visits += 1
+        assert read(stats + 60) >= 15000 and read(stats + 4) == 7
+        if visits == 1:
+            assert read(box + 76) == 2
+        elif visits == 2:
+            assert queues == [1]
+            write(box, 9)
+        elif visits == 3:
+            assert queues == [1], ('in-progress publication changed Q1', queues)
+            publish(4)
+        elif visits == 4:
+            assert queues == [1], ('unobserved publication changed Q1', queues)
+            assert read(box + 68) == 10
+            write(box, 11)
+            write(box + 32, 0)
+        elif visits == 5:
+            assert queues == [1, 3], ('revoked permit kept Q1', queues)
+            write(box + 32, 2)
+            publish(5)
+        elif visits == 6:
+            assert queues == [1, 3], ('unobserved sample promoted Q3', queues)
+        elif visits == 7:
+            assert queues == [1, 3, 1]
+            write(box, 13)
+        elif visits == 18:
+            assert queues == [1, 3, 1, 3] and read(box + 68) == 0, queues
+            machine.emu_stop()
+
+    write(config + 16, 7, 1, 100000, 20000)
+    write(config + 64, 1)
+    write(config + 108, 1)
+    write(entry, 0x21000000, source, destination, ports, 9 << 5)
+    write(entry + 40, 0x7f0300)
+    write(box + 32, 2, slot, source, destination, ports, 7, 0, 7)
+    for port in (0x1fb54074, 0x1fb56074):
+        machine.hook_add(UC_HOOK_MEM_READ, complete_meter, begin=port, end=port + 3)
+    machine.hook_add(UC_HOOK_MEM_READ, complete_sram, begin=ctrl, end=ctrl + 3)
+    machine.hook_add(UC_HOOK_MEM_READ, scan, begin=entry, end=entry + 3)
+    run_core4(machine, blob, cycle)
+    assert visits == 18, (elapsed, visits, queues)
+    print('Unicorn Core 4 PASS: IFC publication during a scan, revocation and timeout')
 
 
 def emulate_core5(binary_path, quic=False, upgrade=False):
@@ -448,6 +590,7 @@ if __name__ == '__main__':
     ap.add_argument('binary', type=Path)
     binary = ap.parse_args().binary
     emulate_core4(binary)
+    emulate_ifc_refresh(binary)
     emulate_core5(binary)
     emulate_core5(binary, quic=True)
     emulate_core5(binary, upgrade=True)

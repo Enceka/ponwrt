@@ -53,6 +53,125 @@ class IfcChecks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'duplicate binding'):
             split_pairs(tcp + tcp, 47839, 47731, 60001, 60001)
 
+    def test_mixed_pressure_dips(self):
+        from test_ifc_mixed import run, tcp_target
+        self.assertEqual(tcp_target(False, 1, 2), 1800)
+        self.assertEqual(tcp_target(True, 1.999, 2), 10000)
+        self.assertEqual(tcp_target(True, 2, 2), 15400)
+        with self.assertRaisesRegex(RuntimeError, 'at least 10 seconds'):
+            run('up', 47782, 9, pressure_dips=True)
+
+    def test_mixed_more_acks(self):
+        import socket
+        from unittest.mock import Mock
+        from test_ifc_mixed import endpoints
+        for direction in ('up', 'down'):
+            for enabled in (False, True):
+                client, peer = Mock(), Mock()
+                client.getsockopt.return_value = peer.getsockopt.return_value = 1
+                sender, receiver = endpoints(direction, client, peer, enabled)
+                self.assertIs(receiver, peer if direction == 'up' else client)
+                sender.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if enabled:
+                    receiver.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, 0x103, 1)
+                    receiver.getsockopt.return_value = 0
+                    with self.assertRaisesRegex(RuntimeError, 'TCP_SENDMOREACKS'):
+                        endpoints(direction, client, peer, enabled)
+                else:
+                    receiver.setsockopt.assert_not_called()
+                    receiver.getsockopt.assert_not_called()
+
+    def test_mixed_send_gaps(self):
+        from unittest.mock import Mock, call, patch
+        from test_ifc_mixed import SendGaps
+        sender, gaps = Mock(), SendGaps()
+        with patch('test_ifc_mixed.time.monotonic', side_effect=[
+                1, 1.001, 1.0063, 1.0064, 1.026, 1.0264, 1.027, 1.0414, 1.0454]):
+            for offset in (0, 1200, 2400, 3600):
+                gaps.send(sender, offset)
+            report = gaps.snapshot(4800, False)
+        self.assertEqual(sender.sendall.call_args_list,
+                         [call(offset.to_bytes(4, 'big') + bytes(1196)) for offset in range(0, 4800, 1200)])
+        self.assertEqual(report, dict(threshold_ms=10, count=2, peak_ms=20, recent=[
+            dict(age_ms=19, gap_ms=20, sendall_ms=.4, offset=2400),
+            dict(age_ms=4, gap_ms=15, sendall_ms=14.4, offset=3600)]))
+
+    def test_mixed_open_gap_and_drain(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_mixed import SendGaps
+        sender, gaps = Mock(), SendGaps()
+        with patch('test_ifc_mixed.time.monotonic', side_effect=[0, .001, .021, .022, .034, .041, .3]):
+            gaps.send(sender, 0)
+            self.assertEqual(gaps.snapshot(1200, False)['ongoing'], dict(offset=1200, gap_ms=20, sendall_ms=0))
+            sender.sendall.side_effect = lambda payload: self.assertEqual(
+                gaps.snapshot(1200, False)['ongoing'], dict(offset=1200, gap_ms=33, sendall_ms=12))
+            gaps.send(sender, 1200)
+            report = gaps.snapshot(2400, True)
+        self.assertNotIn('ongoing', report)
+        self.assertEqual(report['count'], 1)
+
+    def test_mixed_recent_gaps_at_retransmit(self):
+        from unittest.mock import Mock, patch
+        from test_ifc_mixed import SendGaps, tcp_sampler
+        sender, gaps = Mock(), SendGaps()
+        state = dict(tx=dict(retransmit_packets=1), rx=dict(rx_bytes=13200, out_of_order_bytes=0))
+        with patch('test_ifc_mixed.time.monotonic') as clock, patch('test_ifc_mixed.tcp_state', return_value=state):
+            for index in range(11):
+                clock.return_value = 0 if not index else .1 + index * .02
+                gaps.send(sender, index * 1200)
+            sample = tcp_sampler(sender, None, [13200], [13200], False, gaps)
+            report = sample()['first_retransmit']['send_gaps']
+            clock.return_value = .5
+            gaps.send(sender, 13200)
+            self.assertNotIn('first_retransmit', sample())
+            self.assertEqual(sample(final=True)['send_gaps']['count'], 11)
+        self.assertEqual((report['count'], report['peak_ms']), (10, 120))
+        self.assertEqual([event['offset'] for event in report['recent']], list(range(3600, 13200, 1200)))
+
+    def test_mixed_first_retransmit(self):
+        from unittest.mock import patch
+        from test_ifc_mixed import SendGaps, tcp_sampler
+        gaps = SendGaps()
+        state = dict(tx=dict(retransmit_packets=2, retransmit_bytes=2400),
+                     rx=dict(rx_bytes=156627600, out_of_order_bytes=0), rto=200, peer_rx_window=65535)
+        clean = dict(state, tx=dict(retransmit_packets=0))
+        with patch('test_ifc_mixed.tcp_state', side_effect=[clean, clean, state, state, state, state]):
+            control = tcp_sampler(None, None, [156625200], [156625200], False, gaps)(final=True)
+            self.assertEqual(control['send_gaps']['count'], 0)
+            self.assertNotIn('first_retransmit', control)
+            sample = tcp_sampler(None, None, [156625200], [156625200], True, gaps)
+            self.assertEqual(sample(), dict(retransmits=0, reordered=0))
+            first = sample()['first_retransmit']
+            self.assertEqual(first, dict(state, submitted=156625200, delivered=156625200,
+                                         more_acks=True, rx_extra_bytes=2400,
+                                         send_gaps=dict(threshold_ms=10, count=0, peak_ms=0, recent=[])))
+            self.assertEqual(sample(), dict(retransmits=2, reordered=0))
+            self.assertNotIn('first_retransmit', sample(final=True))
+            late = tcp_sampler(None, None, [156625200], [156625200], False, gaps)(final=True)
+            self.assertEqual(late['rx_extra_bytes'], 2400)
+            self.assertFalse(late['first_retransmit']['more_acks'])
+            self.assertEqual(late['first_retransmit']['send_gaps'], first['send_gaps'])
+
+    def test_mixed_reverse_initial_queue(self):
+        from test_ifc_mixed import reverse_ready
+        initial = dict(tcp=copy.deepcopy(self.before['rows']), udp=copy.deepcopy(self.before['rows']))
+        for reverse in ('up', 'down'):
+            pairs = copy.deepcopy(initial)
+            self.assertTrue(reverse_ready(pairs, reverse, None))
+            self.assertTrue(reverse_ready(pairs, reverse, initial))
+            pairs['udp'][reverse]['qid'] = 0
+            self.assertFalse(reverse_ready(pairs, reverse, None))
+            with self.assertRaisesRegex(RuntimeError, 'reverse path'):
+                reverse_ready(pairs, reverse, initial)
+            for changes in (dict(qid=1), dict(qid=7), dict(qid=0, meter=66)):
+                pairs['udp'][reverse].update(changes)
+                with self.assertRaisesRegex(RuntimeError, 'reverse path'):
+                    reverse_ready(pairs, reverse, None)
+            pairs = copy.deepcopy(initial)
+            pairs['tcp'][reverse]['gen'] += 1
+            with self.assertRaisesRegex(RuntimeError, 'reverse binding'):
+                reverse_ready(pairs, reverse, initial)
+
     def test_fresh_udp_offload(self):
         from unittest.mock import patch
         from test_flow_unbind import observe, PORT
@@ -67,6 +186,28 @@ class IfcChecks(unittest.TestCase):
                                        (entry.replace('udp 17', 'tcp 6'), rows, (0, 2))):
             with patch('test_flow_unbind.snapshot', return_value=[record] + legs), patch('builtins.print'):
                 self.assertEqual(observe('fresh0', [47839], {0: 60001}), expected)
+
+    def test_tcp_hold_during_probe_rotation(self):
+        from test_ifc_mixed import check_tcp_hold
+        pairs = dict(tcp=copy.deepcopy(self.before['rows']), udp=copy.deepcopy(self.before['rows']))
+        pairs['tcp']['up']['qid'] = 1
+        pairs['udp']['up']['slot'] = '111'
+        stable = copy.deepcopy(pairs)
+        pairs['udp']['up']['slot'] = '222'
+        for suffix in ('', '2'):
+            row = dict(active=1, groups=2, direction=0, overflow=0, tcp=1, peertcp=1, bounded=1)
+            fields = dict(slot=0xabc, migrated=1, seq=42, ack=42, qid=1, decision=2, kbps=14524)
+            row.update({key + suffix: value for key, value in fields.items()})
+            self.assertEqual(check_tcp_hold(row, pairs, stable, 'up', suffix), 42)
+            pending = dict(row, **{'ack' + suffix: 40})
+            self.assertIsNone(check_tcp_hold(pending, pairs, stable, 'up', suffix))
+            for name in ('slot', 'migrated', 'qid', 'decision', 'kbps'):
+                with self.assertRaises(RuntimeError):
+                    check_tcp_hold(dict(row, **{name + suffix: 0}), pairs, stable, 'up', suffix)
+            changed = copy.deepcopy(pairs)
+            changed['tcp']['up']['gen'] += 1
+            with self.assertRaises(RuntimeError):
+                check_tcp_hold(row, changed, stable, 'up', suffix)
 
     def test_unbound_udp_game(self):
         from test_sqm_datagrams import unbound_game
@@ -357,6 +498,31 @@ class LoadChecks(unittest.TestCase):
 
 
 class TcpOverloadChecks(unittest.TestCase):
+    def test_pre_switch_window(self):
+        from test_ifc_tcp import before_demotion, run
+        previous = dict(samples=3, kbps=10000, decision=1)
+        current = dict(previous, samples=4)
+        self.assertTrue(before_demotion(previous, current))
+        for other in (None, current, dict(previous, samples=2), dict(previous, decision=2),
+                      dict(previous, kbps=9999)):
+            self.assertFalse(before_demotion(other, current))
+        with self.assertRaisesRegex(RuntimeError, 'pressure test'):
+            run('down', 47771, policy='override', target_kbps=24000, pre_switch_kbps=15000)
+        with self.assertRaisesRegex(RuntimeError, 'pressure test'):
+            run('down', 47771, policy='pressure', target_kbps=17000, pre_switch_kbps=15000)
+
+    def test_switch_during_poll(self):
+        from test_ifc_tcp import switch_confirmed
+        row = dict(samples=4, kbps=14740, decision=1, wan_rx_kbps=16970, dl_kbps=20000)
+        bulk = (1, 127)
+        self.assertFalse(switch_confirmed(4, row, bulk, 'down'))
+        current = dict(row, samples=5, decision=2)
+        self.assertFalse(switch_confirmed(4, current, (3, 127), 'down'))
+        self.assertTrue(switch_confirmed(4, current, bulk, 'down'))
+        for invalid in (dict(current, samples=6), dict(current, decision=1), dict(current, wan_rx_kbps=14999)):
+            with self.assertRaisesRegex(RuntimeError, 'missed loaded'):
+                switch_confirmed(4, invalid, bulk, 'down')
+
     def test_pacing_yields_for_short_records(self):
         from unittest.mock import Mock, patch
         from test_ifc_tcp import pace_stream

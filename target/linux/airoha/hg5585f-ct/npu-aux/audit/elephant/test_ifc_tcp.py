@@ -234,7 +234,23 @@ def pace_stream(stop, deadline, interval):
     return deadline
 
 
-def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps, confirm=None):
+def before_demotion(previous, current):
+    return (previous is not None and current['samples'] == previous['samples'] + 1
+            and previous['decision'] == current['decision'] == 1
+            and min(previous['kbps'], current['kbps']) >= 10000)
+
+
+def switch_confirmed(start, row, queue, direction):
+    from test_ifc_auto import high, pressure
+    if row['samples'] == start or queue != (1, 127):
+        return False
+    check(row['samples'] == start + 1 and high(row) and pressure(row, direction),
+          'missed loaded Q3 to Q1 transition')
+    return True
+
+
+def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps,
+                    confirm=None, pre_switch_kbps=None):
     from test_ifc_auto import high, low, pressure, validate_lease
     from test_ifc_policy import GAME, http_pair, match, observe
 
@@ -257,6 +273,8 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
 
     submitted = [0]
     done = threading.Event()
+    warmup_kbps = min(17000, target_kbps)
+    switch_start = None
 
     def transmit():
         first = None
@@ -272,7 +290,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                     elif point[0] - first[0] >= 2.8:
                         fast.clear()
                         burst.set_result((first, point))
-                rate = target_kbps if overload.is_set() else min(17000, target_kbps)
+                rate = target_kbps if overload.is_set() else warmup_kbps
                 rate = rate if fast.is_set() else 2500
                 if probe:
                     rate = probe.rates[phase]
@@ -304,6 +322,9 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
             next_check = time.monotonic()
             while time.monotonic() < deadline:
                 time.sleep(.025)
+                if loaded:
+                    pending_before = submitted[0] - delivered[0]
+                    reordered_before = socket_counts(receiver)['out_of_order_bytes'] - initial[1]['out_of_order_bytes']
                 row = sample(phase)
                 if phase == 'saturate' and not burst.done():
                     first_loaded = first_loaded or row
@@ -313,6 +334,7 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                     if first_reorder is None and state['rx']['out_of_order_bytes'] > initial[1]['out_of_order_bytes']:
                         first_reorder = row['seconds']
                     print(json.dumps(dict(offset=delivered[0], submitted=submitted[0],
+                                          pending_before=pending_before, reordered_before=reordered_before,
                                           first_reorder_s=first_reorder, **state)), flush=True)
                 if baseline is not None:
                     tx_delta, drops = queue_delta(baseline, row, target[0])
@@ -343,6 +365,16 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                     check(500 <= dt <= 1250 and db >= 78 * dp >= 0 and
                           row['kbps'] == max(0, db - 158 * dp) * 8 // dt,
                           'TCP lower bound inconsistent with hardware')
+                if pre_switch_kbps and phase == 'high':
+                    if switch_start is None and before_demotion(prev, row):
+                        check(queue == normal and pressure(row, direction), 'expected loaded Q3 before demotion')
+                        switch_start = row['samples']
+                        warmup_kbps = pre_switch_kbps
+                        print(json.dumps(dict(pre_switch_kbps=warmup_kbps, start_sample=switch_start)), flush=True)
+                    elif (switch_start is not None and warmup_kbps == pre_switch_kbps
+                          and switch_confirmed(switch_start, row, queue, direction)):
+                        warmup_kbps = 17000
+                        print(json.dumps(dict(resume_kbps=warmup_kbps, end_sample=row['samples'])), flush=True)
                 prev = row
                 if probe:
                     next_phase = probe.step(phase, row, queue, pressure(row, direction))
@@ -357,6 +389,8 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                     if mode != 'pressure':
                         check(queue == normal, 'unexpected idle demotion')
                     if high(row) and queue == target and row['qid'] == target[0] and pressure(row, direction) == loaded:
+                        if pre_switch_kbps:
+                            check(switch_start is not None and warmup_kbps == 17000, 'missing pre-switch interval')
                         seen.add(row['seq'])
                         if len(seen) >= (5 if mode == 'override' or target_kbps > 20000 else 2):
                             if target_kbps > 20000:
@@ -427,7 +461,10 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
 
 
 def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None, target_kbps=15400,
-        send_kib=None, receive_kib=None):
+        send_kib=None, receive_kib=None, pre_switch_kbps=None):
+    check(pre_switch_kbps is None or
+          (policy == 'pressure' and target_kbps == 24000 and pre_switch_kbps in (15000, 16000)),
+          'pre-switch comparison requires the 24 Mbps pressure test')
     base = status()
     check(not policy or 'bounded' in base, 'need CT IFC3 kernel')
     cfg = remote('devmem 0x1fb50200 32')
@@ -532,6 +569,7 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             if policy:
                 for key in ('ul_kbps', 'dl_kbps', 'wan_tx_kbps', 'wan_rx_kbps', 'game_active',
                             'game_flows', 'mode_name', 'auto_demote_en', 'active_gen',
+                            'lmgr_free_q0', 'lmgr_free_q1', 'pse_p7_oq',
                             'class_rewrites', 'auto_demoted', 'queue_chan', 'queue_armed', 'queue_drop', 'queue_tx', 'wred'):
                     row[key] = st[key]
                 if target_kbps > 20000:
@@ -602,7 +640,8 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
 
             windows = []
             if policy:
-                exercise_policy(policy, direction, before, lease, sample, sender, receiver, chunk, target_kbps, confirm)
+                exercise_policy(policy, direction, before, lease, sample, sender, receiver, chunk, target_kbps,
+                                confirm, pre_switch_kbps)
             else:
                 def idle(phase, after):
                     last = None
@@ -742,6 +781,8 @@ if __name__ == '__main__':
     p.add_argument('--target-kbps', type=int, choices=(15400, 17000, 24000), default=15400)
     p.add_argument('--send-kib', type=int, choices=(256, 4096), help='override only the test sender buffer')
     p.add_argument('--receive-kib', type=int, choices=(256, 512, 1024), help='override only the test receiver buffer')
+    p.add_argument('--pre-switch-kbps', type=int, choices=(15000, 16000),
+                   help='ease the 17 Mbps sender for the last window before Q3 to Q1 in a 24 Mbps pressure test')
     args = p.parse_args()
     if args.policy == 'threshold' and (args.target_kbps != 15400 or args.no_options or args.chunk != 1200):
         p.error('threshold requires the default socket profile and uses its own rates')
@@ -750,4 +791,4 @@ if __name__ == '__main__':
     if (args.send_kib or args.receive_kib) and args.target_kbps != 24000:
         p.error('buffer comparison requires the overload profile')
     run(args.direction, args.server, args.rate, args.no_options, args.chunk, args.policy, args.target_kbps,
-        args.send_kib, args.receive_kib)
+        args.send_kib, args.receive_kib, args.pre_switch_kbps)

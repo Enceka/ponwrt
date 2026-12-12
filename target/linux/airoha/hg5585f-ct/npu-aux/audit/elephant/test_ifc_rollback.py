@@ -22,6 +22,9 @@ def run(source):
         (path / 'ifc_types.h').write_text(section('#define IFC_V3 ', '/* A slot change revokes'))
         (path / 'ifc_functions.h').write_text(''.join([
             section('enum ifc_op {', 'static u32 __iomem *ifc_box'),
+            function('static bool ifc_observe_only('),
+            function('static bool ifc_status_valid('),
+            function('static int ifc_status_show('),
             function('static void ifc_publish('),
             function('static int ifc_stop('),
             function('static int ifc_disable_group('),
