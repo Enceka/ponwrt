@@ -43,6 +43,21 @@ class IfcChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 neighbour_snapshot([47839], [dict(up=dict(leg, **fields))], {})
 
+    def test_fresh_udp_offload(self):
+        from unittest.mock import patch
+        from test_flow_unbind import observe, PORT
+        entry = (f'ipv4 2 udp 17 src={LAN} dst={WAN} sport=47839 dport={PORT} packets=32 '
+                 f'src={WAN} dst={NAT} sport={PORT} dport=60001 [HW_OFFLOAD]')
+        rows = [line.replace('47731', str(PORT)) + ' ib1=61000000' for line in self.lines]
+        tcp = [line.replace('61000000', '21000000') for line in rows]
+        for record, legs, expected in ((entry, rows + tcp, (1, 2)), (entry, tcp, (1, 0)),
+                                       (entry, rows[:1], (1, 1)),
+                                       (entry.replace('60001', '60002'), rows, (0, 2)),
+                                       (entry.replace('HW_OFFLOAD', 'OFFLOAD'), rows, (0, 2)),
+                                       (entry.replace('udp 17', 'tcp 6'), rows, (0, 2))):
+            with patch('test_flow_unbind.snapshot', return_value=[record] + legs), patch('builtins.print'):
+                self.assertEqual(observe('fresh0', [47839], {0: 60001}), expected)
+
     def test_policy(self):
         flow = dict(self.before, replies=50, matches=[[70, 2068, 1]])
         self.assertTrue(match(flow, 69, 2068, 1, 3))
