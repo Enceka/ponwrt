@@ -57,6 +57,23 @@ the run. On the CT board the low 15 bits of bound IB1 advanced once per
 second during traffic and froze at idle. Use those bits for last activity
 only. Verify Wi-Fi queue selection independently with per-TID counters.
 
+For an ECN comparison, keep the interface and address arguments above and
+use a fresh server port for each run. Replace the TOS and count options with
+one of the following sets.
+
+* `--client-tos 32 --tos 32 --cold-ecn --count 40` reserves a separate
+  client port for every request and skips warmup. Check for no matching
+  bound entries before and after the run. Use a multiple of four from 4 to
+  128. Omit both initial TOS options.
+* `--client-tos 32 --tos 32 --initial-tos 32 --ecn-cycle --count 300`
+  reuses a single tuple after warmup. Verify both bound slots and their
+  generations stay stable during measurement.
+
+Compare `uplink_pairs` and `downlink_pairs` independently. With ECN preserved,
+each direction reports only `32->32` through `35->35`, ten times each for
+fresh tuples and 75 times each for the warmed tuple. A `missing` value means
+the receive socket did not supply TOS metadata.
+
 The package ships no OAF or watchlist rules and installs an empty
 `/etc/airoha-npu-audit/` directory.
 
