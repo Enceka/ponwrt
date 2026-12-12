@@ -80,6 +80,18 @@ def main():
         assert not json.loads(run('snapshot', '--json'))['events']
         run('sqm-stop')
         assert qos.read_text().startswith('reset')
+        # Optional CT observer, including arming before the first sample.
+        control, observer = root / 'ppe/ifc_test', root / 'ppe/ifc_status'
+        for active, arming in [(0, 0), (0, 1), (1, 0)]:
+            observer.write_text(f'ready=1 active={active} isolated=0 arming={arming} migrated=0\n')
+            control.write_text('4\n')
+            run('sqm-stop')
+            assert control.read_text() == ('0\n' if active or arming else '4\n')
+        control.unlink()
+        qos.write_text('untouched\n')
+        run('sqm-stop', success=False)
+        assert qos.read_text() == 'untouched\n'
+        observer.unlink()
         (aux / 'status').write_text(live)
         (aux / 'shm').write_bytes(memory)
         qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")

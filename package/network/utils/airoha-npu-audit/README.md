@@ -18,6 +18,12 @@ collection pauses. Enabling audit again
 starts a new session. Port scan and fanout thresholds accept 5 through 32
 distinct values. Higher legacy settings are capped at 32 on service start.
 
+On CT kernels with the optional IFC observer, `sqm-stop`, `sqm-apply` and
+service shutdown first cancel a pending or active measurement through
+`ppe/ifc_test`. The kernel restores the saved hardware state before the CLI
+changes the SQM policy or stops Core 4. A missing `ifc_status` is supported
+on other kernels. Keep the test interface exclusive to the lab operator.
+
 IPv6 five-tuple flows use a separate 512-slot bidirectional policy cache.
 Client accounting uses the resolved WAN PSE egress port to select outbound
 IPv6 flows. The service skips IPv6 client accounting without a known WAN

@@ -27,6 +27,8 @@
 #define DPI DEBUGFS_ROOT "/ppe/audit_dpi_mode"
 #define PPE_CONFIG DEBUGFS_ROOT "/ppe/config"
 #define SQM_QOS DEBUGFS_ROOT "/ppe/sqm_qos"
+#define IFC_STATUS DEBUGFS_ROOT "/ppe/ifc_status"
+#define IFC_TEST DEBUGFS_ROOT "/ppe/ifc_test"
 #define SNAP_END (NPU_AUDIT_OFF_CLIENT_V6 + NPU_AUDIT_MAX_CLIENTS * 16U)
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "SHM requires little endian");
@@ -187,8 +189,29 @@ static int wait_sqm(int fd, bool enabled, uint32_t generation)
 	return -1;
 }
 
+/* An armed test has no samples yet. Cancel it too, before changing the
+ * policy generation or stopping the core that acknowledges IFC samples. */
+static int cancel_ifc(void)
+{
+	FILE *file = fopen(IFC_STATUS, "r");
+	if (!file)
+		return errno == ENOENT ? 0 : -1;
+	char line[512];
+	bool ok = fgets(line, sizeof(line), file) && strchr(line, '\n');
+	fclose(file);
+	if (!ok) {
+		errno = EIO;
+		return -1;
+	}
+	if (strstr(line, " active=1 ") || strstr(line, " arming=1 "))
+		return write_text(IFC_TEST, "0\n");
+	return 0;
+}
+
 static int stop_sqm_hw(void)
 {
+	if (cancel_ifc())
+		return -1;
 	/* Reserved RAM can retain RUNNING and active across a warm reboot.
 	 * Only a live Core 4 can acknowledge a meter shutdown. */
 	struct aux_core cores[3];

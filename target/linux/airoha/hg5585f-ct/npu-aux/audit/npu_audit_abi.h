@@ -2,6 +2,7 @@
 #define NPU_AUDIT_ABI_H
 
 #ifdef NPU_AUX_H
+typedef unsigned long long uint64_t;
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 #else
@@ -55,6 +56,14 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_PREBIND_RING	0xC8000U /* matches kernel 0x5e8000 */
 #define NPU_AUDIT_OFF_HTTP_TARGETS	0xD0000U
 #define NPU_AUDIT_OFF_SQM_FLOW_POL	0xE1000U
+/* Optional IFC2 observer. ARM owns the first cache line, Core 4 the second. */
+#define NPU_AUDIT_OFF_IFC 0xFD000U
+#define NPU_IFC_V2 0x49464332U
+struct npu_ifc_observer {
+	uint32_t seq, magic, epoch, ms, bytes_lo, bytes_hi, packets_lo, packets_hi;
+	uint32_t direction, slot, sip, dip, ports, gen_lo, gen_hi, policy_gen;
+	uint32_t ready, ack, kbps, decision;
+};
 #define NPU_AUDIT_OFF_SQM_FOE_MARK	0xF5000U
 
 #define NPU_AUDIT_MAX_CLIENTS		64U
@@ -567,6 +576,8 @@ static inline int npu_oaf_layout_valid(const struct npu_oaf_db_hdr *db)
 }
 
 #ifdef __STDC_VERSION__
+_Static_assert(sizeof(struct npu_ifc_observer) == 80, "ifc layout");
+_Static_assert(NPU_AUDIT_OFF_IFC + sizeof(struct npu_ifc_observer) <= 0x100000U, "ifc outside shm");
 _Static_assert(sizeof(struct npu_audit_hdr) == 64, "hdr size");
 _Static_assert(sizeof(struct npu_audit_sram_lock) == 16, "lock size");
 _Static_assert(sizeof(struct npu_audit_stats) == 176, "stats size");
@@ -625,7 +636,7 @@ _Static_assert(NPU_AUDIT_OFF_SQM_STATS + sizeof(struct npu_sqm_stats) <= NPU_AUD
 _Static_assert(NPU_AUDIT_OFF_PREBIND_RING + sizeof(struct npu_audit_prebind_hdr) + NPU_AUDIT_PREBIND_CAP * sizeof(struct npu_audit_prebind_slot) <= NPU_AUDIT_OFF_HTTP_TARGETS, "prebind ring overlap");
 _Static_assert(NPU_AUDIT_OFF_HTTP_TARGETS + NPU_AUDIT_L7_CAP * sizeof(struct npu_audit_http_target) <= NPU_AUDIT_OFF_SQM_FLOW_POL, "http targets overlap");
 _Static_assert(NPU_AUDIT_OFF_SQM_FLOW_POL + NPU_SQM_FLOW_POL_CAP * sizeof(struct npu_sqm_flow_pol) <= NPU_AUDIT_OFF_SQM_FOE_MARK, "sqm flow pol overlap");
-_Static_assert(NPU_AUDIT_OFF_SQM_FOE_MARK + NPU_AUDIT_FOE_MAX <= 0x100000U, "sqm foe mark outside shm");
+_Static_assert(NPU_AUDIT_OFF_SQM_FOE_MARK + NPU_AUDIT_FOE_MAX <= NPU_AUDIT_OFF_IFC, "ifc overlap");
 #endif
 
 #endif /* NPU_AUDIT_ABI_H */
