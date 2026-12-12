@@ -1,0 +1,117 @@
+import socket
+import unittest
+from unittest.mock import Mock, call, patch
+
+from test_sqm_datagrams import WAN, order_latency, probe_service, probe_timeline, send_pair, snapshot
+from sqm_path_probe import packet_tos
+
+
+class ProbeTosTests(unittest.TestCase):
+    def test_cold_and_bound_cycles(self):
+        from types import SimpleNamespace
+        for cold in (False, True):
+            args = SimpleNamespace(client_tos=35, tos=66, alternate_dscp=46,
+                                   cold_ecn=cold, ecn_cycle=not cold)
+            self.assertEqual([packet_tos(args, seq) for seq in range(100, 116)],
+                             [32, 33, 34, 35, 184, 185, 186, 187] * 2)
+            self.assertEqual([packet_tos(args, seq, down=True) for seq in range(100, 116)],
+                             [66, 67, 64, 65, 186, 187, 184, 185] * 2)
+            args.alternate_dscp = 0
+            self.assertEqual(packet_tos(args, 104), 0)
+
+    def test_original_tos_modes(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(client_tos=35, tos=66, alternate_dscp=None, cold_ecn=False, ecn_cycle=False)
+        self.assertEqual([packet_tos(args, seq) for seq in range(100, 108)], [35] * 8)
+        args.ecn_cycle = True
+        self.assertEqual([packet_tos(args, seq) for seq in range(100, 108)], [32, 33, 34, 35] * 2)
+
+
+class ProbeTimelineTests(unittest.TestCase):
+    def test_single_dump_for_probe_and_bulk(self):
+        probe = [f'000e1 UNB orig={WAN}:48661->other', f'000e2 BND orig=other->{WAN}:48661']
+        bulk = [f'000e3 BND orig={WAN}:5661->other', f'000e4 BND orig=other->{WAN}:5661']
+        text = '\n'.join(['{"sqm":{"active":true}}', *probe, *bulk, f'000e5 UNB orig=other->{WAN}:5661'])
+        with patch('test_sqm_datagrams.remote', return_value=text) as read:
+            self.assertEqual(snapshot(48661, 5661), ({'active': True}, probe, bulk))
+            read.assert_called_once()
+            self.assertIn(':(48661|5661)([^0-9]|$)', read.call_args.args[0])
+            self.assertEqual(snapshot(48661), ({'active': True}, probe, []))
+
+    def test_probe_service(self):
+        udp, ping = Mock(), Mock()
+        probe_service(udp, ping, None)
+        for channel in (udp, ping):
+            self.assertEqual(channel.mock_calls, [])
+        for name, value in (('best-effort', 0), ('responsive', 5), ('voice', 4)):
+            for channel in (udp, ping):
+                channel.reset_mock()
+                channel.getsockopt.return_value = value
+            probe_service(udp, ping, name)
+            for channel in (udp, ping):
+                channel.setsockopt.assert_called_once_with(socket.SOL_SOCKET, 0x1116, value)
+                channel.getsockopt.assert_called_once_with(socket.SOL_SOCKET, 0x1116)
+        with self.assertRaisesRegex(RuntimeError, 'service type'):
+            probe_service(udp, ping, 'best-effort')
+
+    def test_order_summary(self):
+        sent = {4: 10, 5: 10.05, 6: 10.1}
+        replies = {4: 10.003, 5: 10.09}
+        for kind, expected in (('udp', (3, 40)), ('icmp', (40, 3))):
+            result = order_latency(kind, sent.keys(), sent, replies, 10)
+            for key, value in zip(('first_ms', 'second_ms'), expected):
+                self.assertEqual(result[key]['p95'], value)
+                self.assertEqual(result[key]['count'], 1)
+
+    def test_send_order_and_timestamps(self):
+        peer = (WAN, 48660)
+        udp = call.client.sendto(b'game', peer)
+        icmp = call.ping.sendto(b'probe', (WAN, 0))
+        for alternate, seq in ((False, 0), (False, 1), (True, 0), (True, 1)):
+            sockets = Mock()
+            sent = {'udp': {}, 'icmp': {}}
+            with patch('test_sqm_datagrams.time.monotonic', side_effect=[1.5, 1.501]):
+                send_pair(seq, sent, sockets.client, peer, b'game', sockets.ping, b'probe', alternate)
+            if alternate and seq == 1:
+                self.assertEqual(sockets.mock_calls, [icmp, udp])
+                self.assertEqual(sent, {'udp': {seq: 1.501}, 'icmp': {seq: 1.5}})
+            else:
+                self.assertEqual(sockets.mock_calls, [udp, icmp])
+                self.assertEqual(sent, {'udp': {seq: 1.5}, 'icmp': {seq: 1.501}})
+
+    def test_pair_by_sequence_and_split_echo(self):
+        sent = dict(udp={8: 10, 9: 10.05}, icmp={8: 10.001, 9: 10.051})
+        replies = dict(udp={9: 10.056, 8: 10.194}, icmp={9: 10.057, 8: 10.245})
+        seen = {8: 10.002, 9: 10.052}
+        delays = dict(server={8: .0001, 9: .0002}, echo_start={8: 10.003, 9: 10.053},
+                      udp={9: .0003, 8: .0007}, icmp={9: .0004, 8: .001})
+        first, second = probe_timeline(10, sent, replies, seen, delays)
+        self.assertEqual(first, dict(seq=8, udp_start_ms=0, icmp_start_ms=1, request_ms=2,
+                                     server_wait_ms=.1, turnaround_ms=1, echo_from_send_ms=191,
+                                     udp_rtt_ms=194, udp_wait_ms=.7, icmp_rtt_ms=244, icmp_wait_ms=1))
+        self.assertEqual(second['seq'], 9)
+        self.assertEqual(second['udp_rtt_ms'], 6)
+        self.assertEqual(second['icmp_wait_ms'], .4)
+
+    def test_missing_request_reply_and_icmp(self):
+        sent = dict(udp={1: 10, 2: 10.05}, icmp={1: 10.001, 2: 10.051})
+        replies = dict(udp={}, icmp={1: 10.006})
+        delays = dict(server={2: .0003}, echo_start={2: 10.053}, udp={}, icmp={1: .0002})
+        rows = probe_timeline(10, sent, replies, {2: 10.052}, delays)
+        self.assertEqual(rows, [dict(seq=1, udp_start_ms=0, icmp_start_ms=1, icmp_rtt_ms=5,
+                                     icmp_wait_ms=.2),
+                                dict(seq=2, udp_start_ms=50, icmp_start_ms=51, request_ms=2,
+                                     server_wait_ms=.3, turnaround_ms=1)])
+
+    def test_window_uses_each_send_time_and_keeps_late_reply(self):
+        sent = dict(udp={1: 9.999, 2: 16.499, 3: 16.55}, icmp={1: 10, 2: 16.5, 3: 16.551})
+        replies = dict(udp={2: 16.64}, icmp={})
+        delays = dict(server={2: .001}, echo_start={2: 16.503}, udp={2: .002}, icmp={})
+        first, second = probe_timeline(10, sent, replies, {2: 16.502}, delays)
+        self.assertEqual(first, dict(seq=1, icmp_start_ms=0))
+        self.assertNotIn('icmp_start_ms', second)
+        self.assertEqual(second['udp_rtt_ms'], 141)
+
+
+if __name__ == '__main__':
+    unittest.main()

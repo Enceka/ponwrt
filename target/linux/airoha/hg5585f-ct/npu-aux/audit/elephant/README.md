@@ -142,6 +142,18 @@ python3 -B replay_tcp.py /tmp/ct-replay-tcp rate-up.jsonl
 
 HTTP 测试从最后一次完整响应到首次观测到 idle 且保护已结束计时，限制为 3.5 秒。独立检查配置和代际。每个延迟窗口至少要有 50 个样本。数量不足时保留诊断值，并将本轮标为失败。HTTP、UDP 与 ICMP 测试均在开始时读取一次 `en0` 的当前 IPv4 地址，要求处于 CT 的 10.10.10.0/24 子网。运行 `python3 -B test_sqm_datagrams.py en0 up 47650` 测试已预热 UDP，追加 `--cold` 从 20 Hz 开始。
 
+CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三包采样后，内核按每条流至少间隔 200 ms 上报地址、端口、配置代际及时间标记。Core 4 每 100 ms 读取独立的 32 项环，忽略超过 250 ms 的记录、旧代际和已撤销的策略。只有游戏分类能刷新保持时间。未绑定期间 `game_active` 可开启，`game_flows` 和 Q7 硬件流数维持零。此机制沿用当前 DPI 端口范围，台架测试临时开启全端口采样。
+
+冷启动测试要求两个 PPE 的 L3 绑定门槛维持 30，在加压前和加压期间按 NAT 两端核对 UDP 的双向 UNB。测试检查四条 TCP 的绑定及队列、游戏模式、UDP 和 ICMP 回包及 p95，停流后在配置保持时间加一秒内恢复 idle。预热测试仍要求双向 BND 和稳定的队列、代际。
+
+要定位 5 GHz 回包延迟，先等旧游戏绑定老化。在一个终端运行 `python3 -B capture_probe_timing.py 47666 >ap.jsonl`，看到监听提示后立即在另一终端运行 `python3 -B test_sqm_datagrams.py en0 down 47666 --cold --rx-timing >client.jsonl`。两端使用同一个空闲测试端口。CT 只采集本轮探针，限时 18 秒，输出序号、协议、方向和微秒时间戳。
+
+两端结束后运行 `python3 -B analyze_probe_timing.py client.jsonl --ap ap.jsonl`，加 `--rows` 查看逐包结果。`ap_ms` 是 AP 接口收到请求至发出应答的时间。假定采样窗口内两端时差固定，以所有完整样本的发送与内核接收时刻约束时差。`pre_ap_min_ms` 和 `post_ap_min_ms` 分别给出到达 AP 前和离开 AP 后的延迟下界，`uncertainty_ms` 是两者共用的剩余时间。硬件卸载可能绕过采集点，缺边、重复或时间倒置的记录只统计端点延迟。验收仍按原始 RTT 及丢包计算。
+
+默认先发 UDP 再发 ICMP。加 `--alternate-order` 时，奇数序号先发 ICMP，偶数序号保持默认顺序。每个协议的 `first_ms`、`second_ms` 分别统计先发和后发时的往返延迟，整体丢包及 p95 仍按全部样本验收。
+
+默认保留客户端套接字的系统服务类型。`--probe-service best-effort`、`--probe-service responsive`、`--probe-service voice` 用于对照 macOS 客户端发送优先级，仅设置并读回 UDP 和 ICMP 两个探针的 `SO_NET_SERVICE_TYPE`。负载流、WAN 回显端、AP 设置及验收门槛保持不变。单独记录带 `probe_service` 的结果，默认场景仍需独立通过。
+
 ### UDP 游戏活跃时间
 
 从 3-r14 起，Core 4 每隔至少 100 ms 检查一轮匹配游戏策略的 IPv4 HNAPT UDP 绑定。按 FE 秒钟与 IB1 的 15 位时间戳取模，差值为 0 时刷新保持时间，差值为 1 时仅计活跃，之后退出活跃计数。静默期间保留原队列和桶，恢复发包后相同绑定可以再次触发保护。默认保持 3000 ms，观察停发到 idle 时需计入秒钟量化与状态轮询间隔。

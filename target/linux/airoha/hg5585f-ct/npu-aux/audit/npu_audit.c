@@ -1125,6 +1125,40 @@ static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
 	return 0;
 }
 
+static inline int sqm_udp_activity(volatile struct npu_udp_ring *ring,
+				  const volatile struct npu_sqm_flow_pol *table,
+				  uint32_t gen, uint32_t now_ms, uint32_t policy_ms)
+{
+	uint32_t tail = ring->tail, head = ring->head;
+	int game = 0;
+
+	sqm_pol_fence();
+	if (gen != ring->gen || head - tail > NPU_UDP_ACTIVITY_CAP)
+		tail = head;
+	for (; tail != head; tail++) {
+		const volatile struct npu_udp_activity *row = &ring->rows[tail % NPU_UDP_ACTIVITY_CAP];
+		uint32_t lo, hi;
+		uint16_t sport, dport;
+		uint8_t cls;
+
+		if (!gen || row->gen != gen || now_ms - row->tick > 250U)
+			continue;
+		sqm_normalize_key_v4(row->src, row->ports >> 16, row->dst, (uint16_t)row->ports,
+				     &lo, &hi, &sport, &dport);
+		if (sqm_pol_lookup(table, lo, hi, sport, dport, 17U, 4U, policy_ms, &cls) &&
+		    cls == NPU_SQM_CLASS_GAME) {
+			game = 1;
+			break;
+		}
+	}
+	sqm_pol_fence();
+	ring->tail = head;
+	ring->tick = now_ms;
+	sqm_pol_fence();
+	ring->gen = gen;
+	return game;
+}
+
 static void sqm_eval_dynamic_rates(const struct npu_sqm_cfg *cfg,
 				   uint32_t game_active,
 				   uint32_t wan_rx_kbps, uint32_t wan_tx_kbps,
@@ -2512,6 +2546,11 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 	volatile uint32_t *pol_ready = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_POL_READY);
 	*pol_ready = NPU_SQM_POL_READY;
+	volatile struct npu_udp_ring *activity = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_UDP_ACTIVITY);
+	activity->gen = 0;
+	activity->tail = activity->head;
+	mem_fence();
+	activity->magic = NPU_UDP_ACTIVITY_MAGIC;
 	volatile struct npu_ifc_map *map = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC_MAP);
 	uint32_t map_seq = 0, map_gen = 0, map_ms = 0, map_word = 0;
 	uint32_t map_drain = 0;
@@ -2559,6 +2598,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 		/* Transition from enabled -> disabled: restore all modified FOE and meters */
 		if (!sqm_en && was_sqm_en) {
+			activity->gen = 0;
 			sqm_restore_all_foe(foe_dram_base, sram_lock, wan_pse, wan_ch_ov, wan_ch_orig, sqm_stats, foe_mark);
 			sqm_disable_all_meters(&sqm_cfg->meter_lock, sqm_stats);
 			sqm_stats->meter_pending = 0U;
@@ -2965,6 +3005,10 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			sqm_stats->pse_p7_oq = p7_oq;
 
 			uint32_t hold_ms = sqm_cfg->game_hold_ms ? sqm_cfg->game_hold_ms : 3000U;
+			uint32_t active_gen = sqm_stats->active_gen;
+			if (sqm_udp_activity(activity, flow_pol, active_gen, ts_ms, stats->uptime_ms) &&
+			    sqm_cfg->enabled && sqm_cfg->gen == active_gen && !sqm_stats->meter_pending)
+				sqm_stats->game_last_ms = ts_ms;
 			uint32_t g_act = (sqm_stats->game_flows > 0U ||
 					  (sqm_stats->game_last_ms > 0U &&
 					   (uint32_t)(ts_ms - sqm_stats->game_last_ms) < hold_ms)) ? 1U : 0U;
@@ -3066,6 +3110,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	hdr->core4_scans = scans;
 	hdr->core4_heartbeat = ts_ms;
 	*pol_ready = 0;
+	activity->magic = activity->gen = 0;
 	map->magic = map->seq = 0;
 	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
 		boxes[g]->ready = boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;

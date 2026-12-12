@@ -68,6 +68,40 @@ class IfcChecks(unittest.TestCase):
             with patch('test_flow_unbind.snapshot', return_value=[record] + legs), patch('builtins.print'):
                 self.assertEqual(observe('fresh0', [47839], {0: 60001}), expected)
 
+    def test_unbound_udp_game(self):
+        from test_sqm_datagrams import unbound_game
+        lines = [line.replace(' BND ', ' UNB IPv4 5T ') + ' ib1=50000de1' for line in self.lines]
+        state = dict(game_flows=0, class_flows=[0]*8, game_active=True, mode_name='game', game_last_ms=200)
+
+        def inspect_activity(records, **changes):
+            return unbound_game(records, LAN, 47839, 47731, (NAT, 60001), dict(state, **changes))
+
+        self.assertTrue(inspect_activity(lines))
+        for records in (lines[:1], lines * 2, [line.replace('60001', '60002') for line in lines],
+                        [line.replace('50000de1', '10000de1') for line in lines]):
+            self.assertIsNone(inspect_activity(records))
+        for changes in (dict(game_active=False), dict(game_last_ms=0), dict(mode_name='idle')):
+            self.assertIsNone(inspect_activity(lines, **changes))
+        for changes in (dict(game_flows=1), dict(class_flows=[0]*7 + [1])):
+            with self.assertRaises(RuntimeError):
+                inspect_activity(lines, **changes)
+
+    def test_cold_waits_for_idle_q7_bindings(self):
+        import json
+        from unittest.mock import patch
+        from test_sqm_datagrams import wait_for_idle_game_table
+        idle = dict(config_gen=7, active_gen=7, active=True, game_active=False,
+                    game_flows=0, class_flows=[0]*8)
+        old = dict(idle, class_flows=[0]*7 + [2])
+        with patch('test_sqm_datagrams.remote', side_effect=[json.dumps(dict(sqm=state))
+                                                            for state in (old, idle)]), \
+                patch('test_sqm_datagrams.time.sleep') as pause:
+            wait_for_idle_game_table(7)
+            pause.assert_called_once_with(1)
+        with patch('test_sqm_datagrams.remote', return_value=json.dumps(dict(sqm=idle))), \
+                self.assertRaisesRegex(RuntimeError, 'profile changed'):
+            wait_for_idle_game_table(8)
+
     def test_policy(self):
         flow = dict(self.before, replies=50, matches=[[70, 2068, 1]])
         self.assertTrue(match(flow, 69, 2068, 1, 3))
@@ -250,6 +284,20 @@ class TcpThresholdChecks(unittest.TestCase):
 
 
 class LoadChecks(unittest.TestCase):
+    def test_socket_receive_delay(self):
+        import socket
+        import struct
+        from test_sqm_datagrams import SCM_TIMESTAMP, receive_delay
+
+        def timestamp(seconds, micros):
+            return (socket.SOL_SOCKET, SCM_TIMESTAMP, struct.pack('=qi4x', seconds, micros))
+
+        self.assertAlmostEqual(receive_delay([timestamp(10, 999000)], 11.002), .003)
+        for control in ([], [(socket.SOL_SOCKET, SCM_TIMESTAMP, b'')], [timestamp(11, 1)],
+                        [timestamp(9, 0)], [timestamp(10, 1000000)]):
+            with self.assertRaises(RuntimeError):
+                receive_delay(control, 11)
+
     def test_sample_windows(self):
         from test_sqm_load import latency
         samples = [(i, i + i / 1000) for i in range(101)]

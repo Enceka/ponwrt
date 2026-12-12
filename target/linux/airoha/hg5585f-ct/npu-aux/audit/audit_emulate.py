@@ -79,9 +79,38 @@ def emulate_core4(binary_path):
     elapsed = 0
     seeded = False
     step = 0
+    activity = base + 0xcfc00
+    activity_step = 0
+    activity_tick = 0
+    client, server = 0x0a0a0a0a, 0x01020304
+    policy_hash = (server ^ (client * 2654435761) ^ (48634 << 16 | 47634) ^ (17 * 2246822519)) & 0xffffffff
+    policy_hash = ((policy_hash ^ (policy_hash >> 16)) * 0x7feb352d) & 0xffffffff
+    policy = base + 0xe1000 + ((policy_hash ^ (policy_hash >> 15)) & 2047) * 40
+
+    def exercise_activity(index):
+        assert read(activity) == 0x55445031 and read(activity + 4) == 7
+        assert read(activity + 8) == read(activity + 12)
+        assert not read(stats + 12) and not read(stats + 27 * 4)
+        last = read(stats + 16)
+        assert bool(last) == (index >= 5)
+        assert read(stats + 8) == int(last > 0 and read(activity + 16) - last < 500), index
+        if index == 5:
+            assert last == read(activity + 16)
+        if index == 10:
+            assert read(stats + 8) == read(stats + 20) == 0
+        if index >= 6:
+            return
+        write(config + 60, 500)
+        machine.mem_write(policy, struct.pack('<IIHHBBBB6I', server, client, 48634, 47634,
+                          17, 4, 3 if index == 3 else 7, 1, 0, 2, 0, 65535, 0, 2 if index in (2, 5) else 0))
+        head = read(activity + 8)
+        tick = (read(activity + 16) - (300 if index == 1 else 0)) & 0xffffffff
+        machine.mem_write(activity + 20 + (head % 32) * 20,
+                          struct.pack('<5I', client, server, 47634 << 16 | 48634, 6 if not index else 7, tick))
+        write(activity + 8, head + 1)
 
     def cycle(_machine, address, _size, _data):
-        nonlocal ticks, elapsed, seeded, step
+        nonlocal ticks, elapsed, seeded, step, activity_step, activity_tick
         ticks += 1
         register = (read(address) >> 7) & 31
         elapsed += 100 if ticks <= 4 or seeded else 1
@@ -125,8 +154,13 @@ def emulate_core4(binary_path):
             assert read(stats + 44 * 4) and not read(stats + 4)
             for port in (0x1fb54074, 0x1fb56074):
                 machine.hook_add(UC_HOOK_MEM_READ, complete_meter, begin=port, end=port + 3)
+        if seeded and activity_step < 11 and read(activity + 16) != activity_tick:
+            activity_tick = read(activity + 16)
+            exercise_activity(activity_step)
+            activity_step += 1
         if read(base + 48) == 1 and not seeded:
             seeded = True
+            activity_tick = read(activity + 16)
             assert read(stats + 4) == 7 and not read(stats + 44 * 4)
             assert read(stats + 12) == 0 and read(stats + 26 * 4) == 40
             snapshot = decode_shm(bytes(machine.mem_read(base, 0x58800)))
@@ -170,7 +204,8 @@ def emulate_core4(binary_path):
     machine.reg_write(UC_RISCV_REG_A0, 4)
     machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
     machine.emu_start(0x84420000, 0x84400000, count=30000000)
-    assert seeded and read(base + 48) == 3, ticks
+    assert seeded and activity_step == 11 and read(base + 48) == 3, ticks
+    print('Unicorn Core 4 PASS: unbound UDP game hold, stale generation, age, retirement and Q3 exclusion')
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 

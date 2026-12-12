@@ -54,6 +54,7 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_FOE_LOCK		0xC6100U
 #define NPU_AUDIT_OFF_SQM_STATS		0xC7000U
 #define NPU_AUDIT_OFF_PREBIND_RING	0xC8000U /* matches kernel 0x5e8000 */
+#define NPU_AUDIT_OFF_UDP_ACTIVITY	0xCFC00U
 #define NPU_AUDIT_OFF_HTTP_TARGETS	0xD0000U
 #define NPU_AUDIT_OFF_SQM_FLOW_POL	0xE1000U
 /* Optional IFC3 observer. ARM owns the first cache line, Core 4 the second. */
@@ -429,6 +430,8 @@ struct npu_audit_oaf_telem {
 #define NPU_SQM_FLOW_POL_CAP		2048U
 #define NPU_AUDIT_PREBIND_CAP		20U
 #define NPU_AUDIT_PREBIND_DATA_MAX	1528U
+#define NPU_UDP_ACTIVITY_MAGIC		0x55445031U
+#define NPU_UDP_ACTIVITY_CAP		32U
 #define NPU_AUDIT_FOE_PREBIND		0xffffU
 #define NPU_SQM_METER_DL_BULK		64U
 #define NPU_SQM_METER_DL_BT		65U
@@ -580,6 +583,15 @@ struct npu_audit_prebind_slot {
 	uint8_t data[NPU_AUDIT_PREBIND_DATA_MAX];
 };
 
+struct npu_udp_activity {
+	uint32_t src, dst, ports, gen, tick;
+};
+
+struct npu_udp_ring {
+	uint32_t magic, gen, head, tail, tick;
+	struct npu_udp_activity rows[NPU_UDP_ACTIVITY_CAP];
+};
+
 static inline int npu_oaf_layout_valid(const struct npu_oaf_db_hdr *db)
 {
 	return db->magic == NPU_OAF_DB_MAGIC && db->version == NPU_OAF_DB_VERSION &&
@@ -654,7 +666,9 @@ _Static_assert(sizeof(struct npu_audit_prebind_slot) == 1536, "prebind slot size
 _Static_assert(NPU_AUDIT_OFF_SQM_CFG + sizeof(struct npu_sqm_cfg) <= NPU_AUDIT_OFF_FOE_LOCK, "sqm cfg overlap");
 _Static_assert(NPU_AUDIT_OFF_FOE_LOCK + sizeof(struct npu_audit_bakery_lock) <= NPU_AUDIT_OFF_SQM_STATS, "foe lock overlap");
 _Static_assert(NPU_AUDIT_OFF_SQM_STATS + sizeof(struct npu_sqm_stats) <= NPU_AUDIT_OFF_PREBIND_RING, "sqm stats overlap");
-_Static_assert(NPU_AUDIT_OFF_PREBIND_RING + sizeof(struct npu_audit_prebind_hdr) + NPU_AUDIT_PREBIND_CAP * sizeof(struct npu_audit_prebind_slot) <= NPU_AUDIT_OFF_HTTP_TARGETS, "prebind ring overlap");
+_Static_assert(NPU_AUDIT_OFF_PREBIND_RING + sizeof(struct npu_audit_prebind_hdr) + NPU_AUDIT_PREBIND_CAP * sizeof(struct npu_audit_prebind_slot) <= NPU_AUDIT_OFF_UDP_ACTIVITY, "prebind ring overlap");
+_Static_assert(sizeof(struct npu_udp_ring) == 660, "UDP activity layout");
+_Static_assert(NPU_AUDIT_OFF_UDP_ACTIVITY + sizeof(struct npu_udp_ring) <= NPU_AUDIT_OFF_HTTP_TARGETS, "UDP activity overlap");
 _Static_assert(NPU_AUDIT_OFF_HTTP_TARGETS + NPU_AUDIT_L7_CAP * sizeof(struct npu_audit_http_target) <= NPU_AUDIT_OFF_SQM_FLOW_POL, "http targets overlap");
 _Static_assert(NPU_AUDIT_OFF_SQM_FLOW_POL + NPU_SQM_FLOW_POL_CAP * sizeof(struct npu_sqm_flow_pol) <= NPU_AUDIT_OFF_SQM_FOE_MARK, "sqm flow pol overlap");
 _Static_assert(NPU_AUDIT_OFF_SQM_FOE_MARK + NPU_AUDIT_FOE_MAX <= NPU_AUDIT_OFF_IFC, "ifc overlap");
