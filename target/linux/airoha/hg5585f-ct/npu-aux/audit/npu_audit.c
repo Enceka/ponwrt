@@ -1437,7 +1437,8 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			   uint32_t wan_chan_ov, uint32_t wan_chan_orig,
 			   uint32_t dl_kbps, uint8_t sqm_class, int policy, int restore,
 			   volatile struct npu_sqm_stats *sqm_stats,
-			   volatile uint8_t *foe_mark, uint32_t exact_seq)
+			   volatile uint8_t *foe_mark, uint32_t exact_seq,
+			   volatile struct npu_ifc_observer *exact_box)
 {
 	volatile struct npu_audit_bakery_lock *bakery =
 		(volatile struct npu_audit_bakery_lock *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK);
@@ -1509,8 +1510,8 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t ib2 = (ptype == 0U || ptype == 1U || ptype == 3U) ? words[4] : words[11];
 			uint32_t pse_port = (ib2 >> 5) & 0xfU;
 			if (exact_seq) {
-				volatile struct npu_ifc_observer *b = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC);
-				if (b->seq != exact_seq || b->ack != exact_seq || b->decision != 2U ||
+				volatile struct npu_ifc_observer *b = exact_box;
+				if (!b || b->seq != exact_seq || b->ack != exact_seq || b->decision != 2U ||
 				    !ifc_key_valid(b, foe_hash, words[0], words[1], words[2], words[3],
 						   words[10], pse_port, wan_pse_port) || b->seq != exact_seq) {
 					sram_lock_release(sram_lock);
@@ -1694,7 +1695,7 @@ static void sqm_restore_all_foe(uint32_t foe_dram_base,
 		if (foe_mark[idx] & 0x08U)
 			sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 					wan_pse_port, wan_chan_ov, wan_chan_orig,
-					0U, 0U, 0, 1, sqm_stats, foe_mark, 0);
+					0U, 0U, 0, 1, sqm_stats, foe_mark, 0, 0);
 		else if (foe_mark[idx])
 			foe_mark[idx] = 0U;
 	}
@@ -2491,13 +2492,21 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	sqm_cfg->meter_lock.npu_active = 1U;
 	mem_fence();
 
-	volatile struct npu_ifc_observer *ifc = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC);
-	struct elephant meter;
-	uint32_t last_ifc = 0, seen_ifc = 0;
-	zero_mem32((volatile uint32_t *)&meter, sizeof(meter) / 4U);
-	ifc->ack = ifc->decision = ifc->kbps = 0;
-	mem_fence();
-	ifc->ready = NPU_IFC_V3;
+	volatile struct npu_ifc_map *map = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC_MAP);
+	uint32_t map_seq = 0, map_gen = 0, map_ms = 0, map_word = 0;
+	int publish = 0;
+	map->magic = map->seq = 0;
+	volatile struct npu_ifc_observer *boxes[NPU_IFC_GROUPS];
+	struct elephant meters[NPU_IFC_GROUPS];
+	uint32_t last_ifc[NPU_IFC_GROUPS], seen_ifc[NPU_IFC_GROUPS];
+	zero_mem32((volatile uint32_t *)meters, sizeof(meters) / 4U);
+	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++) {
+		boxes[g] = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC + g * NPU_IFC_STRIDE);
+		last_ifc[g] = seen_ifc[g] = 0;
+		boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;
+		mem_fence();
+		boxes[g]->ready = NPU_IFC_V3;
+	}
 	hdr->core4_state = NPU_AUDIT_STATE_RUNNING;
 	mem_fence();
 
@@ -2511,7 +2520,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			ts_ms++;
 		}
 
-		observe_ifc(ifc, &meter, ts_ms, &last_ifc, &seen_ifc);
+		for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
+			observe_ifc(boxes[g], &meters[g], ts_ms, &last_ifc[g], &seen_ifc[g]);
 		uint32_t win_ms = hdr->window_ms;
 		if (win_ms < 500U || win_ms > 60000U)
 			win_ms = NPU_AUDIT_DEF_WINDOW_MS;
@@ -2572,6 +2582,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		}
 
 		if (!cursor) {
+			publish = !map_seq || ts_ms - map_ms >= 100U;
+			map_gen = sqm_cfg->gen;
 			poll_games = sqm_en && (!last_game_poll || ts_ms - last_game_poll >= 100U);
 			if (poll_games) {
 				last_game_poll = ts_ms;
@@ -2583,6 +2595,11 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		/* Incremental scan: 256 FOE entries per tick from coherent DRAM */
 		uint32_t end = cursor + 256U;
 		for (uint32_t idx = cursor; idx < end; idx++) {
+			/* Flush the preceding complete word even when this slot is empty. */
+			if (publish && !(idx & 31U) && idx && idx <= NPU_AUDIT_FOE_SRAM_MAX) {
+				map->slots[(map_seq + 1U) & 1U][(idx >> 5) - 1U] = map_word;
+				map_word = 0;
+			}
 			uint32_t ea = foe_uncached + idx * 80U;
 			uint32_t ib1 = rd32(ea);
 			uint32_t state = (ib1 >> 28) & 3U;
@@ -2639,12 +2656,18 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					}
 					int policy = matched;
 					uint32_t exact_seq = 0;
+					volatile struct npu_ifc_observer *ifc = 0;
 					if (!matched) {
 						uint8_t base_cls = sqm_port_baseline_class(sport, dport, proto);
+						if (publish && idx < NPU_AUDIT_FOE_SRAM_MAX &&
+						    ifc_candidate(ib1, ib2, data, wan_pse, policy, base_cls))
+							map_word |= 1U << (idx & 31U);
+						int g = ifc_owner(boxes[0], boxes[1], idx);
 						if (base_cls < NPU_SQM_CLASS_COUNT) {
 							cls = base_cls;
 							matched = 1;
-						} else if (ifc->direction && ifc->slot == idx) {
+						} else if (g >= 0) {
+							ifc = boxes[g];
 							/* The exact lease supersedes age only for its own slot. */
 							uint32_t seq = ifc->seq;
 							uint32_t drain = ifc_drain_rate(sqm_cfg, ib1, pse_port,
@@ -2652,8 +2675,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 								(data & AIROHA_FOE_QID_MASK) >> AIROHA_FOE_QID_SHIFT,
 								(data & AIROHA_FOE_SHAPER_MASK) >> AIROHA_FOE_SHAPER_SHIFT,
 								lan_gen == sqm_cfg->gen ? lan_tx_kbps : 0U);
-							if (seq && !(seq & 1U) && seq == seen_ifc && seq == ifc->ack &&
-							    ifc->decision == BULK && ts_ms - last_ifc <= 1250U &&
+							if (seq && !(seq & 1U) && seq == seen_ifc[g] && seq == ifc->ack &&
+							    ifc->decision == BULK && ts_ms - last_ifc[g] <= 1250U &&
 							    ifc->policy_gen == sqm_cfg->gen &&
 							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, pse_port, wan_pse) &&
 							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, drain) && ifc->seq == seq) {
@@ -2661,7 +2684,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 								cls = NPU_SQM_CLASS_BULK;
 								demoted = matched = 1;
 							}
-						} else if (demote_en) {
+						} else if (g == -1 && demote_en) {
 							uint8_t mk = foe_mark[idx];
 							uint8_t age = (uint8_t)(mk >> 4);
 							if (sec_tick && age < 15U) {
@@ -2695,7 +2718,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						uint8_t previous = foe_mark[idx] & 0x0fU;
 						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 								    wan_pse, wan_ch_ov, wan_ch_orig, cfg_dl,
-								    cls, policy, 0, sqm_stats, foe_mark, exact_seq)) {
+								    cls, policy, 0, sqm_stats, foe_mark, exact_seq, ifc)) {
 							sqm_stats->foe_rev_sync++;
 							if (demoted && previous != (0x08U | NPU_SQM_CLASS_BULK))
 								sqm_stats->auto_demoted++;
@@ -2773,6 +2796,19 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (cursor >= NPU_AUDIT_FOE_MAX) {
 			cursor = 0;
 			scans++;
+			if (publish) {
+				map_ms = ts_ms;
+				map->seq = 0;
+				mem_fence();
+				map->gen = map_gen == sqm_cfg->gen && sqm_en && !demote_en ? map_gen : 0;
+				map->pressure = ifc_pressure(1, sqm_cfg, sqm_stats, 0) |
+					(ifc_pressure(2, sqm_cfg, sqm_stats, 0) << 1);
+				map->magic = NPU_IFC_MAP_MAGIC;
+				mem_fence();
+				if (!++map_seq)
+					map_seq = 2;
+				map->seq = map_seq;
+			}
 
 			stats->foe_bound_total = acc_bound;
 			stats->foe_v4_bound = acc_v4;
@@ -3005,7 +3041,9 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	sample_gdm_mib(stats);
 	hdr->core4_scans = scans;
 	hdr->core4_heartbeat = ts_ms;
-	ifc->ready = ifc->ack = ifc->decision = ifc->kbps = 0;
+	map->magic = map->seq = 0;
+	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
+		boxes[g]->ready = boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;
 	hdr->core4_state = NPU_AUDIT_STATE_STOPPED;
 	mem_fence();
 	return scans;
@@ -3465,7 +3503,7 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 							sqm_rewrite_foe(event.foe_hash, foe_base, sram_lock, 2U,
 									sqm_cfg->wan_pse_port, sqm_cfg->wan_chan_override,
 									sqm_cfg->wan_chan_orig, sqm_cfg->dl_kbps,
-									cls, 1, 0, sqm_stats, foe_mark, 0);
+									cls, 1, 0, sqm_stats, foe_mark, 0, 0);
 					}
 				}
 			}

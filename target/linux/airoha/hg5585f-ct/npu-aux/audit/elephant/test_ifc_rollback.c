@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Compiled by test_ifc_rollback.py. Each page can time out after a write. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+struct airoha_foe_ipv4_tuple { u32 src_ip, dest_ip, ports; };
+struct airoha_eth { u32 cfg; };
+struct airoha_ppe { struct airoha_eth *eth; u32 audit_dpi_epoch; };
+struct delayed_work { unsigned int pending; };
+#define DECLARE_BITMAP(name, bits) u64 name[(bits)/64]
+#define __iomem
+#define BIT(x) (1U << (x))
+#define U32_MAX UINT32_MAX
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define HZ 1000
+#define REG_FE_CSR_IFC_CFG 0x200
+#define FE_IFC_EN_MASK 1
+#define READ_ONCE(x) (x)
+#define writel(v, p) (*(p) = (v))
+#define wmb() ((void)0)
+#define mutex_lock(x) ((void)0)
+#define mutex_unlock(x) ((void)0)
+#define spin_lock_bh(x) ((void)0)
+#define spin_unlock_bh(x) ((void)0)
+#define dev_err(...) ((void)0)
+#define lower_32_bits(x) ((u32)(x))
+#define upper_32_bits(x) ((u32)((x) >> 32))
+#define ktime_get() jiffies
+#define ktime_to_ms(x) (x)
+#define mod_delayed_work(q, work, delay) ((work)->pending++)
+#define airoha_ppe_use_cpu_init(eth) true
+#define ifc_find_pairs(ifc, pair) (-ENOENT)
+#include "ifc_types.h"
+
+#define CFG 0x00ffbb1eU
+static struct airoha_eth hw;
+static struct airoha_ppe ppe = { &hw, 42 };
+static struct ifc_pool pool;
+static struct airoha_ifc groups[IFC_CAPACITY];
+static struct ifc_row rows[2], original[2];
+static u32 boxes[2][IFC_STRIDE / 4], gen, calls, timeout_at, corrupt_at;
+static unsigned long jiffies = 5;
+static bool fail_enable, fail_disable, changed;
+
+static u32 *ifc_box(struct airoha_ifc *g) { return boxes[g->index]; }
+static u32 ifc_policy_gen(u32 *box) { return box ? gen : 0; }
+static u32 airoha_fe_rr(struct airoha_eth *eth, u32 reg)
+{
+	assert(reg == 0x70 || reg == REG_FE_CSR_IFC_CFG);
+	return reg == 0x70 ? 4 : eth->cfg;
+}
+
+static void airoha_fe_wr(struct airoha_eth *eth, u32 reg, u32 val)
+{
+	assert(reg == REG_FE_CSR_IFC_CFG);
+	if (val & 1) {
+		if (changed) gen++;
+		if (fail_enable) return;
+	} else {
+		for (int i = 0; i < 2; i++)
+			assert(!groups[i].permit && !boxes[i][8] && !boxes[i][2]);
+		if (fail_disable) return;
+	}
+	eth->cfg = val;
+}
+
+static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,
+		    bool write, u32 *words, int count)
+{
+	static const int sizes[] = { 2, 3, 1 };
+	assert(eth == &hw && id < 64 && bank <= 2);
+	assert(bank < 2 ? page < 9 && count == 2 : page < 3 && count == sizes[page]);
+	calls++;
+	if (id < IFC_ROW || id > IFC_ROW + 1) {
+		assert(!write && bank == 2 && page == 2);
+		*words = 0;
+	} else {
+		struct ifc_row *row = rows + (id - IFC_ROW);
+		u32 *data = bank == 2 ? row->action[page] : row->tcam[bank][page];
+		if (write) memcpy(data, words, count * sizeof(u32));
+		else memcpy(words, data, count * sizeof(u32));
+	}
+	if (calls == corrupt_at) {
+		assert(!write);
+		words[0] ^= 1;
+	}
+	return calls == timeout_at ? -ETIMEDOUT : 0;
+}
+
+#include "ifc_functions.h"
+
+static void reset(void)
+{
+	memset(groups, 0, sizeof(groups));
+	memset(boxes, 0, sizeof(boxes));
+	memset(&pool, 0, sizeof(pool));
+	memset(rows, 0, sizeof(rows));
+	calls = timeout_at = corrupt_at = 0;
+	fail_enable = fail_disable = changed = false;
+	hw.cfg = CFG;
+	groups->pool = &pool;
+	groups->count = 2;
+	pool.mask = 3;
+	gen = pool.gen = 3;
+	for (int i = 0; i < 2; i++) {
+		struct airoha_ifc *g = groups + i;
+		g->index = i;
+		g->ppe = &ppe;
+		g->automatic = true;
+		g->pair[0].orig.ports = 42 + i;
+		memset(rows[i].tcam, 0x11 + i, sizeof(rows[i].tcam));
+		rows[i].action[1][2] = 0x4321 + i;
+		rows[i].action[2][0] = 0x1234 + i;
+	}
+	memcpy(original, rows, sizeof(original));
+}
+
+static void verify_stop(bool isolated)
+{
+	assert(!groups->active && groups->isolated == isolated);
+	for (int i = 0; i < 2; i++)
+		assert(!groups[i].permit && !boxes[i][8] && !boxes[i][2]);
+	if (!isolated) {
+		assert(hw.cfg == CFG && !memcmp(original, rows, sizeof(rows)));
+	} else {
+		u32 before = calls;
+		assert(groups->failures && ifc_set(groups, 15) == -EIO);
+		assert(ifc_set(groups, 1) == -EIO && calls == before);
+	}
+}
+
+static void begin(void)
+{
+	u32 w[4] = { 1, 2, 3, 4 };
+	reset();
+	assert(!ifc_start(groups, false));
+	assert(groups->active && hw.cfg == (CFG | 1));
+	for (int i = 0; i < 2; i++) {
+		assert(rows[i].action[2][0] & BIT(31));
+		ifc_publish(groups + i, boxes[i], 100 + i, w);
+		assert(groups[i].permit && boxes[i][8] == 1);
+	}
+	calls = 0;
+}
+
+int main(void)
+{
+	/* 64 action checks, 2 saves, then 2 installs with readback. */
+	const int setup = 64 + 2 * 21, install = 12 + 21;
+	for (int n = 1; n <= setup + 2 * install; n++) {
+		reset();
+		timeout_at = n;
+		assert(ifc_start(groups, false) < 0);
+		assert(!groups->work.pending && groups->failures == (n > setup));
+		verify_stop(false);
+	}
+	for (int i = 0; i < 2; i++) {
+		reset();
+		corrupt_at = setup + (i + 1) * install;
+		assert(ifc_start(groups, false) == -EIO);
+		verify_stop(false);
+		begin();
+		assert(!ifc_disable_group(groups + i));
+		assert(!boxes[i][8] && !boxes[i][2] && !groups[i].permit);
+		assert(groups[!i].permit && boxes[!i][8] && boxes[!i][2] == 100U + !i);
+		assert(!ifc_set(groups, 0));
+		verify_stop(false);
+	}
+	for (int n = 1; n <= 84; n++) {
+		begin();
+		timeout_at = n;
+		assert(ifc_set(groups, 0) == -EIO);
+		verify_stop(true);
+		assert(!memcmp(&rows[n <= 42], &original[n <= 42], sizeof(rows[0])));
+		if ((n - 1) % 42 < 21) continue;
+		begin();
+		corrupt_at = n;
+		assert(ifc_set(groups, 0) == -EIO);
+		verify_stop(true);
+	}
+	reset();
+	changed = true;
+	assert(ifc_start(groups, false) == -EIO);
+	verify_stop(false);
+	reset();
+	fail_enable = true;
+	assert(ifc_start(groups, false) == -EIO);
+	verify_stop(false);
+	begin();
+	fail_disable = true;
+	assert(ifc_set(groups, 0) == -EIO && !calls);
+	verify_stop(true);
+	puts("PASS 172 start timeouts, 2 action mismatches, 2 independent releases, "
+	     "84 restore timeouts, 42 restore mismatches, generation and CFG failures");
+}

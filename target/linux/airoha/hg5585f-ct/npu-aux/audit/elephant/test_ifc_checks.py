@@ -289,3 +289,24 @@ class TcpStateChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'TCP drain timeout'):
                 wait_drain(None, None, 1200, 0)
             self.assertAlmostEqual(poll.call_args.args[-1], .1)
+
+
+class DualLeaseChecks(unittest.TestCase):
+    def test_fresh_ports(self):
+        from test_ifc_dual import fresh_ports
+        rows = [f'src={LAN} dst={WAN} sport={port} dport=47734' for port in range(47863, 47899)]
+        self.assertEqual(fresh_ports('\n'.join(rows[::2])), [(47864, 47734), (47866, 47735)])
+        with self.assertRaises(RuntimeError):
+            fresh_ports('\n'.join(rows))
+
+    def test_meter_order_and_slot_identity(self):
+        from test_ifc_dual import read_pairs
+        row = dict(side='down', slot=11, slot2=12, seq=2, seq2=6, ack=2, ack2=6,
+                   kbps=12400, kbps2=900, decision=2, decision2=1, qid=1, qid2=3,
+                   migrated=1, migrated2=1)
+        a = dict(up=dict(slot='a'), down=dict(slot='c'))
+        b = dict(up=dict(slot='d'), down=dict(slot='b'))
+        self.assertEqual([x['kbps'] for x in read_pairs(row, [a, b])], [900, 12400])
+        for bad in (dict(up=b['up']), dict(b, up=a['down']), dict(b, down=dict(slot='e'))):
+            with self.assertRaises(RuntimeError):
+                read_pairs(row, [a, bad])

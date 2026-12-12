@@ -10,6 +10,24 @@ int main(void)
 		.dip = 2, .ports = 3, .gen_hi = 1 };
 	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 20000, .dl_kbps = 300000 };
 	struct npu_sqm_stats st = { .active = 1, .active_gen = 7, .wan_tx_kbps = 15000 };
+	struct npu_ifc_observer other = b;
+#define CAND(ib1, ib2, data, policy, base) ifc_candidate(ib1, ib2, data, 1, policy, base)
+	assert(CAND(0x6100011e, 0x3e224, 0x7f1300, 0, 255));
+	assert(CAND(0x6100011e, 0x3e320, 0x7f0300, 0, 255));
+	assert(!CAND(0x6100011e, 0x3e224, 0x7f1300, 1, 255));
+	assert(!CAND(0x6100011e, 0x3e224, 0x7f1300, 0, 6));
+	assert(!CAND(0x6100011e, 0x3e224, 0x7f1380, 0, 255));
+	assert(!CAND(0x6100011e, 3 << 5, 0, 0, 255));
+	assert(!CAND(0x6101011e, 32, 0, 0, 255));
+	assert(!CAND(0x6140011e, 32, 0, 0, 255));
+	assert(!CAND(0x2100011e, 32, 0, 0, 255));
+	assert(!CAND(0x6100011e, 0x01000020, 0, 0, 255));
+	assert(ifc_owner(&b, &other, 17) == -2);
+	other.slot = 18;
+	assert(ifc_owner(&b, &other, 17) == 0);
+	assert(ifc_owner(&b, &other, 18) == 1);
+	other.direction = 0;
+	assert(ifc_owner(&b, &other, 18) == -1);
 #define VALID() ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 1, 1)
 	assert(VALID());
 	b.gen_hi = 0;

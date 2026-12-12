@@ -2,6 +2,26 @@
 #ifndef AN7581_IFC_GATE_H
 #define AN7581_IFC_GATE_H
 
+/* Both legs must pass the policy scan. The kernel verifies each live
+ * binding and its peer in SRAM before assigning a counter. */
+static inline int ifc_candidate(uint32_t ib1, uint32_t ib2, uint32_t data,
+		uint32_t wan, int policy, uint8_t baseline)
+{
+	uint32_t pse = (ib2 >> 5) & 15U;
+	return !policy && baseline == NPU_SQM_CLASS_INHERIT && wan == 1U &&
+	       (pse == 1U || pse == 9U) && !(ib2 >> 24) && !(data & 128U) &&
+	       ((ib1 >> 25) & 63U) == 48U && !(ib1 & 0x004f0000U);
+}
+
+/* A duplicated slot must never inherit a different counter's decision. */
+static inline int ifc_owner(volatile const struct npu_ifc_observer *a,
+		volatile const struct npu_ifc_observer *b, uint32_t slot)
+{
+	int first = a->direction && a->slot == slot;
+	int second = b->direction && b->slot == slot;
+	return first && second ? -2 : first ? 0 : second ? 1 : -1;
+}
+
 /* Check both the scan snapshot and the SRAM row held under the PPE lock. */
 static inline int ifc_key_valid(volatile const struct npu_ifc_observer *b,
 		uint32_t idx, uint32_t ib1, uint32_t sip, uint32_t dip,

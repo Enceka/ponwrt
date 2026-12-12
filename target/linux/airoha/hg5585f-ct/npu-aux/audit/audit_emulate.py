@@ -91,7 +91,14 @@ def emulate_core4(binary_path):
         if ticks >= 5 and step <= 6 and read(box + 68) == min(step*2, 10):
             i = step
             step += 1
-            assert read(box + 64) == 0x49464333
+            second = box + 128
+            assert read(box + 64) == read(second + 64) == 0x49464333
+            if i:
+                assert read(second + 68) == i * 2
+                assert read(second + 72) == (640 if i >= 2 else 0)
+                assert read(second + 76) == int(i >= 2)
+            machine.mem_write(second, struct.pack('<4IQQ', 2*i+2, 0x49464332, 7,
+                              i*500, i*66400, i*400))
             if i:
                 assert read(box + 68) == (i * 2 if i < 6 else 10)
                 assert read(box + 72) == (16000 if 2 <= i <= 4 else 0)
@@ -101,6 +108,12 @@ def emulate_core4(binary_path):
                               0xffffffff + i*1066000, 0xffffffff + i*1000))
         if 7 <= step <= 13 and read(box + 68) == step * 2:
             j = step - 7
+            second = box + 128
+            assert read(second + 68) == step * 2
+            assert read(second + 76) == (2 if j >= 3 else 1)
+            if j < 6:
+                machine.mem_write(second, struct.pack('<4IQQ', step*2+2, 0x49464332, 7,
+                                  3500+j*500, 398400+(j+1)*1066000, 2400+(j+1)*1000))
             # j=0 still reports the previous UDP interval across the odd sequence.
             assert read(box + 72) == (16000 if j in (0, 2, 3, 4) else 0), (j, read(box + 72))
             assert read(box + 76) == [1, 0, 1, 1, 2, 2, 1][j]
@@ -120,7 +133,15 @@ def emulate_core4(binary_path):
             assert [client['ip'] for client in snapshot['clients']] == ['10.10.10.10', '2001:db8::1']
             assert read(base + OFF_CLIENTS + 16) == 32
             assert read(base + OFF_RINGS + 16) == 1
+            bitmap = base + 0xfe000
+            assert read(bitmap) == 0x49464d31 and read(bitmap + 4) == 1
+            assert not any(machine.mem_read(bitmap + 16 + 2048, 2048))
             machine.mem_write(table, bytes(40 * 80))
+            write(config + 64, 1)
+            for index, port, pse in ((31, 47790, 1), (32, 53, 1), (255, 47791, 3), (16383, 47792, 9)):
+                entry = 0x5a300000 + 80 * index
+                machine.mem_write(entry, struct.pack('<5I', 0x61000000, 0x01010101, 0x02020202,
+                                  (45001 << 16) | port, pse << 5))
             key = 6 ^ 50000 ^ 443
             for left, right in zip(src, dst):
                 key = ((key ^ left ^ right) * 2654435761) & 0xffffffff
@@ -132,6 +153,11 @@ def emulate_core4(binary_path):
             assert read(stats + 12) == 2 and read(stats + 27 * 4) == 2
             assert read(base + OFF_CLIENTS + 16) == 0
             assert read(base + OFF_RINGS + 16) == 1
+        if read(base + 48) == 3:
+            bitmap = base + 0xfe000
+            assert read(bitmap + 4) == 2 and read(bitmap + 8) == 7, (read(bitmap+4), read(bitmap+8), ticks, elapsed)
+            assert read(bitmap + 16) == read(bitmap + 16 + 511 * 4) == 1 << 31
+            assert not any(machine.mem_read(bitmap + 20, 510 * 4))
             machine.emu_stop()
 
     for offset in range(0, len(blob) - 3, 2):
@@ -142,8 +168,8 @@ def emulate_core4(binary_path):
     machine.reg_write(UC_RISCV_REG_A0, 4)
     machine.reg_write(UC_RISCV_REG_A2, 0x44401000)
     machine.emu_start(0x84420000, 0x84400000, count=30000000)
-    assert seeded and read(base + 48) == 2, ticks
-    print('Unicorn Core 4 PASS: IFC carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
+    assert seeded and read(base + 48) == 3, ticks
+    print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
 def emulate_core5(binary_path, quic=False, upgrade=False):

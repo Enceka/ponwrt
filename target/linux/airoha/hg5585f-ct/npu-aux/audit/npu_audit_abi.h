@@ -58,6 +58,8 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_SQM_FLOW_POL	0xE1000U
 /* Optional IFC3 observer. ARM owns the first cache line, Core 4 the second. */
 #define NPU_AUDIT_OFF_IFC 0xFD000U
+#define NPU_IFC_GROUPS 2U
+#define NPU_IFC_STRIDE 128U
 #define NPU_IFC_V3 0x49464333U /* ready, unchanged 80-byte layout */
 #define NPU_IFC_UDP 0x49464332U /* previous UDP sample format */
 #define NPU_IFC_TCP 0x49464354U /* wired IPv4 TCP payload lower bound */
@@ -65,6 +67,13 @@ struct npu_ifc_observer {
 	uint32_t seq, magic, epoch, ms, bytes_lo, bytes_hi, packets_lo, packets_hi;
 	uint32_t direction, slot, sip, dip, ports, gen_lo, gen_hi, policy_gen;
 	uint32_t ready, ack, kbps, decision;
+};
+/* Core 4 publishes completed eligibility scans in alternating banks. */
+#define NPU_AUDIT_OFF_IFC_MAP 0xFE000U
+#define NPU_IFC_MAP_MAGIC 0x49464d31U
+struct npu_ifc_map {
+	uint32_t magic, seq, gen, pressure;
+	uint32_t slots[2][512];
 };
 #define NPU_AUDIT_OFF_SQM_FOE_MARK	0xF5000U
 
@@ -580,8 +589,11 @@ static inline int npu_oaf_layout_valid(const struct npu_oaf_db_hdr *db)
 }
 
 #ifdef __STDC_VERSION__
+_Static_assert(NPU_AUDIT_OFF_IFC_MAP + sizeof(struct npu_ifc_map) <= 0x100000U, "ifc map outside shm");
+_Static_assert(sizeof(struct npu_ifc_map) == 4112 && NPU_AUDIT_FOE_SRAM_MAX == 512 * 32, "ifc bitmap ABI");
 _Static_assert(sizeof(struct npu_ifc_observer) == 80, "ifc layout");
-_Static_assert(NPU_AUDIT_OFF_IFC + sizeof(struct npu_ifc_observer) <= 0x100000U, "ifc outside shm");
+_Static_assert(sizeof(struct npu_ifc_observer) <= NPU_IFC_STRIDE, "ifc stride");
+_Static_assert(NPU_AUDIT_OFF_IFC + NPU_IFC_GROUPS * NPU_IFC_STRIDE <= NPU_AUDIT_OFF_IFC_MAP, "ifc overlap with map");
 _Static_assert(sizeof(struct npu_audit_hdr) == 64, "hdr size");
 _Static_assert(sizeof(struct npu_audit_sram_lock) == 16, "lock size");
 _Static_assert(sizeof(struct npu_audit_stats) == 176, "stats size");
