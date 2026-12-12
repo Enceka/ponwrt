@@ -2,14 +2,49 @@
 """CT wired TCP calibration and IFC3 policy checks via the kernel observer."""
 import argparse
 from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import os
+import select
 import socket
+import subprocess
 import struct
 import threading
 import time
 
-from test_ifc_live import check, remote, status
+from test_ifc_live import check, ct_ssh, remote, status
 from test_ifc_policy import LAN, NAT, WAN, IP_BOUND_IF, bindings, receive
+
+
+class Observer:
+    """One read-only SSH channel, one fresh snapshot per request."""
+
+    def __init__(self, stack, server):
+        cmd = ("while read -r request; do cat ifc_status && airoha-npu-audit snapshot --json --limit 0 && "
+               "{ grep ' BND .*10[.]10[.]20[.]2:%d' bind || test $? = 1; } && "
+               "echo END || exit 1; done" % server)
+        self.proc = stack.enter_context(subprocess.Popen(ct_ssh(cmd), stdin=subprocess.PIPE,
+                                                        stdout=subprocess.PIPE, bufsize=0))
+        stack.callback(self.close)
+
+    def close(self):
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+    def read(self):
+        deadline = time.monotonic() + 6
+        self.proc.stdin.write(b'poll\n')
+        data = bytearray()
+        while not data.endswith(b'\nEND\n'):
+            wait = deadline - time.monotonic()
+            check(wait > 0 and select.select([self.proc.stdout], [], [], wait)[0], 'CT poll timeout')
+            part = os.read(self.proc.stdout.fileno(), 65536)
+            check(part and len(data) < 1024 * 1024, 'incomplete CT snapshot')
+            data.extend(part)
+        return data[:-4].decode().splitlines()
 
 
 def connection_info(sock):
@@ -21,10 +56,37 @@ def connection_info(sock):
 
 
 def socket_counts(sock):
-    info = connection_info(sock)
+    return decode_counts(connection_info(sock))
+
+
+def decode_counts(info):
     names = ('tx_packets', 'tx_bytes', 'retransmit_bytes', 'rx_packets',
              'rx_bytes', 'out_of_order_bytes', 'retransmit_packets')
     return dict(zip(names, struct.unpack_from('=7Q', info, 56)))
+
+
+def tcp_state(sender, receiver):
+    tx, rx = connection_info(sender), connection_info(receiver)
+    fields = ('flags', 'rto', 'mss', 'ssthresh', 'cwnd', 'send_window', 'pending',
+              'local_rx_window', 'rtt', 'srtt', 'rttvar')
+    return dict(zip(fields, struct.unpack_from('=11I', tx, 8)),
+                peer_rx_window=struct.unpack_from('=I', rx, 36)[0],
+                sndbuf=sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
+                rcvbuf=receiver.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),
+                tx=decode_counts(tx), rx=decode_counts(rx))
+
+
+def wait_drain(sender, receiver, submitted, offset):
+    # Preserve the three-second no-progress deadline. Record endpoint state
+    # throughout the stall, including the final RTO and loss recovery flags.
+    start = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - start
+        print(json.dumps(dict(drain_s=round(elapsed, 4), submitted=submitted, offset=offset,
+                              **tcp_state(sender, receiver))), flush=True)
+        check(elapsed < 3, 'TCP drain timeout')
+        if select.select([receiver], [], [], min(.2, 3 - elapsed))[0]:
+            return
 
 
 def raw(state):
@@ -98,21 +160,56 @@ class ThresholdProbe:
         return phase
 
 
+def counter_channel(st):
+    check(st['queue_armed'][0], 'QDMA0 counters not armed')
+    return st['queue_chan'][0]
+
+
+def select_counters(stack, channel):
+    def read():
+        return counter_channel(json.loads(remote('airoha-npu-audit sqm-status --json'))['sqm'])
+
+    def switch(ch):
+        remote('echo counters 0 %d >sqm_qos' % ch)
+        check(read() == ch, ('counter selection failed', ch))
+
+    old = read()
+    if old != channel:
+        stack.callback(switch, old)
+        switch(channel)
+
+
+def queue_delta(first, row, qid):
+    check(counter_channel(first) == counter_channel(row) and first['wred'][0] == row['wred'][0],
+          'counter channel or WRED changed')
+    return tuple((row[key][0][qid] - first[key][0][qid]) & 0xffffffff
+                 for key in ('queue_tx', 'queue_drop'))
+
+
+def burst_rates(first, last):
+    duration = last[0] - first[0]
+    check(2.8 <= duration <= 2.85, ('invalid overload duration', duration))
+    payload = last[2] - first[2]
+    return dict(seconds=duration, payload=payload, goodput_kbps=int(payload * 8 / duration / 1000),
+                offered_kbps=(last[1] - first[1]) * 8 / duration / 1000)
+
+
 def exercise_policy(mode, direction, before, selected, sample, sender, receiver, chunk, target_kbps):
-    from concurrent.futures import ThreadPoolExecutor
     from test_ifc_auto import high, low, pressure, validate_lease
     from test_ifc_policy import GAME, http_pair, match, observe
 
     probe = ThresholdProbe() if mode == 'threshold' else None
     fast = threading.Event()
     overload = threading.Event()
-    measure = None
+    burst = Future()
+    baseline = first_drop = first_reorder = None
     stop = threading.Event()
     errors = []
     delivered = [0]
     loaded = mode in ('pressure', 'override')
     reverse = 'down' if direction == 'up' else 'up'
     normal, bulk = (3, 127), (1, 127)
+    target = bulk if mode == 'pressure' else normal
     initial = (socket_counts(sender), socket_counts(receiver))
     sender.settimeout(5)
     receiver.settimeout(5)
@@ -121,11 +218,19 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
     done = threading.Event()
 
     def transmit():
+        first = None
         deadline = time.monotonic()
         try:
             while not stop.is_set():
                 sender.sendall(submitted[0].to_bytes(4, 'big') + bytes(chunk - 4))
                 submitted[0] += chunk
+                if overload.is_set() and not burst.done():
+                    point = time.monotonic(), submitted[0], delivered[0]
+                    if first is None:
+                        first = point
+                    elif point[0] - first[0] >= 2.8:
+                        fast.clear()
+                        burst.set_result((first, point))
                 rate = target_kbps if overload.is_set() else min(17000, target_kbps)
                 rate = rate if fast.is_set() else 2500
                 if probe:
@@ -143,12 +248,11 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
             done.set()
 
     def consume():
-        import select
         try:
             while not done.is_set() or delivered[0] < submitted[0]:
                 if not select.select([receiver], [], [], .1)[0]:
                     if done.is_set() and delivered[0] < submitted[0]:
-                        check(select.select([receiver], [], [], 3)[0], 'TCP drain timeout')
+                        wait_drain(sender, receiver, submitted[0], delivered[0])
                     continue
                 receive(receiver, delivered[0].to_bytes(4, 'big') + bytes(chunk - 4))
                 delivered[0] += chunk
@@ -166,16 +270,25 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
     tx_thread.start()
     try:
         with ExitStack() as game_stack, ThreadPoolExecutor(max_workers=1) as audit:
-            for _ in range(80):
-                time.sleep(.055)
+            deadline = time.monotonic() + 16
+            while time.monotonic() < deadline:
+                time.sleep(.025)
                 row = sample(phase)
-                if mode == 'pressure':
-                    info = connection_info(sender)
-                    print(json.dumps(dict(offset=delivered[0], submitted=submitted[0], rto=struct.unpack_from('=I', info, 12)[0],
-                                          pending=struct.unpack_from('=I', info, 32)[0],
-                                          tx=socket_counts(sender), rx=socket_counts(receiver))), flush=True)
+                if baseline is not None:
+                    tx_delta, drops = queue_delta(baseline, row, target[0])
+                    if drops and first_drop is None:
+                        first_drop = row['seconds']
+                    if first_reorder is None and socket_counts(receiver)['out_of_order_bytes'] > initial[1]['out_of_order_bytes']:
+                        first_reorder = row['seconds']
+                    print(json.dumps(dict(queue=target[0], tx_delta=tx_delta, drop_delta=drops,
+                                          first_drop_s=first_drop, first_reorder_s=first_reorder)), flush=True)
+                if loaded:
+                    print(json.dumps(dict(offset=delivered[0], submitted=submitted[0],
+                                          **tcp_state(sender, receiver))), flush=True)
                 queue = validate_lease(row, {'rows': before}, selected, direction, channel_only=True)
                 check(not errors and not pressure(row, reverse), ('TCP pressure or stream error', errors))
+                if mode == 'override':
+                    check(queue == normal, ('explicit Q3 lost', phase, queue))
                 if mode != 'game':
                     check(not row['game_active'], 'unexpected game')
                 if not loaded and not probe:
@@ -203,11 +316,11 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                 elif phase == 'high':
                     if mode != 'pressure':
                         check(queue == normal, 'unexpected idle demotion')
-                    target = bulk if mode == 'pressure' else normal
                     if high(row) and queue == target and row['qid'] == target[0] and pressure(row, direction) == loaded:
                         seen.add(row['seq'])
-                        if len(seen) >= (5 if mode == 'override' else 2):
+                        if len(seen) >= (5 if mode == 'override' or target_kbps > 20000 else 2):
                             if target_kbps > 20000:
+                                baseline = row
                                 phase = 'saturate'
                                 overload.set()
                             elif mode == 'game':
@@ -217,18 +330,17 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
                                 phase = 'slow'
                                 fast.clear()
                 elif phase == 'saturate':
-                    check(queue == bulk and high(row) and pressure(row, direction),
-                          'lost Q1 or pressure while saturating channel')
-                    now = time.monotonic()
-                    if measure is None:
-                        measure = now, delivered[0]
-                    elif now - measure[0] >= 2.5:
-                        elapsed = now - measure[0]
-                        octets = delivered[0] - measure[1]
-                        goodput = int(octets * 8 / elapsed / 1000)
-                        print(json.dumps(dict(seconds=elapsed, payload=octets, goodput_kbps=goodput)), flush=True)
-                        check(16000 <= goodput <= 20500, ('unexpected 20 Mbps shaper delivery', goodput))
-                        fast.clear()
+                    check(queue == target, ('queue changed during overload', target, queue))
+                    check(high(row), ('below elephant threshold', row['kbps'], row['decision']))
+                    if not burst.done():
+                        check(pressure(row, direction), ('WAN pressure fell during overload', row['wan_tx_kbps'],
+                                                         row['wan_rx_kbps'], queue))
+                    else:
+                        rates = burst_rates(*burst.result())
+                        print(json.dumps(rates), flush=True)
+                        check(tx_delta > 0, 'no target queue traffic')
+                        check(23000 <= rates['offered_kbps'] <= 24500, ('invalid overload input', rates))
+                        check(16000 <= rates['goodput_kbps'] <= 20500, ('unexpected 20 Mbps shaper delivery', rates))
                         phase = 'slow'
                 elif phase == 'protect' and high(row) and row['game_active'] and queue == bulk and row['qid'] == 1:
                     if evidence is None:
@@ -256,20 +368,21 @@ def exercise_policy(mode, direction, before, selected, sample, sender, receiver,
         stop.set()
         tx_thread.join()
         rx_thread.join()
-    check(not errors and submitted[0] == delivered[0], (errors, submitted, delivered))
     tx, rx = socket_counts(sender), socket_counts(receiver)
     sent = {k: v - initial[0][k] for k, v in tx.items()}
     received = {k: v - initial[1][k] for k, v in rx.items()}
     print(json.dumps(dict(policy=mode, target_kbps=probe.rates if probe else target_kbps,
                           held=held, sent=sent, received=received,
-                          delivered=delivered[0])), flush=True)
+                          submitted=submitted[0], delivered=delivered[0])), flush=True)
+    check(not errors and submitted[0] == delivered[0], (errors, submitted, delivered))
     check_delivery(sent, received, delivered[0])
     if probe or target_kbps > 20000:
         check(not sent['retransmit_packets'] and not received['out_of_order_bytes'],
               'unexpected retransmission or reordering during rate change')
 
 
-def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None, target_kbps=15400):
+def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None, target_kbps=15400,
+        send_kib=None):
     base = status()
     check(not policy or 'bounded' in base, 'need CT IFC3 kernel')
     cfg = remote('devmem 0x1fb50200 32')
@@ -277,6 +390,10 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
           not any(base[k] for k in ('arming', 'active', 'isolated')), base)
     rev = 'up' if direction == 'down' else 'down'
     with ExitStack() as stack:
+        channel = 2 if direction == 'up' else 0
+        if target_kbps > 20000:
+            select_counters(stack, channel)
+
         def bind(interface, ip, port):
             s = stack.enter_context(socket.socket())
             s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(interface))
@@ -312,6 +429,10 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             sock.settimeout(2)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sender, receiver = (client, peer) if direction == 'up' else (peer, client)
+        if send_kib:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_kib * 1024)
+            check(sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) >= send_kib * 1024,
+                  'requested TCP send buffer unavailable')
         options = [struct.unpack_from('=I', connection_info(s), 4)[0] for s in (sender, receiver)]
         print(json.dumps(dict(no_options=no_options, options=options, chunk=chunk)), flush=True)
         check((options[0] & 1) == (options[1] & 1) and not (no_options and options[0] & 1),
@@ -343,19 +464,27 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             except Exception as e:
                 errors.append(e)
 
+        observer = Observer(stack, server)
+
         def sample(phase):
             nonlocal generation
-            text = remote("cat ifc_status && airoha-npu-audit sqm-status --json && "
-                          "{ grep ' BND .*10[.]10[.]20[.]2:%d' entries || :; }" % server)
-            info, report, *lines = text.splitlines()
+            poll = time.monotonic()
+            info, report, *lines = observer.read()
             row = dict((k, int(v)) for k, v in (item.split('=') for item in info.split()))
             rows = bindings(lines, port, public[1], server)
-            row.update(phase=phase, rows=rows, seconds=round(time.monotonic()-start, 3))
-            st = json.loads(report)['sqm']
+            row.update(phase=phase, rows=rows, poll_ms=round((time.monotonic()-poll)*1000, 2),
+                       seconds=round(time.monotonic()-start, 3))
+            snapshot = json.loads(report)
+            st, stats = snapshot['sqm'], snapshot['stats']
+            row.update(uptime_ms=stats['uptime_ms'], lan_tx_bytes=stats['gdm_tx_bytes'][3],
+                       wan_rx_bytes=stats['gdm_rx_bytes'][0])
             if policy:
                 for key in ('ul_kbps', 'dl_kbps', 'wan_tx_kbps', 'wan_rx_kbps', 'game_active',
-                            'game_flows', 'mode_name', 'auto_demote_en', 'active_gen'):
+                            'game_flows', 'mode_name', 'auto_demote_en', 'active_gen',
+                            'class_rewrites', 'auto_demoted', 'queue_chan', 'queue_armed', 'queue_drop', 'queue_tx', 'wred'):
                     row[key] = st[key]
+                if target_kbps > 20000:
+                    check(counter_channel(row) == channel, 'wrong QDMA0 counter channel')
                 cap = {'pressure': 20000, 'override': 20000, 'threshold': 12000}.get(policy)
                 limits = (cap if cap and direction == 'up' else 100000,
                           cap if cap and direction == 'down' else 300000)
@@ -547,7 +676,7 @@ def run(direction, server, rate=False, no_options=False, chunk=1200, policy=None
             check(not last['isolated'] and not last['active'] and not last['arming'] and
                   last['failures'] == base['failures'] and remote('devmem 0x1fb50200 32') == cfg, last)
         check(not errors, errors)
-        print(json.dumps(dict(direction=direction, windows=windows, restored=True, passed=True)))
+    print(json.dumps(dict(direction=direction, windows=windows, restored=True, passed=True)))
 
 
 if __name__ == '__main__':
@@ -560,9 +689,13 @@ if __name__ == '__main__':
     p.add_argument('--no-options', action='store_true', help='disable TCP options on these two Darwin sockets')
     p.add_argument('--chunk', type=int, choices=(512, 1200), default=1200)
     p.add_argument('--target-kbps', type=int, choices=(15400, 17000, 24000), default=15400)
+    p.add_argument('--send-kib', type=int, choices=(256, 4096), help='override only the test sender buffer')
     args = p.parse_args()
     if args.policy == 'threshold' and (args.target_kbps != 15400 or args.no_options or args.chunk != 1200):
         p.error('threshold requires the default socket profile and uses its own rates')
-    if args.target_kbps > 20000 and args.policy != 'pressure':
-        p.error('overload requires the 20 Mbps pressure profile')
-    run(args.direction, args.server, args.rate, args.no_options, args.chunk, args.policy, args.target_kbps)
+    if args.target_kbps > 20000 and args.policy not in ('pressure', 'override'):
+        p.error('overload requires a 20 Mbps pressure or override profile')
+    if args.send_kib and args.target_kbps != 24000:
+        p.error('send buffer comparison requires the overload profile')
+    run(args.direction, args.server, args.rate, args.no_options, args.chunk, args.policy, args.target_kbps,
+        args.send_kib)

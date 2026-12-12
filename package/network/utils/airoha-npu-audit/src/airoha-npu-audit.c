@@ -671,6 +671,8 @@ static int read_oaf_snapshot(int fd, struct snapshot *snapshot)
 
 static void read_sqm_qos_file(struct snapshot *snapshot)
 {
+	unsigned int seen[2] = { 0 };
+	uint32_t channel[2] = { 0 };
 	FILE *file = fopen(SQM_QOS, "r");
 	if (!file)
 		return;
@@ -684,18 +686,35 @@ static void read_sqm_qos_file(struct snapshot *snapshot)
 				  &bank, &ch, &rate, &bkt, &mode) == 5 && bank < 2) {
 			if (rate > snapshot->chan_rate[bank])
 				snapshot->chan_rate[bank] = rate;
-		} else if (sscanf(line, "queue_tx qdma=%u ch=%u %u %u %u %u %u %u %u %u",
-				  &bank, &ch, &q[0], &q[1], &q[2], &q[3],
-				  &q[4], &q[5], &q[6], &q[7]) == 10 && bank < 2) {
-			snapshot->q_armed[bank] = true;
-			snapshot->q_chan[bank] = ch;
+		} else if (!strncmp(line, "queue_", 6)) {
+			char kind[5], extra;
+			int n = sscanf(line, "queue_%4s qdma=%u ch=%u %u %u %u %u %u %u %u %u %c",
+				       kind, &bank, &ch, &q[0], &q[1], &q[2], &q[3],
+				       &q[4], &q[5], &q[6], &q[7], &extra);
+			if (n < 2 || bank >= 2)
+				continue;
+			unsigned int bit = !strcmp(kind, "tx") ? 1 : !strcmp(kind, "drop") ? 2 : 0;
+			if (!bit)
+				continue;
+			if (n != 11 || ch >= 32 || (seen[bank] & bit) ||
+			    (seen[bank] && channel[bank] != ch)) {
+				seen[bank] = 4; /* Reject this bank for the whole snapshot. */
+				continue;
+			}
+			channel[bank] = ch;
+			seen[bank] |= bit;
+			uint32_t *dst = bit == 1 ? snapshot->q_tx[bank] : snapshot->q_drop[bank];
 			for (int i = 0; i < 8; i++)
-				snapshot->q_tx[bank][i] = q[i];
-		} else if (sscanf(line, "queue_drop qdma=%u ch=%u %u %u %u %u %u %u %u %u",
-				  &bank, &ch, &q[0], &q[1], &q[2], &q[3],
-				  &q[4], &q[5], &q[6], &q[7]) == 10 && bank < 2) {
-			for (int i = 0; i < 8; i++)
-				snapshot->q_drop[bank][i] = q[i];
+				dst[i] = q[i];
+		}
+	}
+	for (unsigned int bank = 0; bank < 2; bank++) {
+		snapshot->q_armed[bank] = seen[bank] == 3 && !ferror(file);
+		if (snapshot->q_armed[bank]) {
+			snapshot->q_chan[bank] = channel[bank];
+		} else {
+			memset(snapshot->q_tx[bank], 0, sizeof(snapshot->q_tx[bank]));
+			memset(snapshot->q_drop[bank], 0, sizeof(snapshot->q_drop[bank]));
 		}
 	}
 	fclose(file);

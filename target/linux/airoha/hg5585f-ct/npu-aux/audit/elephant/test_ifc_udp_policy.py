@@ -11,7 +11,7 @@ from test_ifc_policy import LAN, WAN, bindings
 
 
 @contextmanager
-def classify(port, app, cat, *, proto='UDP', server=47731, host=None):
+def classify(port, app, cat, *, proto='UDP', server=47731, host=None, lan=LAN):
     before = status()
     check(before['ready'] and not any(before[k] for k in ('active', 'arming', 'isolated')), before)
     check(remote('cat audit_dpi_mode').strip() == '1', 'expected DPI mode 1')
@@ -32,7 +32,7 @@ def classify(port, app, cat, *, proto='UDP', server=47731, host=None):
         state = json.loads(remote('airoha-npu-audit snapshot --json --limit 128'))
         check(state['oaf']['gen'] == initial['oaf']['gen'], 'rules changed')
         events = [[e['seq'], e['app_id'], e['cat_id']] for e in state['events']
-                  if e['proto'] == proto and e['src_ip'] == LAN and e['dst_ip'] == WAN and
+                  if e['proto'] == proto and e['src_ip'] == lan and e['dst_ip'] == WAN and
                   e['src_port'] == port and e['dst_port'] == server and e['seq'] > cursor and
                   (host is None or (e['host'] == host and e['l7'] == 'HTTP_HOST'))]
         print(json.dumps(dict(port=port, server=server, proto=proto, cursor=cursor, matches=events)), flush=True)

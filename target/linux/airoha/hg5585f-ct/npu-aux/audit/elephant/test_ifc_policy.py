@@ -26,7 +26,7 @@ def receive(sock, expected):
 
 
 @contextmanager
-def http_pair(host):
+def http_pair(host, interface='en6', lan=LAN, timings=None):
     with ExitStack() as stack:
         def bound(interface, ip, number):
             sock = stack.enter_context(socket.socket())
@@ -38,7 +38,7 @@ def http_pair(host):
 
         listener = bound('en4', WAN, 8080)
         listener.listen(1)
-        client = bound('en6', LAN, 0)
+        client = bound(interface, lan, 0)
         port = client.getsockname()[1]
         client.connect((WAN, 8080))
         peer, address = listener.accept()
@@ -49,16 +49,19 @@ def http_pair(host):
         request = f'GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n'.encode()
         response = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
         stop = threading.Event()
-        flow = dict(host=host, port=port, translated=address[1], replies=0)
+        flow = dict(host=host, lan=lan, port=port, translated=address[1], replies=0)
         errors = []
 
         def pump():
             try:
                 while not stop.is_set():
+                    start = time.monotonic()
                     client.sendall(request)
                     receive(peer, request)
                     peer.sendall(response)
                     receive(client, response)
+                    if timings is not None:
+                        timings.append((start, time.monotonic()))
                     flow['replies'] += 1
                     stop.wait(.004)
             except Exception as exc:
@@ -75,8 +78,8 @@ def http_pair(host):
                 raise errors[0]
 
 
-def bindings(lines, port, translated, server=8080):
-    local, public, destination = f'{LAN}:{port}', f'{NAT}:{translated}', f'{WAN}:{server}'
+def bindings(lines, port, translated, server=8080, lan=LAN):
+    local, public, destination = f'{lan}:{port}', f'{NAT}:{translated}', f'{WAN}:{server}'
     keys = {'up': f'orig={local}->{destination} new={public}->{destination}',
             'down': f'orig={destination}->{public} new={destination}->{local}'}
     rows = {}
@@ -91,6 +94,9 @@ def bindings(lines, port, translated, server=8080):
                 check(gen, 'missing generation')
                 rows[side] = dict(slot=line.split()[0], gen=gen, qid=(data >> 8) & 7,
                                   channel=(data >> 11) & 31, dpi=bool(data & 128), meter=(data >> 16) & 255)
+                ib2 = re.search(r'\bib2=(\w+)', line)
+                if ib2:
+                    rows[side]['pse'] = (int(ib2[1], 16) >> 5) & 15
                 break
         else:
             raise RuntimeError('unexpected NAT translation')
@@ -112,10 +118,10 @@ def observe(*flows):
     state.update(uptime=audit['stats']['uptime_ms'], cursor=audit['rings']['l7_write_idx'],
                  oaf_gen=audit['oaf']['gen'], flows=[])
     for flow in flows:
-        events = [e for e in audit['events'] if e['src_ip'] == LAN and e['dst_ip'] == WAN and
+        events = [e for e in audit['events'] if e['src_ip'] == flow['lan'] and e['dst_ip'] == WAN and
                   e['src_port'] == flow['port'] and e['dst_port'] == 8080 and e['proto'] == 'TCP'
                   and e['host'] == flow['host'] and e['l7'] == 'HTTP_HOST']
-        state['flows'].append(dict(flow, rows=bindings(lines, flow['port'], flow['translated']),
+        state['flows'].append(dict(flow, rows=bindings(lines, flow['port'], flow['translated'], lan=flow['lan']),
                                    matches=[[e['seq'], e['app_id'], e['cat_id']] for e in events]))
     print(json.dumps(state), flush=True)
     return state

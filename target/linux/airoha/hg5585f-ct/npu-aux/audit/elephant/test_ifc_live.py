@@ -12,11 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqm_path_probe import endpoint
 
 
+def ct_ssh(cmd):
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+            '-B', 'en6', '-b', '10.10.10.10', 'root@10.10.10.1',
+            'test "$(cat /tmp/sysinfo/board_name)" = fiberhome,hg5585f-ct && '
+            'cd /sys/kernel/debug/ppe && ' + cmd]
+
+
 def remote(cmd):
-    return subprocess.check_output(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
-                                    '-B', 'en6', '-b', '10.10.10.10', 'root@10.10.10.1',
-                                    'test "$(cat /tmp/sysinfo/board_name)" = fiberhome,hg5585f-ct && '
-                                    'cd /sys/kernel/debug/ppe && ' + cmd], text=True, timeout=6)
+    return subprocess.check_output(ct_ssh(cmd), text=True, timeout=6)
 
 
 def status():

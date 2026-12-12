@@ -11,6 +11,7 @@
 #define RX16_RING_OFF		0x0e00U
 #define QDMA_DESC_DONE		0x80000000U
 #define QDMA_DESC_MORE		0x20000000U
+#define FE_FOE_TS_OFF		0x0010U
 #define PPE1_BASE		(FE_BASE + 0x0c00U)
 #define PPE2_BASE		(FE_BASE + 0x1c00U)
 #define PPE_TB_BASE_OFF		0x0220U
@@ -929,7 +930,7 @@ static inline uint32_t sqm_bucket_exp_for_rate(uint32_t rate_kbps, uint32_t buck
 static uint32_t sqm_compute_word10(uint32_t old_w10, uint32_t pse_port,
 				   uint32_t wan_pse_port, uint32_t wan_chan_ov,
 				   uint32_t dl_kbps, uint8_t sqm_class,
-				   uint32_t *wed_skipped)
+				   int policy, uint32_t *wed_skipped)
 {
 	uint32_t w10 = old_w10 & ~(AIROHA_FOE_QID_MASK | AIROHA_FOE_SHAPER_MASK);
 	uint32_t qid = sqm_class & 7U;
@@ -951,7 +952,10 @@ static uint32_t sqm_compute_word10(uint32_t old_w10, uint32_t pse_port,
 	else if (sqm_class == NPU_SQM_CLASS_BT)
 		shaper = is_ul ? NPU_SQM_METER_UL_BT : NPU_SQM_METER_DL_BT;
 	else if (pse_port == FE_PSE_PORT_GDM3 && sqm_class < NPU_SQM_CLASS_Q0 && dl_kbps > 0U)
-		shaper = NPU_SQM_METER_DL_CEIL;
+		/* A new unclassified download uses the default ceiling until it
+		 * ages into Bulk. Keep classified Q3 replies out of that bucket. */
+		shaper = policy && sqm_class == NPU_SQM_CLASS_Q3 ?
+			NPU_SQM_METER_DL_POLICY_Q3 : NPU_SQM_METER_DL_CEIL;
 
 	w10 |= (qid << AIROHA_FOE_QID_SHIFT) | (shaper << AIROHA_FOE_SHAPER_SHIFT);
 	return w10;
@@ -1107,7 +1111,7 @@ static void sqm_eval_dynamic_rates(const struct npu_sqm_cfg *cfg,
 				   uint32_t game_active,
 				   uint32_t wan_rx_kbps, uint32_t wan_tx_kbps,
 				   uint32_t lmgr_free_q0, uint32_t lmgr_free_q1,
-				   uint32_t now_ms,
+				   uint32_t now_ms, uint32_t *hold_windows,
 				   uint32_t *dl_bulk, uint32_t *dl_bt,
 				   uint32_t *ul_bulk, uint32_t *ul_bt,
 				   uint32_t *mode_out, uint32_t *reason_out)
@@ -1131,11 +1135,24 @@ static void sqm_eval_dynamic_rates(const struct npu_sqm_cfg *cfg,
 	}
 
 	int high_load = 0;
-	if ((cfg->dl_kbps > 0U && wan_rx_kbps >= (cfg->dl_kbps / 4U) * 3U) ||
-	    (cfg->ul_kbps > 0U && wan_tx_kbps >= (cfg->ul_kbps / 4U) * 3U) ||
+	if ((cfg->dl_kbps > 0U && wan_rx_kbps >= cfg->dl_kbps - cfg->dl_kbps / 4U) ||
+	    (cfg->ul_kbps > 0U && wan_tx_kbps >= cfg->ul_kbps - cfg->ul_kbps / 4U) ||
 	    (lmgr_free_q0 > 0U && lmgr_free_q0 < 512U) ||
 	    (lmgr_free_q1 > 0U && lmgr_free_q1 < 512U))
 		high_load = 1;
+
+	/* An isolated 100 ms dip can otherwise move every aged flow back
+	 * into the default queue and the shared WED ceiling. Require three
+	 * quiet samples to release age pressure. Keep IFC gates independent.
+	 */
+	if (!cfg->auto_demote_en || game_active || rtt_spike)
+		*hold_windows = 0U;
+	else if (high_load)
+		*hold_windows = 2U;
+	else if (*hold_windows) {
+		(*hold_windows)--;
+		high_load = 1;
+	}
 
 	uint32_t bulk_pct, bt_pct, mode, reason;
 	if (game_active) {
@@ -1194,6 +1211,12 @@ static uint32_t sqm_ramp_rate(uint32_t cur, uint32_t target)
 	if (cur + step >= target)
 		return target;
 	return cur + step;
+}
+
+/* Same 15-bit, one-second clock as airoha_ppe_get_entry_idle_time(). */
+static inline uint32_t sqm_game_age(uint32_t now, uint32_t ib1)
+{
+	return (now - ib1) & 0x7fffU;
 }
 
 #ifndef NPU_AUDIT_HOST_TEST
@@ -1282,6 +1305,45 @@ static int ppe_ram_wait(uint32_t ctrl_reg)
 			return 1;
 	}
 	return 0;
+}
+
+/* The CPU shadow can be older than the live SRAM timestamp. Read only
+ * the matched IPv4 UDP game tuples, under both existing access locks.
+ * An unavailable sample retains protection for this sweep. */
+static uint32_t sqm_game_udp_age(uint32_t idx, uint32_t ib1, uint32_t sip,
+				 uint32_t dip, uint32_t ports, uint32_t *budget,
+				 volatile struct npu_audit_sram_lock *lock)
+{
+	volatile struct npu_audit_bakery_lock *bakery =
+		(volatile void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK);
+	uint32_t ppe = idx < 8192U ? PPE1_BASE : PPE2_BASE;
+	uint32_t ctrl = ppe + PPE_RAM_CTRL_OFF, entry = ppe + PPE_RAM_ENTRY_OFF;
+	uint32_t age = sqm_game_age(rd32(FE_BASE + FE_FOE_TS_OFF), ib1);
+
+	if (!age || idx >= NPU_AUDIT_FOE_SRAM_MAX)
+		return age;
+	if (!*budget)
+		return 0U;
+	(*budget)--;
+	if (!foe_bakery_acquire(bakery, 0U))
+		return 0U;
+	if (!sram_lock_acquire(lock)) {
+		foe_bakery_release(bakery, 0U);
+		return 0U;
+	}
+	age = 0U;
+	wr32(ctrl, (idx << 8) | 1U);
+	if (ppe_ram_wait(ctrl)) {
+		uint32_t live = rd32(entry);
+		if (((live >> 25) & 63U) == 48U && rd32(entry + 4U) == sip &&
+		    rd32(entry + 8U) == dip && rd32(entry + 12U) == ports)
+			age = sqm_game_age(rd32(FE_BASE + FE_FOE_TS_OFF), live);
+		else
+			age = 2U;
+	}
+	sram_lock_release(lock);
+	foe_bakery_release(bakery, 0U);
+	return age;
 }
 
 static int clear_foe_dpi_bit(uint32_t foe_hash, uint32_t foe_dram_base,
@@ -1373,7 +1435,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			   volatile struct npu_audit_sram_lock *sram_lock,
 			   uint32_t core_idx, uint32_t wan_pse_port,
 			   uint32_t wan_chan_ov, uint32_t wan_chan_orig,
-			   uint32_t dl_kbps, uint8_t sqm_class, int restore,
+			   uint32_t dl_kbps, uint8_t sqm_class, int policy, int restore,
 			   volatile struct npu_sqm_stats *sqm_stats,
 			   volatile uint8_t *foe_mark, uint32_t exact_seq)
 {
@@ -1404,7 +1466,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t wed_sk = 0U;
 			uint32_t new_w10 = restore ?
 				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
-				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, &wed_sk);
+				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
 			if (new_w10 != old_w10) {
 				wr32(ea + 40U, new_w10);
 				mem_fence();
@@ -1460,7 +1522,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t wed_sk = 0U;
 			uint32_t new_w10 = restore ?
 				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
-				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, &wed_sk);
+				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
 			new_w10 = sqm_ifc_word10(new_w10, exact_seq, words[0], sqm_class, pse_port);
 			if (new_w10 != old_w10) {
 				words[10] = new_w10;
@@ -1609,7 +1671,7 @@ static int sqm_prog_meter(uint32_t qdma_base, uint32_t meter_id,
 static void sqm_disable_all_meters(volatile struct npu_audit_sram_lock *meter_lock,
 				   volatile struct npu_sqm_stats *sqm_stats)
 {
-	for (uint32_t id = NPU_SQM_METER_DL_BULK; id <= NPU_SQM_METER_UL_CEIL; id++) {
+	for (uint32_t id = NPU_SQM_METER_DL_BULK; id <= NPU_SQM_METER_DL_POLICY_Q3; id++) {
 		sqm_prog_meter(QDMA0_BASE, id, 0U, 0U, meter_lock, sqm_stats);
 		sqm_prog_meter(QDMA1_BASE, id, 0U, 0U, meter_lock, sqm_stats);
 	}
@@ -1632,7 +1694,7 @@ static void sqm_restore_all_foe(uint32_t foe_dram_base,
 		if (foe_mark[idx] & 0x08U)
 			sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 					wan_pse_port, wan_chan_ov, wan_chan_orig,
-					0U, 0U, 1, sqm_stats, foe_mark, 0);
+					0U, 0U, 0, 1, sqm_stats, foe_mark, 0);
 		else if (foe_mark[idx])
 			foe_mark[idx] = 0U;
 	}
@@ -2414,12 +2476,13 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	uint32_t acc_class_flows[NPU_SQM_CLASS_COUNT];
 	for (uint32_t c = 0; c < NPU_SQM_CLASS_COUNT; c++)
 		acc_class_flows[c] = 0U;
-	uint32_t acc_game_flows = 0U;
+	uint32_t acc_game_flows = 0U, last_game_poll = 0U, game_budget = 0U;
+	int poll_games = 0, fresh_game = 0;
 	uint32_t was_sqm_en = 0U;
 	uint32_t prev_wan_rx = 0U, prev_wan_tx = 0U;
 	uint32_t prev_lan_tx = 0U, lan_tx_kbps = 0U, lan_gen = 0U;
 	uint32_t cur_dl_bulk = 0U, cur_dl_bt = 0U, cur_ul_bulk = 0U, cur_ul_bt = 0U;
-	uint32_t cur_mode = NPU_SQM_MODE_IDLE;
+	uint32_t cur_mode = NPU_SQM_MODE_IDLE, hold_windows = 0U;
 	int sec_tick = 0;
 
 	/* Arm Peterson meter_lock for kernel rx-meter synchronization */
@@ -2483,6 +2546,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			cur_dl_bulk = cur_dl_bt = cur_ul_bulk = cur_ul_bt = 0U;
 			was_sqm_en = 0U;
 			acc_game_flows = 0U;
+			hold_windows = 0U;
 			cur_mode = NPU_SQM_MODE_IDLE;
 			for (uint32_t cls = 0; cls < NPU_SQM_CLASS_COUNT; cls++)
 				acc_class_flows[cls] = 0U;
@@ -2505,6 +2569,15 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		if (cursor == 0U && (uint32_t)(ts_ms - last_sec_ms) >= 1000U) {
 			sec_tick = 1;
 			last_sec_ms = ts_ms;
+		}
+
+		if (!cursor) {
+			poll_games = sqm_en && (!last_game_poll || ts_ms - last_game_poll >= 100U);
+			if (poll_games) {
+				last_game_poll = ts_ms;
+				game_budget = 32U;
+				fresh_game = 0;
+			}
 		}
 
 		/* Incremental scan: 256 FOE entries per tick from coherent DRAM */
@@ -2564,6 +2637,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						matched = sqm_pol_lookup(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
 									 proto, 4U, stats->uptime_ms, &cls);
 					}
+					int policy = matched;
 					uint32_t exact_seq = 0;
 					if (!matched) {
 						uint8_t base_cls = sqm_port_baseline_class(sport, dport, proto);
@@ -2605,15 +2679,23 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					if (!matched || cls >= NPU_SQM_CLASS_COUNT)
 						cls = NPU_SQM_CLASS_Q3;
 					acc_class_flows[cls]++;
-					if (cls == NPU_SQM_CLASS_GAME)
-						acc_game_flows++;
-					uint32_t want = sqm_compute_word10(data, pse_port, wan_pse, wan_ch_ov, cfg_dl, cls, 0);
+					if (poll_games && cls == NPU_SQM_CLASS_GAME) {
+						uint32_t age = 0U;
+						if (ptype == 0U && proto == 17U)
+							age = sqm_game_udp_age(idx, ib1, sip, dip, ports,
+									       &game_budget, sram_lock);
+						/* Tolerate the second boundary without extending the hold. */
+						if (age <= 1U)
+							acc_game_flows++;
+						fresh_game |= age == 0U;
+					}
+					uint32_t want = sqm_compute_word10(data, pse_port, wan_pse, wan_ch_ov, cfg_dl, cls, policy, 0);
 					want = sqm_ifc_word10(want, exact_seq, ib1, cls, pse_port);
 					if (want != data) {
 						uint8_t previous = foe_mark[idx] & 0x0fU;
 						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 								    wan_pse, wan_ch_ov, wan_ch_orig, cfg_dl,
-								    cls, 0, sqm_stats, foe_mark, exact_seq)) {
+								    cls, policy, 0, sqm_stats, foe_mark, exact_seq)) {
 							sqm_stats->foe_rev_sync++;
 							if (demoted && previous != (0x08U | NPU_SQM_CLASS_BULK))
 								sqm_stats->auto_demoted++;
@@ -2772,9 +2854,11 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					sqm_stats->class_flows[c] = acc_class_flows[c];
 					acc_class_flows[c] = 0U;
 				}
-				sqm_stats->game_flows = acc_game_flows;
-				if (acc_game_flows > 0U)
-					sqm_stats->game_last_ms = ts_ms;
+				if (poll_games) {
+					sqm_stats->game_flows = acc_game_flows;
+					if (fresh_game)
+						sqm_stats->game_last_ms = ts_ms;
+				}
 				acc_game_flows = 0U;
 			}
 			sec_tick = 0;
@@ -2832,8 +2916,10 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 			uint32_t tgt_dl_bulk = 0U, tgt_dl_bt = 0U, tgt_ul_bulk = 0U, tgt_ul_bt = 0U;
 			uint32_t next_mode = NPU_SQM_MODE_IDLE, reason = NPU_SQM_REASON_NONE;
+			if (cfg_copy.gen != sqm_stats->active_gen)
+				hold_windows = 0U;
 			sqm_eval_dynamic_rates(&cfg_copy, g_act, rx_kbps, tx_kbps,
-					       lmgr0, lmgr1, ts_ms,
+					       lmgr0, lmgr1, ts_ms, &hold_windows,
 					       &tgt_dl_bulk, &tgt_dl_bt,
 					       &tgt_ul_bulk, &tgt_ul_bt,
 					       &next_mode, &reason);
@@ -2873,6 +2959,10 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					       &sqm_cfg->meter_lock, sqm_stats);
 				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_UL_CEIL, cfg_copy.ul_kbps, bkt,
 					       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_DL_POLICY_Q3, cfg_copy.dl_kbps, bkt,
+						       &sqm_cfg->meter_lock, sqm_stats);
+				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_DL_POLICY_Q3, cfg_copy.dl_kbps, bkt,
+						       &sqm_cfg->meter_lock, sqm_stats);
 				if (!programmed || sqm_cfg->gen != cfg_copy.gen || !sqm_cfg->enabled)
 					continue;
 				sqm_stats->dl_bucket_kib = next_dl_bulk ? 1U << sqm_bucket_exp_for_rate(next_dl_bulk, bkt) : 0U;
@@ -3375,7 +3465,7 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 							sqm_rewrite_foe(event.foe_hash, foe_base, sram_lock, 2U,
 									sqm_cfg->wan_pse_port, sqm_cfg->wan_chan_override,
 									sqm_cfg->wan_chan_orig, sqm_cfg->dl_kbps,
-									cls, 0, sqm_stats, foe_mark, 0);
+									cls, 1, 0, sqm_stats, foe_mark, 0);
 					}
 				}
 			}

@@ -33,8 +33,20 @@ Use `airoha-npu-audit sqm-status --json` to compare `config_gen` with
 `active_gen`. While `meter_pending` is set, displayed rates and bulk bucket
 sizes are from the last complete update. An SQM apply waits for Core 4
 acknowledgement. Long-connection demotion is opt-in and uses connection age
-during congestion or protection. AN7581 CPU initialization disables per-flow
-byte counters. DSCP marking remains unavailable.
+during congestion or protection. With age demotion enabled, congestion starts
+at 75% utilization or low descriptor headroom. It clears after three quiet
+100 ms samples. Game protection and RTT events take precedence. The IFC
+experiment checks directional pressure independently.
+
+WED downlink keeps QID 0 and its original channel. Starting with 3-r13,
+policy-classified Q3 uses meter 70 so that new unclassified downloads on
+meter 68 cannot consume its tokens during the age wait. Both buckets use
+the configured download rate as separate ceilings. Their aggregate can
+exceed that rate. Bulk and BT still use meters 64 and 65. Game uses 127
+(no meter). Stopping SQM clears meters 64 through 70 on both banks.
+
+AN7581 CPU initialization disables per-flow FOE byte counters. Active DSCP
+marking remains unavailable.
 
 On a warm reboot the reserved RAM can contain the previous session's
 heartbeats and active meters. Check the auxiliary core states alongside

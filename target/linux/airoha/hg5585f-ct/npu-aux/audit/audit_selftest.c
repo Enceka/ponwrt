@@ -512,16 +512,32 @@ int main(int argc, char **argv)
 
 	uint32_t wed_sk = 0;
 	uint32_t w10 = 0x007f0880U; /* dpi=1, ch=1, shaper=0x7f */
-	uint32_t w_game = sqm_compute_word10(w10, 2U, 2U, 0U, 300000U, NPU_SQM_CLASS_GAME, &wed_sk);
+	assert(sqm_game_age(0x7fffU, 0x60007fffU) == 0U);
+	assert(sqm_game_age(0x8000U, 0x60007fffU) == 1U);
+	assert(sqm_game_age(1U, 0x60007fffU) == 2U);
+	assert(sqm_game_age(110U, 0x60000050U) == 30U);
+	uint32_t w_game = sqm_compute_word10(w10, 2U, 2U, 0U, 300000U, NPU_SQM_CLASS_GAME, 0, &wed_sk);
 	assert(((w_game >> 8) & 7U) == 7U && ((w_game >> 16) & 0xffU) == NPU_SQM_METER_NONE && wed_sk == 0U);
-	uint32_t w_bulk_dl = sqm_compute_word10(w10, 9U, 2U, 0U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	uint32_t w_bulk_dl = sqm_compute_word10(w10, 9U, 2U, 0U, 300000U, NPU_SQM_CLASS_BULK, 0, &wed_sk);
 	assert(((w_bulk_dl >> 8) & 7U) == 1U && ((w_bulk_dl >> 16) & 0xffU) == NPU_SQM_METER_DL_BULK);
-	uint32_t w_bulk_ul = sqm_compute_word10(w10, 2U, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	uint32_t w_bulk_ul = sqm_compute_word10(w10, 2U, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, 0, &wed_sk);
 	assert(((w_bulk_ul >> 8) & 7U) == 1U && ((w_bulk_ul >> 11) & 0x1fU) == 2U && ((w_bulk_ul >> 16) & 0xffU) == NPU_SQM_METER_UL_BULK);
-	uint32_t w_wed = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, &wed_sk);
+	uint32_t w_wed = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_BULK, 0, &wed_sk);
 	assert(((w_wed >> 8) & 7U) == 0U && ((w_wed >> 11) & 0x1fU) == 1U && ((w_wed >> 16) & 0xffU) == NPU_SQM_METER_DL_BULK && wed_sk == 1U);
-	uint32_t w_wed_q3 = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_Q3, &wed_sk);
+	uint32_t w_wed_q3 = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_Q3, 0, &wed_sk);
 	assert(((w_wed_q3 >> 8) & 7U) == 0U && ((w_wed_q3 >> 16) & 0xffU) == NPU_SQM_METER_DL_CEIL);
+	uint32_t w_policy = sqm_compute_word10(w10, FE_PSE_PORT_GDM3, 2U, 3U, 300000U, NPU_SQM_CLASS_Q3, 1, &wed_sk);
+	assert((w_policy & ~AIROHA_FOE_SHAPER_MASK) == (w_wed_q3 & ~AIROHA_FOE_SHAPER_MASK));
+	assert(((w_policy >> 16) & 0xffU) == NPU_SQM_METER_DL_POLICY_Q3);
+	for (unsigned cls = 0; cls < NPU_SQM_CLASS_COUNT; cls++) {
+		if (cls != NPU_SQM_CLASS_Q3)
+			assert(sqm_compute_word10(w10, 3, 2, 3, 300000, cls, 0, 0) ==
+			       sqm_compute_word10(w10, 3, 2, 3, 300000, cls, 1, 0));
+		assert(sqm_compute_word10(w10, 9, 2, 3, 300000, cls, 0, 0) ==
+		       sqm_compute_word10(w10, 9, 2, 3, 300000, cls, 1, 0));
+		assert(sqm_compute_word10(w10, 3, 2, 3, 0, cls, 0, 0) ==
+		       sqm_compute_word10(w10, 3, 2, 3, 0, cls, 1, 0));
+	}
 	uint32_t w_rest = sqm_restore_word10(w_bulk_ul, 2U, 2U, 3U, 0U);
 	assert(((w_rest >> 8) & 7U) == 0U && ((w_rest >> 11) & 0x1fU) == 0U && ((w_rest >> 16) & 0xffU) == NPU_SQM_METER_NONE && (w_rest & 0x80U));
 
@@ -545,13 +561,38 @@ int main(int argc, char **argv)
 	scfg.bulk_pct_idle = 95; scfg.bulk_pct_game = 60;
 	scfg.bt_pct_idle = 70; scfg.bt_pct_game = 25;
 	scfg.flags = NPU_SQM_FLAG_RTT_PROBE; scfg.rtt_base_ms = 10; scfg.rtt_thresh_ms = 15;
-	uint32_t dlb, dlt, ulb, ult, mode, reason;
-	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	uint32_t dlb, dlt, ulb, ult, mode, reason, hold = 0;
+	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &hold, &dlb, &dlt, &ulb, &ult, &mode, &reason);
 	assert(mode == NPU_SQM_MODE_IDLE && dlb == 475000 && dlt == 350000 && ulb == 95000);
-	sqm_eval_dynamic_rates(&scfg, 1, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	sqm_eval_dynamic_rates(&scfg, 1, 100000, 10000, 2000, 2000, 5000, &hold, &dlb, &dlt, &ulb, &ult, &mode, &reason);
 	assert(mode == NPU_SQM_MODE_GAME && dlb == 300000 && dlt == 125000 && ulb == 60000);
+	scfg.auto_demote_en = 1;
+	scfg.dl_kbps = 300001;
+#define LOAD(rx, tx, game) sqm_eval_dynamic_rates(&scfg, game, rx, tx, 2000, 2000, 5000, &hold, \
+						   &dlb, &dlt, &ulb, &ult, &mode, &reason)
+	LOAD(225000, 0, 0);
+	assert(mode == NPU_SQM_MODE_IDLE && !hold);
+	LOAD(225001, 0, 0);
+	assert(mode == NPU_SQM_MODE_CONGESTION && hold == 2);
+	LOAD(216199, 0, 0);
+	assert(mode == NPU_SQM_MODE_CONGESTION && hold == 1);
+	LOAD(0, 75000, 0);
+	assert(hold == 2);
+	for (int i = 0; i < 3; i++) {
+		LOAD(0, 0, 0);
+		assert(mode == (i < 2 ? NPU_SQM_MODE_CONGESTION : NPU_SQM_MODE_IDLE));
+	}
+	LOAD(0, 90000, 0);
+	LOAD(0, 90000, 1);
+	assert(mode == NPU_SQM_MODE_GAME && !hold);
+	LOAD(0, 90000, 0);
+	scfg.auto_demote_en = 0;
+	LOAD(0, 0, 0);
+	assert(mode == NPU_SQM_MODE_IDLE && !hold);
+#undef LOAD
+	scfg.dl_kbps = 500000;
 	scfg.rtt_ms = 35;
-	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &dlb, &dlt, &ulb, &ult, &mode, &reason);
+	sqm_eval_dynamic_rates(&scfg, 0, 100000, 10000, 2000, 2000, 5000, &hold, &dlb, &dlt, &ulb, &ult, &mode, &reason);
 	assert(mode == NPU_SQM_MODE_RTT && dlb == 300000);
 	assert(sqm_ramp_rate(300000, 475000) > 300000 && sqm_ramp_rate(300000, 475000) < 475000);
 	assert(sqm_ramp_rate(475000, 300000) == 300000);

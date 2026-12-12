@@ -66,6 +66,21 @@ def main():
         qos = root / 'ppe/sqm_qos'
         qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")
         assert json.loads(run('sqm-status', '--json'))['sqm']['wred'] == [True, False]
+        tx = 'queue_tx qdma=0 ch=2 1 2 3 4 5 6 7 4294967295\n'
+        drop = 'queue_drop qdma=0 ch=2 0 0 0 1 0 0 0 0\n'
+        other = (drop + tx).replace('qdma=0 ch=2', 'qdma=1 ch=0')
+        for lines in (tx+drop, drop+tx, tx, drop, tx+tx+drop, tx+drop+drop,
+                      tx+drop.replace('ch=2', 'ch=0'), (tx+drop).replace('ch=2', 'ch=32'),
+                      tx+drop[:-3]+'\n', tx+drop.rstrip()+' 0\n'):
+            qos.write_text('wred qdma=0 enabled=1\n'+lines+other)
+            for cmd in ('sqm-status', 'snapshot'):
+                counters = json.loads(run(cmd, '--json'))['sqm']
+                armed = lines in (tx+drop, drop+tx)
+                assert counters['queue_armed'] == [armed, True], (lines, counters)
+                assert counters['queue_chan'] == [2 if armed else 0, 0]
+                assert counters['queue_tx'][0][7] == (0xffffffff if armed else 0)
+                assert counters['queue_drop'][0][3] == int(armed)
+                assert counters['queue_drop'][1][3] == 1
         # A warm reboot can leave a complete, apparently active ABI in reserved RAM.
         live = (aux / 'status').read_text()
         stale = memory.copy()
