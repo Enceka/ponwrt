@@ -2,6 +2,11 @@
 #ifndef AN7581_IFC_GATE_H
 #define AN7581_IFC_GATE_H
 
+static inline int ifc_plain_binding(uint32_t ib1, uint32_t ib2, uint32_t data)
+{
+	return !(ib1 & 0x004f0000U) && !(ib2 >> 24) && !(data & 128U);
+}
+
 /* Both legs must pass the policy scan. The kernel verifies each live
  * binding and its peer in SRAM before assigning a counter. */
 static inline int ifc_candidate(uint32_t ib1, uint32_t ib2, uint32_t data,
@@ -9,8 +14,8 @@ static inline int ifc_candidate(uint32_t ib1, uint32_t ib2, uint32_t data,
 {
 	uint32_t pse = (ib2 >> 5) & 15U;
 	return !policy && baseline == NPU_SQM_CLASS_INHERIT && wan == 1U &&
-	       (pse == 1U || pse == 9U) && !(ib2 >> 24) && !(data & 128U) &&
-	       ((ib1 >> 25) & 31U) == 16U && !(ib1 & 0x004f0000U);
+	       (pse == 1U || pse == 9U) && ((ib1 >> 25) & 31U) == 16U &&
+	       ifc_plain_binding(ib1, ib2, data);
 }
 
 /* A duplicated slot must never inherit a different counter's decision. */
@@ -25,14 +30,15 @@ static inline int ifc_owner(volatile const struct npu_ifc_observer *a,
 /* Check both the scan snapshot and the SRAM row held under the PPE lock. */
 static inline int ifc_key_valid(volatile const struct npu_ifc_observer *b,
 		uint32_t idx, uint32_t ib1, uint32_t sip, uint32_t dip,
-		uint32_t ports, uint32_t data, uint32_t pse, uint32_t wan)
+		uint32_t ports, uint32_t data, uint32_t ib2, uint32_t wan)
 {
 	uint32_t dir = b->direction, magic = b->magic;
+	uint32_t pse = (ib2 >> 5) & 15U;
 	return idx < NPU_AUDIT_FOE_SRAM_MAX && b->slot == idx &&
 	       (b->gen_lo || b->gen_hi) && (dir == 1U || dir == 2U) &&
 	       (magic == NPU_IFC_UDP || magic == NPU_IFC_TCP) &&
-	       ((ib1 >> 25) & 63U) == (magic == NPU_IFC_TCP ? 16U : 48U) && !(ib1 & (1U << 22)) &&
-	       !(data & 0x80U) && wan && pse != 3U && (pse == wan) == (dir == 1U) &&
+	       ((ib1 >> 25) & 63U) == (magic == NPU_IFC_TCP ? 16U : 48U) &&
+	       ifc_plain_binding(ib1, ib2, data) && wan && pse != 3U && (pse == wan) == (dir == 1U) &&
 	       b->sip == sip && b->dip == dip && b->ports == ports;
 }
 

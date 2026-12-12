@@ -35,6 +35,22 @@ def build_rfc_quic_packet():
     return b'\0' * 12 + b'\x08\x00' + ip + udp
 
 
+def encapsulate(packet, ipv6, pppoe, tagged):
+    header = packet[:12]
+    if tagged:
+        header += struct.pack('>IHHHH', 0x00010000, 0x88a8, 100, 0x8100, 200)
+    payload = packet[14:]
+    if ipv6:
+        segment = payload[20:]
+        payload = struct.pack('>IHBB8I', 6 << 28, len(segment), payload[9], 64,
+                              0x20010db8, 0, 0, 1, 0x20010db8, 0, 0, 2) + segment
+    if pppoe:
+        header += struct.pack('>HBBHHH', 0x8864, 0x11, 0, 7, len(payload) + 2, 0x0057 if ipv6 else 0x0021)
+    else:
+        header += struct.pack('>H', 0x86dd if ipv6 else 0x0800)
+    return header + payload
+
+
 def core4_machine(binary_path):
     machine = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     for address, size in [(0x84400000, 0x40000), (0x44400000, 0x320000),
@@ -225,9 +241,12 @@ def emulate_core4(binary_path):
             assert not any(machine.mem_read(bitmap + 16 + 2048, 2048))
             machine.mem_write(table, bytes(40 * 80))
             write(config + 64, 1)
-            for index, port, pse in ((31, 47790, 1), (32, 53, 1), (33, 47790, 1), (255, 47791, 3), (16383, 47792, 9)):
+            for index, binding, port, pse in (
+                    (31, 0x61000000, 47790, 1), (32, 0x61000000, 53, 1), (33, 0x21000000, 47790, 1),
+                    (64, 0x21400000, 47790, 1), (65, 0x61400000, 47790, 9),
+                    (66, 0x21010000, 47790, 9), (67, 0x61010000, 47790, 1),
+                    (255, 0x61000000, 47791, 3), (16383, 0x61000000, 47792, 9)):
                 entry = 0x5a300000 + 80 * index
-                binding = 0x21000000 if index == 33 else 0x61000000
                 machine.mem_write(entry, struct.pack('<5I', binding, 0x01010101, 0x02020202,
                                   (45001 << 16) | port, pse << 5))
             for slot, record in v6_policies.items():
@@ -257,12 +276,13 @@ def emulate_core4(binary_path):
 
     run_core4(machine, blob, cycle)
     assert seeded and activity_step == 11 and read(base + 48) == 3, ticks
+    print('Unicorn Core 4 PASS: IFC bitmap excludes PPPoE and VLAN for TCP and UDP')
     print(f'Unicorn Core 4 PASS: {len(v6_cases)} IPv6 TCP/UDP cases, bidirectional Q7, WED Q0 and same-slot address/port isolation')
     print('Unicorn Core 4 PASS: unbound UDP game hold, stale generation, age, retirement and Q3 exclusion')
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
-def emulate_ifc_refresh(binary_path):
+def emulate_ifc_refresh(binary_path, changed=None):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
@@ -271,6 +291,7 @@ def emulate_ifc_refresh(binary_path):
     source, destination, ports = 0x0a0a1402, 0x0a0a1401, 47776 << 16 | 47863
     elapsed = visits = 0
     queues = []
+    injected = []
 
     def write(address, *values):
         machine.mem_write(address, struct.pack(f'<{len(values)}I', *values))
@@ -292,6 +313,10 @@ def emulate_ifc_refresh(binary_path):
             queues.append((read(ctrl + 4 + 40) >> 8) & 7)
         else:
             machine.mem_write(ctrl + 4, bytes(machine.mem_read(entry, 80)))
+            if changed and visits == 1:
+                offset, mask = changed
+                write(ctrl + 4 + offset, read(entry + offset) | mask)
+                injected.append(changed)
         write(address, command | 0x80000000)
 
     def cycle(_machine, address, _size, _data):
@@ -313,6 +338,10 @@ def emulate_ifc_refresh(binary_path):
         if visits == 1:
             assert read(box + 76) == 2
         elif visits == 2:
+            if changed:
+                assert injected == [changed] and not queues and read(entry + 40) == 0x7f0300, (changed, queues)
+                machine.emu_stop()
+                return
             assert queues == [1]
             write(box, 9)
         elif visits == 3:
@@ -347,11 +376,14 @@ def emulate_ifc_refresh(binary_path):
     machine.hook_add(UC_HOOK_MEM_READ, complete_sram, begin=ctrl, end=ctrl + 3)
     machine.hook_add(UC_HOOK_MEM_READ, scan, begin=entry, end=entry + 3)
     run_core4(machine, blob, cycle)
+    if changed:
+        assert visits == 2, (elapsed, visits, queues)
+        return
     assert visits == 18, (elapsed, visits, queues)
     print('Unicorn Core 4 PASS: IFC publication during a scan, revocation and timeout')
 
 
-def emulate_core5(binary_path, quic=False, upgrade=False):
+def emulate_core5(binary_path, quic=False, upgrade=False, ipv6=False, pppoe=False, tagged=False):
     mu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
     for base, size in [
         (0x84400000, 0x40000),
@@ -381,11 +413,18 @@ def emulate_core5(binary_path, quic=False, upgrade=False):
 
     # Inject a bound FOE SRAM slot 0x100 with AIROHA_FOE_DPI set
     foe_sram = [0] * 20
-    foe_sram[0] = (2 << 28) | 0x100
-    foe_sram[1] = 0x0A0A0A0A
-    foe_sram[2] = 0x01010101
-    foe_sram[3] = (54321 << 16) | 443
-    foe_sram[10] = 0x80
+    foe_sram[0] = (2 << 28) | (quic << 30) | (pppoe << 22) | (tagged << 17) | 0x100
+    if ipv6:
+        foe_sram[0] |= 5 << 25
+        foe_sram[1:9] = [0x20010db8, 0, 0, 1, 0x20010db8, 0, 0, 2]
+    else:
+        foe_sram[1:3] = [0x0A0A0A0A, 0x01010101]
+    foe_sram[9 if ipv6 else 3] = (54321 << 16) | 443
+    foe_sram[10] = 0x007f1380
+    expected = foe_sram.copy()
+    expected[10] &= ~0x80
+    shadow = 0x5a300000 + 80 * 0x100
+    mu.mem_write(shadow, struct.pack('<20I', *foe_sram))
 
     # Inject completed TLS ClientHello packet at desc[0]
     pkt = build_rfc_quic_packet() if quic else build_tls_packet(b'audit.test.local')
@@ -394,6 +433,7 @@ def emulate_core5(binary_path, quic=False, upgrade=False):
         sample = bytearray(pkt[:54])
         sample[16:18] = (44).to_bytes(2, 'big')
         packets.insert(0, bytes(sample) + b'\x33\x66\x00\x0a')
+    packets = [encapsulate(packet, ipv6, pppoe, tagged) for packet in packets]
     for index, packet in enumerate(packets):
         address = 0x84628000 + index * 2048
         mu.mem_write(address - 0x40000000, packet)
@@ -445,18 +485,27 @@ def emulate_core5(binary_path, quic=False, upgrade=False):
     assert d['stats']['rx16_crsn_dpi'] == len(packets)
     assert d['stats']['l7_quic' if quic else 'l7_tls'] == 1
     assert d['stats']['dpi_clears_sram'] == 1
-    assert (foe_sram[10] & 0x80) == 0
+    assert foe_sram == expected
+    assert mu.mem_read(shadow, 80) == struct.pack('<20I', *expected)
     event = d['events'][-1]
+    assert event['foe_hash'] == 0x100 and event['dpi_cleared'] == 1
+    assert event['pkt_len'] == len(packets[-1]) and event['ip_ver'] == (6 if ipv6 else 4)
+    addresses = ('2001:db8::1', '2001:db8::2') if ipv6 else ('10.10.10.10', '1.1.1.1')
+    assert (event['src_ip'], event['dst_ip']) == addresses
+    assert (event['src_port'], event['dst_port']) == (54321, 443)
+    assert event['proto'] == ('UDP' if quic else 'TCP')
+    assert event['l7'] == ('QUIC_SNI' if quic else 'TLS_SNI')
     assert event['host'] == ('example.com' if quic else 'audit.test.local')
     if quic:
-        assert event['l7'] == 'QUIC_SNI' and event['flags'] & 1
+        assert event['flags'] & 1
     if upgrade:
-        assert d['events'][0]['l7'] == 'SAMPLE' and event['l7'] == 'TLS_SNI'
+        assert d['events'][0]['l7'] == 'SAMPLE'
         assert d['events'][0]['payload_head'] == '3366000a' and not d['events'][0]['dpi_cleared']
     assert event['payload_head_len'] == 16
     assert rd32(0x1FB54E08) == len(packets) - 1
-    print('Unicorn Core 5 PASS:', 'sample then upgrade' if upgrade else event,
-          'stack bytes=', 0x84414000 - minimum_sp[0])
+    framing = 'DSA/QinQ/PPPoE' if tagged else 'PPPoE' if pppoe else 'Ethernet'
+    print('Unicorn Core 5 PASS:', framing, f"IPv{event['ip_ver']}", event['l7'],
+          'sample then upgrade' if upgrade else event['host'], 'stack bytes=', 0x84414000 - minimum_sp[0])
 
 
 def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False, hot_reload=False):
@@ -591,8 +640,14 @@ if __name__ == '__main__':
     binary = ap.parse_args().binary
     emulate_core4(binary)
     emulate_ifc_refresh(binary)
-    emulate_core5(binary)
-    emulate_core5(binary, quic=True)
+    for changed in ((0, 1 << 16), (0, 1 << 22), (16, 32 << 24), (40, 1 << 7)):
+        emulate_ifc_refresh(binary, changed)
+    print('Unicorn Core 4 PASS: no Q1 write after VLAN, PPPoE, DS or DPI changes in live SRAM')
+    for ipv6 in (False, True):
+        for quic in (False, True):
+            emulate_core5(binary, quic=quic, ipv6=ipv6)
+            emulate_core5(binary, quic=quic, ipv6=ipv6, pppoe=True)
+            emulate_core5(binary, quic=quic, ipv6=ipv6, pppoe=True, tagged=True)
     emulate_core5(binary, upgrade=True)
     emulate_core6(binary)
     emulate_core6(binary, overrun=True)

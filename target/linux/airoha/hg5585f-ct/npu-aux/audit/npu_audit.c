@@ -1565,7 +1565,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 				volatile struct npu_ifc_observer *b = exact_box;
 				if (!b || b->seq != exact_seq || b->ack != exact_seq || b->decision != 2U ||
 				    !ifc_key_valid(b, foe_hash, words[0], words[1], words[2], words[3],
-						   words[10], pse_port, wan_pse_port) || b->seq != exact_seq) {
+						   words[10], ib2, wan_pse_port) || b->seq != exact_seq) {
 					sram_lock_release(sram_lock);
 					foe_bakery_release(bakery, core_idx);
 					return 0;
@@ -2741,7 +2741,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 								lan_gen == sqm_cfg->gen ? lan_tx_kbps : 0U, recent_load);
 							if (ifc->decision == BULK && ts_ms - last_ifc[g] <= 1250U &&
 							    ifc->policy_gen == sqm_cfg->gen &&
-							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, pse_port, wan_pse) &&
+							    ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, ib2, wan_pse) &&
 							    ifc_pressure(ifc->direction, sqm_cfg, sqm_stats, retained) &&
 							    ifc_sample_current(ifc, seen_ifc[g], meters[g].generation, qid)) {
 								map_retained |= retained;

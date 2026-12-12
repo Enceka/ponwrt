@@ -54,7 +54,8 @@ int main(void)
 	b.ack = 0;
 	assert(!ifc_sample_current(&b, 0xfffffffeU, 5, 1));
 	assert(!ifc_sample_current(&b, 0, 5, 1));
-#define VALID() ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 1, 1)
+#define KEY(ib1, ib2, data) ifc_key_valid(&b, 17, ib1, 1, 2, 3, data, ib2, 1)
+#define VALID() KEY(0x60000000, 0x3e224, 0)
 	assert(VALID());
 	b.gen_hi = 0;
 	assert(!VALID());
@@ -65,21 +66,26 @@ int main(void)
 	b.ports++;
 	assert(!VALID());
 	b.ports--;
-	assert(!ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 128, 1, 1));
-	assert(!ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
-	assert(!ifc_key_valid(&b, 17, 0x60400000, 1, 2, 3, 0, 1, 1));
+	assert(!KEY(0x60000000, 0x3e224, 128));
+	assert(!KEY(0x20000000, 0x3e224, 0));
+	assert(!KEY(0x60400000, 0x3e224, 0));
+	assert(!KEY(0x60010000, 0x3e224, 0));
+	assert(!KEY(0x60000000, 0x2003e224, 0));
 	b.magic = NPU_IFC_TCP;
 	assert(!VALID());
-	assert(ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
-	assert(!ifc_key_valid(&b, 17, 0x20400000, 1, 2, 3, 0, 1, 1));
+	assert(KEY(0x20000000, 0x3e224, 0));
+	assert(!KEY(0x20400000, 0x3e224, 0));
+	assert(!KEY(0x20020000, 0x3e224, 0));
+	assert(!KEY(0x20000000, 0x2003e224, 0));
 	b.magic = 0;
 	assert(!VALID());
-	assert(!ifc_key_valid(&b, 17, 0x20000000, 1, 2, 3, 0, 1, 1));
+	assert(!KEY(0x20000000, 0x3e224, 0));
 	b.magic = NPU_IFC_UDP;
 	b.direction = 2;
 	assert(!VALID());
-	assert(ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 2, 1));
-	assert(!ifc_key_valid(&b, 17, 0x60000000, 1, 2, 3, 0, 3, 1));
+	assert(KEY(0x60000000, 2 << 5, 0));
+	assert(KEY(0x60000000, 0x3e320, 0));
+	assert(!KEY(0x60000000, 3 << 5, 0));
 	assert(ifc_pressure(1, &cfg, &st, 0) && !ifc_pressure(2, &cfg, &st, 0));
 	st.wan_tx_kbps--;
 	assert(!ifc_pressure(1, &cfg, &st, 0));
