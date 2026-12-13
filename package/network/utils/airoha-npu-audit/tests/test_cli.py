@@ -65,6 +65,7 @@ def main():
         sqm = json.loads(run('sqm-status', '--json'))['sqm']
         assert sqm['available'] and not sqm['active'] and not sqm['meter_pending']
         assert sqm['config_gen'] == sqm['active_gen'] == 0
+        assert sqm['wed_ch8_kbps'] == 0
         qos = root / 'ppe/sqm_qos'
         qos.write_text("wred qdma=0 enabled=1\nwred qdma=1 enabled=0\n")
         assert json.loads(run('sqm-status', '--json'))['sqm']['wred'] == [True, False]
@@ -134,12 +135,21 @@ def main():
                         ('--ifc-auto', '1', '--wan-pse-port', '1', '--auto-demote', '1')]:
             run('sqm-apply', *invalid, success=False)
             assert qos.read_text().startswith('wred qdma=0')
-        for requested in ('0', '1'):
-            (aux / 'shm').write_bytes(memory)
+        for cap, port, bank in [('999', '1', '0'), ('20001', '1', '0'),
+                                ('1000', '2', '0'), ('1000', '1', '1')]:
+            run('sqm-apply', '--wed-ch8-kbps', cap, '--dl-kbps', '20000',
+                '--wan-pse-port', port, '--wan-bank', bank, success=False)
+            assert (aux / 'shm').read_bytes() == memory and qos.read_text().startswith('wred qdma=0')
+        for requested, cap in [('0', None), ('1', '1000'), ('1', '0'), ('1', '20000')]:
+            automatic.write_text('0\n')
+            initial = memory.copy()
+            struct.pack_into('<4I', initial, 0xc6070, 15000, 7, 8, 9)
+            (aux / 'shm').write_bytes(initial)
+            cap_args = [] if cap is None else ['--wed-ch8-kbps', cap]
             bank = '0' if requested == '1' else '1'
             with subprocess.Popen([str(binary), 'sqm-apply', '--wan-pse-port', '1', '--ifc-auto', requested,
                                    '--wan-bank', bank, '--wan-chan', '2', '--lan-bank', '0', '--lan-chan', '0',
-                                   '--dl-kbps', '20000', '--ul-kbps', '100000', '--bucket-kib', '256']) as proc:
+                                   '--dl-kbps', '20000', '--ul-kbps', '100000', '--bucket-kib', '256', *cap_args]) as proc:
                 with (aux / 'shm').open('r+b', buffering=0) as shared:
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
@@ -154,6 +164,7 @@ def main():
                     shared.write(struct.pack('<II', 1, 1))
                     assert proc.wait(timeout=2) == 0
             assert automatic.read_text() == requested + '\n'
+            assert struct.unpack_from('<4I', (aux / 'shm').read_bytes(), 0xc6070) == (int(cap or 0), 7, 8, 9)
             down = 'chan qdma=0 ch=0 rate_kbps=20000 bucket_kib=50 mode=3\n'
             up = f'chan qdma={bank} ch=2 rate_kbps=100000 bucket_kib=256 mode=3\n'
             unrelated = f'chan qdma={1-int(bank)} ch=2 rate_kbps=100000 bucket_kib=64 mode=3\n'
@@ -165,6 +176,7 @@ def main():
                 for command in ('snapshot', 'sqm-status'):
                     status = json.loads(run(command, '--json'))['sqm']
                     assert status['bucket_kib'] == 256
+                    assert status['wed_ch8_kbps'] == int(cap or 0)
                     assert (status['dl_egress_bucket_kib'], status['ul_egress_bucket_kib']) == expected
         profile = ['sqm-apply', '--wan-bank', '0', '--wan-chan', '2', '--wan-pse-port', '1',
                    '--wan-chan-ov', '3', '--lan-bank', '0', '--lan-chan', '0']

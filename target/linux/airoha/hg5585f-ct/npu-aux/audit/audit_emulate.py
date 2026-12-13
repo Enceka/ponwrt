@@ -409,7 +409,7 @@ def emulate_long_game(binary_path):
     print('Unicorn Core 4 PASS: long UDP Q7, NAT, IFC exclusion, reuse, idle, explicit Q3 and retirement')
 
 
-def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, drain=False):
+def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, drain=False, wed_cap=0):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
@@ -481,7 +481,7 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         if aged and elapsed == 110:
             write(config + 52, 1, 2)
             machine.mem_write(base + 0xf5000 + slot, b'\x20')
-            machine.mem_write(base + 0xf5000 + 16384, b'\x20' * 4)
+            machine.mem_write(base + 0xf5000 + 16384, b'\x20' * 7)
         if drain and elapsed == 110:
             assert not any(machine.mem_read(box + 80, 12))
         if not aged and elapsed in (110, 120, 130, 140):
@@ -564,8 +564,10 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         if aged:
             if visits == 2:
                 assert queues == [1] and read(entry + 40) == 0x7f0100, (queues, hex(read(entry + 40)))
-                values = [read(0x5a440000 + index * 80 + 40) for index in range(4)]
-                assert values == [0x7f1100, 0x421100, 0x400100, 0x400000], list(map(hex, values))
+                values = [read(0x5a440000 + index * 80 + 40) for index in range(10)]
+                expected = [0x7f1100, 0x421100, 0x400100, 0x400000, 0x474000 if wed_cap else 0x404000,
+                            0x404800, 0x404000, 0x474000 if wed_cap else 0x444000, 0x464000, 0x7f4000]
+                assert values == expected, list(map(hex, values))
                 machine.emu_stop()
             return
         if visits == 1:
@@ -611,9 +613,25 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         write(box + 80, 8, 8, 1)
     elif aged:
         write(config + 92, 3, 0, 0, 2)
+        write(config + 112, wed_cap)
         for index, (binding, pse) in enumerate(((0x21000000, 1), (0x61000000, 1),
                                                 (0x21400000, 9), (0x21000000, 3))):
             write(0x5a440000 + index * 80, binding, source, destination, ports + index + 1, pse << 5)
+        for index, (binding, channel) in enumerate(((0x21000000, 8), (0x21000000, 9),
+                                                   (0x61000000, 8), (0x21000000, 8)), start=4):
+            address = 0x5a440000 + index * 80
+            write(address, binding, source, destination, ports + index + 1, 3 << 5)
+            write(address + 40, 0x7f0000 | channel << 11)
+        for index, queue in enumerate((3, 7), start=8):
+            peer = 47863 + index + 1
+            key = (destination ^ (source * 2654435761) ^ (peer << 16 | 47776) ^ (6 * 2246822519)) & 0xffffffff
+            key = ((key ^ (key >> 16)) * 0x7feb352d) & 0xffffffff
+            row = base + 0xe1000 + ((key ^ (key >> 15)) & 2047) * 40
+            machine.mem_write(row, struct.pack('<IIHHBBBB6I', destination, source, peer, 47776,
+                                               6, 4, queue, 1, 0, 2, 0, 65535, 0, 0))
+            address = 0x5a440000 + index * 80
+            write(address, 0x21000000, source, destination, ports + index + 1, 3 << 5)
+            write(address + 40, 0x444000)
     else:
         write(box + 32, 2, slot, source, destination, ports, 7, 0, 7)
     for port in (0x1fb54074, 0x1fb56074):
@@ -631,7 +649,7 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         return
     if aged:
         assert visits == 2, (elapsed, visits, queues)
-        print('Unicorn Core 4 PASS: aged TCP in SRAM and DRAM, WAN remap, UDP, PPPoE and WED meters')
+        print('Unicorn Core 4 PASS: aged TCP, WAN remap, UDP, PPPoE, WED channels 8/9, Q3 and game policies, cap', wed_cap)
         return
     if changed:
         assert visits == 2, (elapsed, visits, queues)
@@ -899,6 +917,7 @@ if __name__ == '__main__':
     emulate_long_game(binary)
     emulate_ifc_refresh(binary, drain=True)
     emulate_ifc_refresh(binary, aged=True)
+    emulate_ifc_refresh(binary, aged=True, wed_cap=10000)
     emulate_ifc_refresh(binary, game_dip=True)
     emulate_ifc_refresh(binary)
     for changed in ((0, 1 << 16), (0, 1 << 22), (16, 32 << 24), (40, 1 << 7)):

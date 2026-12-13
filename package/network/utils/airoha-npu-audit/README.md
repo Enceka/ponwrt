@@ -18,6 +18,21 @@ collection pauses. Enabling audit again
 starts a new session. Port scan and fanout thresholds accept 5 through 32
 distinct values. Higher legacy settings are capped at 32 on service start.
 
+On CT, set `option sqm_wed_ch8_kbps '60000'` in the `sqm` section or add
+`--wed-ch8-kbps 60000` to the full CT `sqm-apply` profile to cap
+ordinary IPv4 TCP downloads on 2.4 GHz GDM3 channel 8. A nonzero cap requires
+WAN PSE port 1, bank 0 and a rate from 1000 through `dl_kbps` inclusive.
+Zero (the default) or omitting the CLI option on the next apply clears the cap.
+`sqm-status --json` and `snapshot --json` report it as `sqm.wed_ch8_kbps`.
+
+Firmware shares Meter 71 between Q3 traffic without an explicit policy and
+automatically demoted Bulk traffic on this channel. The meter uses the lower
+of the configured cap and the dynamic downlink Bulk rate. Gaming traffic,
+explicit policies, UDP and 5 GHz traffic keep their existing treatment.
+The cap applies across stations even when no game is active. A 32 KiB
+bucket limits bursts. At 60000 kbps on a CT with a 20 MHz channel,
+four simultaneous TCP downloads delivered 51–52 Mbps in aggregate.
+
 On CT kernels with the optional IFC observer, `sqm-stop`, `sqm-apply` and
 service shutdown first cancel a pending or active measurement. Persistent
 scheduling uses `ppe/ifc_auto`, including during overflow backoff. Timed

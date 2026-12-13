@@ -912,7 +912,7 @@ static void print_sqm(const struct snapshot *snapshot)
 	printf("\"ifc_auto_supported\":%s,", access(IFC_AUTO, R_OK | W_OK) ? "false" : "true");
 	printf("\"available\":%s,\"enabled\":%s,\"active\":%s,\"mode_state\":%u,\"mode_name\":\"%s\","
 	       "\"last_adjust_reason\":%u,\"reason_name\":\"%s\",\"last_adjust_ms\":%u,\"adjust_count\":%u,"
-	       "\"ul_kbps\":%u,\"dl_kbps\":%u,\"bulk_pct_idle\":%u,\"bulk_pct_game\":%u,"
+	       "\"ul_kbps\":%u,\"dl_kbps\":%u,\"wed_ch8_kbps\":%u,\"bulk_pct_idle\":%u,\"bulk_pct_game\":%u,"
 	       "\"bt_pct_idle\":%u,\"bt_pct_game\":%u,\"bucket_kib\":%u,\"auto_demote_en\":%s,"
 	       "\"auto_demote_sec\":%u,\"game_hold_ms\":%u,\"wan_pse_port\":%u,\"wan_gdm_idx\":%u,"
 	       "\"flags\":%u,\"rtt_ms\":%u,\"rtt_base_ms\":%u,\"rtt_thresh_ms\":%u,"
@@ -926,7 +926,7 @@ static void print_sqm(const struct snapshot *snapshot)
 	       snapshot->have_sqm ? "true" : "false", c->enabled ? "true" : "false", s->active ? "true" : "false",
 	       s->mode_state, sqm_mode_name(s->mode_state),
 	       s->last_adjust_reason, sqm_reason_name(s->last_adjust_reason), s->last_adjust_ms, s->adjust_count,
-	       c->ul_kbps, c->dl_kbps, c->bulk_pct_idle, c->bulk_pct_game,
+	       c->ul_kbps, c->dl_kbps, c->wed_ch8_kbps, c->bulk_pct_idle, c->bulk_pct_game,
 	       c->bt_pct_idle, c->bt_pct_game, c->bucket_kib, c->auto_demote_en ? "true" : "false",
 	       c->auto_demote_sec, c->game_hold_ms, c->wan_pse_port, c->wan_gdm_idx,
 	       c->flags, c->rtt_ms, c->rtt_base_ms, c->rtt_thresh_ms,
@@ -1106,7 +1106,7 @@ static void print_json(const struct snapshot *snapshot, bool full, uint32_t limi
 }
 
 struct sqm_apply_args {
-	uint32_t ul_kbps, dl_kbps;
+	uint32_t ul_kbps, dl_kbps, wed_ch8_kbps;
 	uint32_t bulk_idle, bulk_game, bt_idle, bt_game;
 	uint32_t bucket_kib, auto_demote, auto_demote_sec, game_hold_ms, ifc_auto;
 	int wan_bank, wan_chan, wan_pse_port, wan_gdm_idx;
@@ -1195,6 +1195,8 @@ static int sqm_apply(const struct sqm_apply_args *a)
 		(a->lan_bank != wan_bank || a->lan_chan != wan_chan);
 
 	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark ||
+	    (a->wed_ch8_kbps && (a->wed_ch8_kbps < 1000 || a->wed_ch8_kbps > a->dl_kbps ||
+	                         wan_pse != 1 || wan_bank != 0)) ||
 	    (a->ifc_auto && (a->auto_demote || wan_pse != 1))) {
 		errno = EINVAL;
 		return -1;
@@ -1232,6 +1234,7 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	cfg.rtt_ms = cfg.rtt_ts_ms = 0;
 	cfg.ul_kbps = a->ul_kbps;
 	cfg.dl_kbps = a->dl_kbps;
+	cfg.wed_ch8_kbps = a->wed_ch8_kbps;
 	cfg.bulk_pct_idle = a->bulk_idle;
 	cfg.bulk_pct_game = a->bulk_game;
 	cfg.bt_pct_idle = a->bt_idle;
@@ -1414,7 +1417,7 @@ static void usage(const char *program)
 	fprintf(stderr, "Usage: %s start [--firmware PATH] [--dpi-mode 0|1|2] [--audit 0|1] [--wan-pse-port N] [--port-scan 5..32] [--fanout 5..32] [--flow-flood N] [--max-sample-pkts 1..63] [--rules FILE] [--oaf-db PATH] [--oaf-cfg PATH]\n"
 	        "       %s stop | rules-load FILE | status [--json] | snapshot [--json] [--limit 0..512]\n"
 	        "       %s compile-db CFG DB | oaf-load [--db PATH] [--cfg PATH] | oaf-clear\n"
-	        "       %s sqm-apply [--ul-kbps N] [--dl-kbps N] [--bulk-idle PCT] [--bulk-game PCT] [--bt-idle PCT] [--bt-game PCT] [--bucket-kib N] [--auto-demote 0|1] [--ifc-auto 0|1] [--game-hold-ms N] [--wan-bank 0|1] [--wan-chan N] [--wan-pse-port N] [--wan-gdm-idx 0..3] [--lan-bank 0|1] [--lan-chan N] [--wred 0|1] [--rtt-probe 0|1] [--rtt-thresh-ms N]\n"
+	        "       %s sqm-apply [--ul-kbps N] [--dl-kbps N] [--wed-ch8-kbps N] [--bulk-idle PCT] [--bulk-game PCT] [--bt-idle PCT] [--bt-game PCT] [--bucket-kib N] [--auto-demote 0|1] [--ifc-auto 0|1] [--game-hold-ms N] [--wan-bank 0|1] [--wan-chan N] [--wan-pse-port N] [--wan-gdm-idx 0..3] [--lan-bank 0|1] [--lan-chan N] [--wred 0|1] [--rtt-probe 0|1] [--rtt-thresh-ms N]\n"
 	        "       %s sqm-stop | sqm-status [--json] | sqm-rtt RTT_MS [BASE_MS]\n", program, program, program, program, program);
 }
 
@@ -1442,6 +1445,7 @@ int main(int argc, char **argv)
 		{ "dscp-mark", required_argument, NULL, 1021 },
 		{ "wan-chan-ov", required_argument, NULL, 1022 }, { "wan-chan-orig", required_argument, NULL, 1023 },
 		{ "ifc-auto", required_argument, NULL, 1025 },
+		{ "wed-ch8-kbps", required_argument, NULL, 1026 },
 		{ NULL, 0, NULL, 0 }
 	};
 	if (argc < 2) {
@@ -1530,6 +1534,7 @@ int main(int argc, char **argv)
 			case 1022: if (number(optarg, 0, 32, &sq.wan_chan_ov)) goto invalid; break;
 			case 1023: if (number(optarg, 0, 31, &sq.wan_chan_orig)) goto invalid; break;
 			case 1025: if (number(optarg, 0, 1, &sq.ifc_auto)) goto invalid; break;
+			case 1026: if (number(optarg, 0, 10000000, &sq.wed_ch8_kbps)) goto invalid; break;
 			default: goto invalid;
 			}
 		} else goto invalid;

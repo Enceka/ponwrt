@@ -441,6 +441,7 @@ struct npu_audit_oaf_telem {
 #define NPU_SQM_METER_DL_CEIL		68U
 #define NPU_SQM_METER_UL_CEIL		69U
 #define NPU_SQM_METER_DL_POLICY_Q3	70U
+#define NPU_SQM_METER_WED_CH8		71U
 #define NPU_SQM_METER_NONE		0x7fU
 
 #define NPU_SQM_FLAG_DSCP_MARK		0x00000001U
@@ -503,7 +504,8 @@ struct npu_sqm_cfg {
 	uint32_t wan_bank;
 	uint32_t wan_chan;
 	uint32_t lan_qdma0_chan;    /* 0=absent, 1..32=shaped channel plus one */
-	uint32_t reserved[4];
+	uint32_t wed_ch8_kbps;
+	uint32_t reserved[3];
 };
 
 /* Offset 0xC7000 (256 bytes) */

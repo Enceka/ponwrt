@@ -970,6 +970,11 @@ static inline uint32_t sqm_binding_word10(uint32_t data, uint32_t ib1, uint32_t 
 	uint32_t w10 = sqm_compute_word10(data, pse, wan, override, dl_kbps, cls, policy, wed_skipped);
 	uint32_t chan = (w10 & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT;
 
+	if (pse == FE_PSE_PORT_GDM3 && chan == 8U && wan == 1U && dl_kbps && !policy &&
+	    (cls == NPU_SQM_CLASS_Q3 || cls == NPU_SQM_CLASS_BULK) &&
+	    !(ib1 & ((7U << 25) | (1U << 30))) && ifc_plain_binding(ib1, ib2, data) &&
+	    cfg->wed_ch8_kbps && cfg->wan_bank == 0U)
+		return (w10 & ~AIROHA_FOE_SHAPER_MASK) | (NPU_SQM_METER_WED_CH8 << AIROHA_FOE_SHAPER_SHIFT);
 	if (ifc_plain_binding(ib1, ib2, data) && sqm_tcp_shaped(cfg, !policy, ib1, cls, pse, chan))
 		w10 = (w10 & ~AIROHA_FOE_SHAPER_MASK) | (NPU_SQM_METER_NONE << AIROHA_FOE_SHAPER_SHIFT);
 	return w10;
@@ -1724,7 +1729,8 @@ static int sqm_prog_meter(uint32_t qdma_base, uint32_t meter_id,
 		if (!fast_tick)
 			fast_tick = 125U;
 		uint32_t token_rate = sqm_meter_rate_encode(rate_kbps, fast_tick);
-		uint32_t exp = sqm_bucket_exp_for_rate(rate_kbps, bucket_kib);
+		uint32_t exp = meter_id == NPU_SQM_METER_WED_CH8 ? sqm_meter_bucket_exp(bucket_kib) :
+			sqm_bucket_exp_for_rate(rate_kbps, bucket_kib);
 
 		/* BIT(2) = TRTCM_METER_MODE (enabled, byte mode, fast tick) */
 		ok &= qdma_rl_write_verify(qdma_base, meter_id, 0U, 4U, 0U, 1);
@@ -1764,6 +1770,7 @@ static void sqm_disable_all_meters(volatile struct npu_audit_sram_lock *meter_lo
 		sqm_prog_meter(QDMA0_BASE, id, 0U, 0U, meter_lock, sqm_stats);
 		sqm_prog_meter(QDMA1_BASE, id, 0U, 0U, meter_lock, sqm_stats);
 	}
+	sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_WED_CH8, 0U, 0U, meter_lock, sqm_stats);
 	sqm_stats->qdma0_bulk_kbps = 0U;
 	sqm_stats->qdma0_bt_kbps = 0U;
 	sqm_stats->qdma1_bulk_kbps = 0U;
@@ -3169,6 +3176,11 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						       &sqm_cfg->meter_lock, sqm_stats);
 				programmed &= sqm_prog_meter(QDMA1_BASE, NPU_SQM_METER_DL_POLICY_Q3, cfg_copy.dl_kbps, bkt,
 						       &sqm_cfg->meter_lock, sqm_stats);
+				if (cfg_copy.wed_ch8_kbps) {
+					uint32_t rate = cfg_copy.wed_ch8_kbps < next_dl_bulk ? cfg_copy.wed_ch8_kbps : next_dl_bulk;
+					programmed &= sqm_prog_meter(QDMA0_BASE, NPU_SQM_METER_WED_CH8, rate, 32U,
+								     &sqm_cfg->meter_lock, sqm_stats);
+				}
 				if (!programmed || sqm_cfg->gen != cfg_copy.gen || !sqm_cfg->enabled)
 					continue;
 				sqm_stats->dl_bucket_kib = next_dl_bulk ? 1U << sqm_bucket_exp_for_rate(next_dl_bulk, bkt) : 0U;

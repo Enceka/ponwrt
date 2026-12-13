@@ -34,6 +34,7 @@ load_settings() {
 	fi
 	sqm_ul="$(uci -q get airoha_npu_audit.@sqm[0].ul_kbps || echo 100000)"
 	sqm_dl="$(uci -q get airoha_npu_audit.@sqm[0].dl_kbps || echo 500000)"
+	sqm_wed_ch8_kbps="$(uci -q get airoha_npu_audit.@sqm[0].sqm_wed_ch8_kbps || echo 0)"
 	sqm_bulk_idle="$(uci -q get airoha_npu_audit.@sqm[0].bulk_pct_idle || echo 95)"
 	sqm_bulk_game="$(uci -q get airoha_npu_audit.@sqm[0].bulk_pct_game || echo 60)"
 	sqm_bt_idle="$(uci -q get airoha_npu_audit.@sqm[0].bt_pct_idle || echo 70)"
@@ -218,6 +219,7 @@ apply_sqm() {
 		fi
 		"$CLI" sqm-apply \
 			--ul-kbps "$sqm_ul" --dl-kbps "$sqm_dl" \
+			--wed-ch8-kbps "$sqm_wed_ch8_kbps" \
 			--bulk-idle "$sqm_bulk_idle" --bulk-game "$sqm_bulk_game" \
 			--bt-idle "$sqm_bt_idle" --bt-game "$sqm_bt_game" \
 			--bucket-kib "$sqm_bucket" --auto-demote "$sqm_demote" \
