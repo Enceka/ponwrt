@@ -27,6 +27,11 @@ load_settings() {
 	settings="$enabled $dpi_mode $port_scan $fanout $flow_flood $samples"
 
 	sqm_enabled="$(uci -q get airoha_npu_audit.@sqm[0].enabled || echo 0)"
+	sqm_preserve_ecn="$(uci -q get airoha_npu_audit.@sqm[0].preserve_ecn || echo 0)"
+	if [ -e /sys/kernel/debug/ppe/preserve_ecn ]; then
+		[ "$sqm_preserve_ecn" = 1 ] || sqm_preserve_ecn=0
+		echo "$sqm_preserve_ecn" > /sys/kernel/debug/ppe/preserve_ecn || return 1
+	fi
 	sqm_ul="$(uci -q get airoha_npu_audit.@sqm[0].ul_kbps || echo 100000)"
 	sqm_dl="$(uci -q get airoha_npu_audit.@sqm[0].dl_kbps || echo 500000)"
 	sqm_bulk_idle="$(uci -q get airoha_npu_audit.@sqm[0].bulk_pct_idle || echo 95)"
@@ -241,7 +246,7 @@ ppe_ready() {
 }
 
 boot() {
-	load_settings
+	load_settings || return 1
 	[ "$enabled" = 1 ] || [ "$sqm_enabled" = 1 ] || return 0
 	if [ ! -r "$PPE_CONFIG" ] || [ ! -e /sys/kernel/debug/airoha_npu_aux/shm ] || ppe_ready; then
 		start
@@ -287,7 +292,7 @@ start() {
 }
 
 start_engine() {
-	load_settings
+	load_settings || return 1
 	[ "$enabled" = 1 ] || [ "$sqm_enabled" = 1 ] || return 0
 	generate_rules || return 1
 	detect_wan_hw || wan_pse=0
@@ -307,7 +312,7 @@ stop() {
 }
 
 reload() {
-	load_settings
+	load_settings || return 1
 	if [ "$enabled" != 1 ] && [ "$sqm_enabled" != 1 ]; then
 		stop
 		return $?
