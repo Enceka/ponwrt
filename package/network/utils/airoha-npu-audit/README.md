@@ -35,6 +35,15 @@ choice through `sqm-apply --ifc-auto 1` and waits for the new policy
 generation before requesting both directions. Reload re-arms the scheduler
 when configured. `sqm-status --json` exposes `sqm.ifc_auto_supported`.
 
+Starting with 3-r28, a game can trigger IFC measurement below 75% WAN
+utilization. Core 4 estimates potential payload in each direction by
+subtracting the minimum Ethernet, IPv4 and UDP headers (42 bytes per
+packet) from the WAN byte counters. A direction enters the game scan at
+10 Mbps and stays eligible down to 5 Mbps. A confirmed bulk flow keeps
+its direction eligible through brief dips while its IFC sample and
+binding remain valid. Only the per-flow IFC counters qualify a flow for
+Q1. Both directions still share the 15-second rotation when eligible.
+
 IPv6 five-tuple flows use a separate 512-slot bidirectional policy cache.
 Client accounting uses the resolved WAN PSE egress port to select outbound
 IPv6 flows. The service skips IPv6 client accounting without a known WAN

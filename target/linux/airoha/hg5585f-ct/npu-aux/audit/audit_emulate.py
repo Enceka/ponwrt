@@ -258,6 +258,10 @@ def emulate_core4(binary_path):
                     write(entry + 40, data | (7 << 8))
         if read(base + 48) == 2:
             assert step == 14
+            write(0x1fb50604, (ticks * 2000) & 0xffffffff)
+            write(0x1fb5060c, (ticks * 132000) & 0xffffffff)
+            write(0x1fb50648, (ticks * 125) & 0xffffffff)
+            write(0x1fb5065c, (ticks * 160000) & 0xffffffff)
             for label, entry, pse, queue, channel in v6_cases:
                 data = read(entry + 40)
                 actual = ((data >> 8) & 7, (data >> 11) & 31, (data >> 16) & 255)
@@ -270,19 +274,21 @@ def emulate_core4(binary_path):
             bitmap = base + 0xfe000
             assert read(bitmap + 4) == 2 and read(bitmap + 8) == 7, (read(bitmap+4), read(bitmap+8), ticks, elapsed)
             assert read(bitmap + 16) == read(bitmap + 16 + 511 * 4) == 1 << 31
-            assert read(bitmap + 12) & 4 and read(bitmap + 20) == 2
+            assert read(stats + 8) and read(stats + 60) == 12800 and read(stats + 64) == 10560
+            assert read(bitmap + 12) == 6 and read(bitmap + 20) == 2
             assert not any(machine.mem_read(bitmap + 24, 509 * 4))
             machine.emu_stop()
 
     run_core4(machine, blob, cycle)
     assert seeded and activity_step == 11 and read(base + 48) == 3, ticks
     print('Unicorn Core 4 PASS: IFC bitmap excludes PPPoE and VLAN for TCP and UDP')
+    print('Unicorn Core 4 PASS: game protection schedules a sub-cap download and skips reverse ACKs')
     print(f'Unicorn Core 4 PASS: {len(v6_cases)} IPv6 TCP/UDP cases, bidirectional Q7, WED Q0 and same-slot address/port isolation')
     print('Unicorn Core 4 PASS: unbound UDP game hold, stale generation, age, retirement and Q3 exclusion')
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
-def emulate_ifc_refresh(binary_path, changed=None, aged=False):
+def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
@@ -325,7 +331,9 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False):
         register = (read(address) >> 7) & 31
         machine.reg_write(UC_RISCV_REG_X0 + register, (elapsed * 800000) & 0xffffffff)
         machine.reg_write(UC_RISCV_REG_PC, address + 4)
-        write(0x1fb5065c, elapsed * 2250)
+        write(0x1fb5065c, min(elapsed, 145) * 2250 if game_dip else elapsed * 2250)
+        if game_dip and elapsed == 130:
+            write(stats + 16, read(base + 0xcfc00 + 16))
         if aged and elapsed == 110:
             write(config + 52, 1, 2)
             machine.mem_write(base + 0xf5000 + slot, b'\x20')
@@ -338,7 +346,17 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False):
         if elapsed < 140:
             return
         visits += 1
-        assert read(stats + 60) >= 15000 and read(stats + 4) == 7
+        assert read(stats + 4) == 7
+        if game_dip and visits >= 2:
+            if visits == 4:
+                assert read(stats + 8) and not read(stats + 60)
+                assert queues == [1] and read(base + 0xfe000 + 12) == 6
+                write(box + 32, 0)
+            elif visits == 6:
+                assert queues == [1, 3] and read(base + 0xfe000 + 12) == 4
+                machine.emu_stop()
+            return
+        assert read(stats + 60) >= 15000
         if aged:
             if visits == 2:
                 assert queues == [1] and read(entry + 40) == 0x7f0100, (queues, hex(read(entry + 40)))
@@ -393,6 +411,10 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False):
     machine.hook_add(UC_HOOK_MEM_READ, complete_sram, begin=ctrl, end=ctrl + 3)
     machine.hook_add(UC_HOOK_MEM_READ, scan, begin=entry, end=entry + 3)
     run_core4(machine, blob, cycle)
+    if game_dip:
+        assert visits == 6, (elapsed, visits, queues)
+        print('Unicorn Core 4 PASS: game load dip retains confirmed IFC direction until revocation')
+        return
     if aged:
         assert visits == 2, (elapsed, visits, queues)
         print('Unicorn Core 4 PASS: aged TCP in SRAM and DRAM, WAN remap, UDP, PPPoE and WED meters')
@@ -661,6 +683,7 @@ if __name__ == '__main__':
     binary = ap.parse_args().binary
     emulate_core4(binary)
     emulate_ifc_refresh(binary, aged=True)
+    emulate_ifc_refresh(binary, game_dip=True)
     emulate_ifc_refresh(binary)
     for changed in ((0, 1 << 16), (0, 1 << 22), (16, 32 << 24), (40, 1 << 7)):
         emulate_ifc_refresh(binary, changed)

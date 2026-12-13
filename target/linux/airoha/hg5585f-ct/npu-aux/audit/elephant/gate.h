@@ -60,13 +60,31 @@ static inline int ifc_pressure_ready(volatile const struct npu_sqm_cfg *cfg,
 	return cfg->enabled && stats->active && cfg->gen == stats->active_gen && !stats->meter_pending;
 }
 
-static inline int ifc_pressure(uint32_t direction, volatile const struct npu_sqm_cfg *cfg,
-		volatile const struct npu_sqm_stats *stats, uint32_t retained)
+#define IFC_BULK_KBPS 10000U
+
+static inline int ifc_game_demand(uint32_t bytes, uint32_t packets, uint32_t elapsed_ms,
+		int previous)
+{
+	uint32_t threshold = previous ? IFC_BULK_KBPS / 2U : IFC_BULK_KBPS;
+	uint32_t min_headers = 14U + 20U + 8U;
+	return elapsed_ms && elapsed_ms < 300U &&
+	       bytes >= (uint64_t)packets * min_headers + threshold * elapsed_ms / 8U;
+}
+
+static inline int ifc_direction_pressure(uint32_t direction, volatile const struct npu_sqm_cfg *cfg,
+		volatile const struct npu_sqm_stats *stats, uint32_t retained, uint32_t game_mask)
 {
 	uint32_t cap = direction == 1U ? cfg->ul_kbps : cfg->dl_kbps;
 	uint32_t rate = direction == 1U ? stats->wan_tx_kbps : stats->wan_rx_kbps;
 	return (direction == 1U || direction == 2U) && ifc_pressure_ready(cfg, stats) && cap &&
-	       (stats->game_active || rate >= cap - cap / 4U || (retained & direction));
+	       (rate >= cap - cap / 4U || (retained & direction) ||
+		(stats->game_active && (game_mask & direction)));
+}
+
+static inline int ifc_pressure(uint32_t direction, volatile const struct npu_sqm_cfg *cfg,
+		volatile const struct npu_sqm_stats *stats, uint32_t retained)
+{
+	return ifc_direction_pressure(direction, cfg, stats, retained, 3U);
 }
 
 struct ifc_load_history {

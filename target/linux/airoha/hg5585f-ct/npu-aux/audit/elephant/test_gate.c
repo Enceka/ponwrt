@@ -4,8 +4,43 @@
 #include "../npu_audit_abi.h"
 #include "gate.h"
 
+static void test_game_directions(void)
+{
+	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 100000, .dl_kbps = 300000 };
+	struct npu_sqm_stats stats = { .active = 1, .active_gen = 7, .game_active = 1,
+		.wan_tx_kbps = 10560, .wan_rx_kbps = 272000 };
+	assert(!ifc_game_demand(132000, 2000, 100, 0));
+	assert(!ifc_game_demand(132000, 2000, 100, 1));
+	assert(ifc_game_demand(3400000, 2384, 100, 0));
+	assert(!ifc_game_demand(167000 - 1, 1000, 100, 0));
+	assert(ifc_game_demand(167000, 1000, 100, 0));
+	assert(ifc_game_demand(104500, 1000, 100, 1));
+	assert(!ifc_game_demand(104499, 1000, 100, 1));
+	assert(!ifc_game_demand(3400000, 2384, 300, 1));
+	assert(!ifc_game_demand(3400000, 2384, 0, 0));
+	assert(!ifc_game_demand(3400000, 0xffffffffU, 100, 0));
+	assert(!ifc_direction_pressure(1, &cfg, &stats, 0, 2));
+	assert(ifc_direction_pressure(2, &cfg, &stats, 0, 0));
+	stats.wan_rx_kbps = 12000;
+	for (uint32_t mask = 0; mask <= 3; mask++) {
+		assert(ifc_direction_pressure(1, &cfg, &stats, 0, mask) == !!(mask & 1));
+		assert(ifc_direction_pressure(2, &cfg, &stats, 0, mask) == !!(mask & 2));
+	}
+	assert(ifc_pressure(1, &cfg, &stats, 0) && ifc_pressure(2, &cfg, &stats, 0));
+	stats.game_active = 0;
+	assert(!ifc_direction_pressure(2, &cfg, &stats, 0, 3));
+	assert(ifc_direction_pressure(2, &cfg, &stats, 2, 0));
+	stats.game_active = 1;
+	stats.meter_pending = 1;
+	assert(!ifc_direction_pressure(1, &cfg, &stats, 1, 3));
+	stats.meter_pending = 0;
+	cfg.gen++;
+	assert(!ifc_direction_pressure(2, &cfg, &stats, 2, 3));
+}
+
 int main(void)
 {
+	test_game_directions();
 	struct npu_ifc_observer b = { .magic = NPU_IFC_UDP, .direction = 1, .slot = 17, .sip = 1,
 		.dip = 2, .ports = 3, .gen_hi = 1 };
 	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 20000, .dl_kbps = 300000 };
