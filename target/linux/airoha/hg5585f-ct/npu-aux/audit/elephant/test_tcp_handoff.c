@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "../npu_audit_abi.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -85,6 +86,7 @@ static struct airoha_gdm_port port;
 static struct airoha_gdm_dev device;
 static u32 bank, channel, reads, writes, warnings, fail_write, fail_read, q1_tick, runs;
 static bool change_policy, busy, no_ack;
+static u32 *change_after_arm;
 static u32 decision, rewrite_tick, revoke_tick, drop_tick, ticks, free_count;
 static ktime_t now_us;
 static u32 *box;
@@ -112,6 +114,8 @@ static void airoha_qdma_rmw(struct airoha_qdma *qdma, u32 slot, u32 mask, u32 va
 	if (++writes == 1) {
 		assert(FIELD_GET(mask, value) == 6 && !box[8]);
 		assert(box[17] == box[0] && box[19] == 2);
+		if (change_after_arm)
+			(*change_after_arm)++;
 	}
 	if (writes != fail_write && fail_write != UINT32_MAX)
 		*word = (*word & ~mask) | value;
@@ -137,6 +141,16 @@ static u32 airoha_qdma_rr(struct airoha_qdma *qdma, u32 slot)
 
 static struct airoha_ifc groups[IFC_CAPACITY], *group;
 static u32 shm[(IFC_BOX - 0x5e6010) / sizeof(u32) + 64];
+
+static void set_pressure(u32 tx, u32 rx, bool game, bool pending)
+{
+	struct npu_sqm_stats stats = {
+		.active = 1, .active_gen = 7, .game_active = game,
+		.wan_tx_kbps = tx, .wan_rx_kbps = rx, .meter_pending = pending,
+	};
+
+	memcpy(shm + (0x5e7000 - 0x5e6010) / sizeof(u32), &stats, sizeof(stats));
+}
 
 static u32 *ifc_box(struct airoha_ifc *head)
 {
@@ -203,6 +217,9 @@ static void setup(u32 direction, u32 index)
 	group->direction = direction;
 	group->automatic = group->bounded = group->tcp = group->migrated = true;
 	group->policy_gen = shm[0] = 7;
+	shm[1] = 1;
+	shm[2] = shm[3] = 20000;
+	set_pressure(15000, 15000, false, false);
 	for (int slot = 0; slot < 2; slot++) {
 		group->pair[slot].slot = slot;
 		group->pair[slot].qid = 3;
@@ -225,6 +242,7 @@ static void setup(u32 direction, u32 index)
 	now_us = ticks = revoke_tick = drop_tick = reads = writes = warnings = fail_write = 0;
 	q1_tick = fail_read = 0;
 	change_policy = busy = no_ack = false;
+	change_after_arm = NULL;
 }
 
 static void run(void)
@@ -296,6 +314,32 @@ int main(void)
 	no_ack = true;
 	run();
 	assert(!box[8] && !reads && !writes && now_us == 15000);
+
+	for (int index = 0; index < 2; index++) {
+		for (int direction = 0; direction < 2; direction++) {
+			setup(direction, index);
+			set_pressure(direction ? 20000 : 2820, direction ? 2820 : 20000, false, false);
+			rewrite_tick = 0;
+			run();
+			assert(!box[8] && !writes && !ticks && !group->handoff_timeout);
+			setup(direction, index);
+			set_pressure(14999, 14999, false, false);
+			run();
+			assert(!box[8] && !writes && !ticks && !group->handoff_timeout);
+			setup(direction, index);
+			set_pressure(20000, 20000, true, true);
+			run();
+			assert(!box[8] && !writes && !ticks);
+			setup(direction, index);
+			shm[direction ? 3 : 2] = 300000;
+			run();
+			assert(!box[8] && !writes && !ticks);
+			setup(direction, index);
+			set_pressure(0, 0, true, false);
+			run();
+			assert(group->handoff_ok == 1 && !group->handoff_timeout);
+		}
+	}
 
 	for (int index = 0; index < 2; index++) {
 		setup(1, index);
@@ -400,6 +444,10 @@ int main(void)
 	}
 	setup(1, 0);
 	change_policy = true;
+	run();
+	assert(!box[8] && !writes && !ticks);
+	setup(1, 0);
+	change_after_arm = shm;
 	run();
 	assert(!box[8] && writes == 2 && !ticks);
 	for (int fault = 1; fault <= 2; fault++) {
