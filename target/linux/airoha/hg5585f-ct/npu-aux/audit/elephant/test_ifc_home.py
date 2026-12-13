@@ -24,7 +24,7 @@ def run(source):
             function('static bool ifc_first_target('),
             function('static struct airoha_flow_table_entry *\nifc_home_flow('),
             function('static int ifc_move_binding('),
-            function('static int ifc_enter_hash('),
+            function('static int ifc_stage_hash('),
             function('static int ifc_switch_hash('),
         ]))
         binary = path / 'home'
