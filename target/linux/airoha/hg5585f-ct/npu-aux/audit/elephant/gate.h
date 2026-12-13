@@ -71,7 +71,8 @@ static inline int ifc_small_owner(const struct ifc_small_lease *lease,
 		volatile const struct npu_ifc_observer *box)
 {
 	return lease->epoch && lease->epoch == box->epoch && box->magic == NPU_IFC_TCP &&
-	       box->sample_direction == 1U && box->direction <= 1U && (lease->gen_lo || lease->gen_hi) &&
+	       (box->sample_direction == 1U || box->sample_direction == 2U) &&
+	       (!box->direction || box->direction == box->sample_direction) && (lease->gen_lo || lease->gen_hi) &&
 	       lease->gen_lo == box->gen_lo && lease->gen_hi == box->gen_hi &&
 	       lease->policy_gen && lease->policy_gen == box->policy_gen &&
 	       lease->slot < NPU_AUDIT_FOE_SRAM_MAX && lease->slot == box->slot &&
@@ -97,16 +98,20 @@ static inline int ifc_small_config(volatile const struct npu_sqm_cfg *cfg,
 static inline int ifc_drain_allowed(volatile const struct npu_ifc_observer *box,
 		const struct ifc_small_lease *lease, uint32_t seq,
 		volatile const struct npu_sqm_cfg *cfg, volatile const struct npu_sqm_stats *stats,
-		uint32_t data, int policy)
+		uint32_t data, uint32_t pse, int policy)
 {
 	uint32_t queue = (data >> 8) & 7U;
+	uint32_t channel = (data >> 11) & 31U;
+	uint32_t direction = box->direction;
 	return !policy && seq && !(seq & 1U) && box->seq == seq && box->ack == seq &&
 	       box->decision == NORMAL && box->kbps < IFC_BULK_KBPS &&
-	       box->direction == 1U && box->small_seq == seq && ifc_small_owner(lease, box) &&
+	       box->small_seq == seq && ifc_small_owner(lease, box) &&
 	       ifc_small_config(cfg, stats, lease->policy_gen) &&
 	       (queue == NPU_SQM_CLASS_Q3 || queue == NPU_SQM_CLASS_Q2) &&
 	       ((data >> 16) & 255U) == NPU_SQM_METER_NONE &&
-	       ((data >> 11) & 31U) == cfg->wan_chan &&
+	       ((direction == 1U && pse == 1U && channel == cfg->wan_chan) ||
+		(direction == 2U && pse == 9U && cfg->dl_kbps && channel + 1U == cfg->lan_qdma0_chan)) &&
+	       box->direction == direction && box->sample_direction == direction &&
 	       box->drain_seq == seq && box->seq == seq;
 }
 

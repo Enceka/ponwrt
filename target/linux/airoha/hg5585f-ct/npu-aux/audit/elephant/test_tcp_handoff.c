@@ -31,6 +31,12 @@ typedef int64_t ktime_t;
 #define BIT(index) (1U << (index))
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define REG_CNTR_VAL(slot) (slot)
+#define REG_CNTR_CFG(slot) (32 + (slot))
+#define CNTR_EN_MASK BIT(31)
+#define CNTR_ALL_DSCP_RING_EN_MASK BIT(28)
+#define CNTR_CHAN_MASK 0xf8U
+#define CNTR_SRC_MASK 0x0f000000U
+#define FIELD_PREP(mask, value) field_prep(mask, value)
 #define REG_LMGR_INIT_CFG 0x1000
 #define REG_LMGR_FREE_DSCP 0x10f0
 #define GENMASK(high, low) ((~0U << (low)) & (~0U >> (31 - (high))))
@@ -63,7 +69,7 @@ struct seq_file { void *private; };
 struct airoha_foe_ipv4_tuple { u32 src_ip, dest_ip, ports; };
 struct airoha_foe_entry { struct { u32 data, ib2; } ipv4; };
 struct airoha_ppe_slot { u32 owner; u64 generation; };
-struct airoha_qdma { bool regs; u32 modes[4], counters[32]; };
+struct airoha_qdma { bool regs; u32 modes[4], counters[64]; };
 struct airoha_gdm_dev { u32 reg_state; struct airoha_qdma *qdma; };
 struct airoha_gdm_port { u32 id; struct airoha_gdm_dev *devs[2]; };
 struct airoha_eth {
@@ -159,8 +165,17 @@ static u32 airoha_qdma_rr(struct airoha_qdma *qdma, u32 slot)
 		return 0x51802000;
 	if (slot == REG_LMGR_FREE_DSCP)
 		return 0x80000000 | free_count;
-	assert(slot == 17 || slot == 19 || slot == 25 || slot == 27);
+	assert(slot == 17 || slot == 19 || slot == 25 || slot == 27 ||
+	       slot == 8 || slot == 9 || slot == 40 || slot == 41);
 	return qdma->counters[slot];
+}
+
+static void airoha_npu_sqm_cntr_set(struct airoha_qdma *qdma, u32 slot, u32 cfg)
+{
+	assert(slot == 8 || slot == 9);
+	assert(!cfg || cfg == (slot == 8 ? 0x91000001 : 0x95000003));
+	qdma->counters[slot] = 0;
+	qdma->counters[REG_CNTR_CFG(slot)] = cfg;
 }
 
 #include "handoff_functions.h"
@@ -189,22 +204,30 @@ static void usleep_range(int low, int high)
 	assert(!ppe_lock && !rcu && flow_offload_mutex);
 	now_us += (low + high) / 2;
 	if (returning) {
-		u32 *other = ifc_box(groups + return_slot);
+		u32 *other = ifc_box(groups + !group->index);
 
-		assert(other[8] == 1 && other[20] == other[0] && other[21] == other[0]);
+		assert(other[8] == group->direction + 1 && other[20] == other[0] && other[21] == other[0]);
 		if (low == 300) {
-			assert(weights[3] == 16 && box[8] == 1);
+			assert(weights[3] == 16 && box[8] == group->direction + 1);
 			if (return_fault != 1)
-				peer_entry.ipv4.data = 0x7f1400;
+				peer_entry.ipv4.data = 0x7f0400 | (channel << 11);
 			return;
 		}
 		assert(!weights[3] && !box[8] && low == 900);
+		if (return_fault == 18) {
+			if (!ticks++) {
+				now_us += 4000;
+				entry.ipv4.data = 0x7f0300 | (channel << 11);
+			}
+			return;
+		}
 		if (++ticks == 4)
-			entry.ipv4.data = 0x7f1300;
-		if (ticks < 57 || return_fault == 2)
-			device.qdma->counters[17]++;
+			entry.ipv4.data = 0x7f0300 | (channel << 11);
+		if (ticks < (return_fault == 19 ? 239 : return_fault == 16 ? 85 : 57) ||
+		    return_fault == 2 || return_fault == 20)
+			device.qdma->counters[group->direction ? 8 : 17]++;
 		if (return_fault == 3)
-			device.qdma->counters[27]++;
+			device.qdma->counters[group->direction ? 9 : 27]++;
 		if (return_fault == 4)
 			shm[0]++;
 		if (return_fault == 5)
@@ -321,13 +344,16 @@ static void run(void)
 				     group->handoff_ms == groups->handoff_ms));
 }
 
-static void test_return(void)
+static void test_return(u32 direction)
 {
 	for (u32 index = 0; index < 2; index++) {
-		for (return_fault = 0; return_fault <= 15; return_fault++) {
-			setup(0, 0);
+		for (return_fault = 0; return_fault <= 20; return_fault++) {
+			if (return_fault == 17 && !direction)
+				continue;
+			setup(direction, 0);
+			ppe.sqm_cntr_chan[0] = 2;
 			returning = true;
-			return_slot = !index;
+			return_slot = (!index) ^ direction;
 			return_writes = 0;
 			free_count = 8192 - 90;
 			weights[3] = 16;
@@ -341,43 +367,61 @@ static void test_return(void)
 			groups[1].pair[0].slot = 1;
 			groups[1].pair[1].slot = 0;
 			group = groups + index;
-			group->pair[0].qid = 1;
-			entry.ipv4.data = 0x7f1100;
+			group->pair[direction].qid = 1;
+			entry.ipv4.data = 0x7f0100 | (channel << 11);
 			peer_entry = entry;
-			peer_entry.ipv4.data = 0x7f1300;
+			peer_entry.ipv4.data = 0x7f0300 | (channel << 11);
 			box = ifc_box(group);
-			u32 *other = ifc_box(groups + return_slot);
+			u32 *other = ifc_box(groups + !index);
 			group->permit = box + 8;
-			groups[return_slot].permit = other + 8;
+			groups[!index].permit = other + 8;
 			box[0] = box[17] = other[0] = other[17] = other[21] = 16;
-			box[8] = box[22] = other[22] = other[19] = 1;
+			box[8] = box[22] = other[22] = direction + 1;
+			other[19] = 1;
 			box[19] = 2;
 			switch (return_fault) {
 			case 9: other[21] = 14; break;
-			case 10: other[22] = 2; break;
+			case 10: other[22] = 2 - direction; break;
 			case 11: free_count = 8192; break;
 			case 12: now_us = 1000000; break;
 			case 13: weights[4] = 0; break;
 			case 14: ppe.sqm_cntr_armed[0] = false; break;
-			case 15: groups[return_slot].permit = NULL; break;
+			case 15: groups[!index].permit = NULL; break;
+			case 17: device.qdma->counters[40] = 123; break;
+			case 19: free_count = 8192 - 376; break;
+			case 20: free_count = 8192 - 800; break;
 			}
-			ifc_drain_uplink(groups);
+			ifc_drain_duplex(groups);
+			assert(device.qdma->counters[40] == (return_fault == 17 ? 123 : 0));
+			assert(!device.qdma->counters[41]);
+			assert(groups->drain_high == (return_fault >= 19));
+			assert(groups->drain_busy == (return_fault == 11 || return_fault == 14 || return_fault == 17));
+			if (return_fault >= 19)
+				assert(groups->drain_peak == 8192 - free_count);
 			assert(!ppe_lock && !rcu && !other[8] && !other[20]);
 			assert(weights[3] == (return_fault == 8 ? 0 : 16));
 			assert(groups->isolated == (return_fault == 8));
 			assert(warnings == (return_fault == 8));
-			assert(groups->drain_ok == (!return_fault || return_fault == 7));
-			if (return_fault == 1 || return_fault >= 9)
+			assert((direction ? groups->down_drain_ok : groups->drain_ok) ==
+			       (!return_fault || return_fault == 7 || return_fault == 16 || return_fault == 18 || return_fault == 19));
+			assert(groups->drain_extended == (return_fault == 2 || return_fault == 16 || return_fault == 20));
+			if (return_fault == 1 || (return_fault >= 9 && return_fault <= 15) || return_fault == 17)
 				assert(!return_writes && !ticks && box[8]);
 			else if (return_fault == 6)
 				assert(return_writes == 2 && box[8] && group->handoff_fail);
 			else {
 				assert(!box[8] && !group->permit);
-				assert(return_writes == (return_fault >= 7 ? 3 : 2));
-				assert(group->handoff_timeout == (return_fault == 2));
+				assert(return_writes == (return_fault == 7 || return_fault == 8 ? 3 : 2));
+				assert(group->handoff_timeout == (return_fault == 2 || return_fault == 20));
 				assert(group->handoff_abort == (return_fault == 3 || return_fault == 4));
 				if (!return_fault)
 					assert(ticks == 59);
+				if (return_fault == 18)
+					assert(ticks == 4 && groups->drain_ms == 8);
+				if (return_fault == 19)
+					assert(ticks == 241 && groups->drain_ms == 241);
+				if (return_fault == 20)
+					assert(ticks == 280);
 			}
 			runs++;
 			returning = false;
@@ -587,7 +631,8 @@ int main(void)
 	assert(airoha_npu_sqm_chan_mode_set(&ppe, 1, 0, 1) == -ENODEV);
 	assert(!airoha_npu_sqm_qdma_backlog(&ppe, 1));
 	assert(!airoha_npu_sqm_qdma_backlog(&ppe, 2));
-	test_return();
+	test_return(0);
+	test_return(1);
 	status_rows();
 	printf("TCP handoff passed %u runs including 32 channels x 8 modes\n", runs);
 	return 0;

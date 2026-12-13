@@ -1606,7 +1606,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 						   words[10], ib2, wan_pse_port) ||
 				    (drain ? (sqm_class != NPU_SQM_CLASS_Q2 || wan_pse_port != 1U ||
 					      wan_chan_ov != cfg->wan_chan_override || sqm_drain_policy(words) ||
-					      !ifc_drain_allowed(b, drain, exact_seq, cfg, sqm_stats, words[10], policy))
+					      !ifc_drain_allowed(b, drain, exact_seq, cfg, sqm_stats, words[10], pse_port, policy))
 					   : b->decision != BULK) || b->seq != exact_seq) {
 					sram_lock_release(sram_lock);
 					foe_bakery_release(bakery, core_idx);
@@ -2844,7 +2844,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 								   ifc->epoch == meters[g].generation &&
 								   ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, ib2, wan_pse) &&
 								   ifc_drain_allowed(ifc, &small[g], seen_ifc[g], sqm_cfg,
-										     sqm_stats, data, policy)) {
+										     sqm_stats, data, pse_port, policy)) {
 								drain = &small[g];
 								exact_seq = seen_ifc[g];
 								cls = NPU_SQM_CLASS_Q2;

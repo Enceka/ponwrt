@@ -108,7 +108,7 @@ static bool ifc_current(struct airoha_ifc *group)
 	return group->pair[0].generation == 1 && group->pair[1].generation == 1;
 }
 
-static void ifc_drain_uplink(struct airoha_ifc *head) { assert(head == groups && head->active); }
+static void ifc_drain_duplex(struct airoha_ifc *head) { assert(head == groups && head->active); }
 static u32 *ifc_box(struct airoha_ifc *g) { return boxes[g->index]; }
 static u32 ifc_policy_gen(u32 *box) { return box ? gen : 0; }
 static u32 airoha_fe_rr(struct airoha_eth *eth, u32 reg)

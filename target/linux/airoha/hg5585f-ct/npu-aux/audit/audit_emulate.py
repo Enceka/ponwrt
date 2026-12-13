@@ -411,6 +411,8 @@ def emulate_long_game(binary_path):
 
 def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, drain=False, wed_cap=0):
     machine, blob = core4_machine(binary_path)
+    drain_direction = 2 if drain == 'down' else 1
+    drain_channel = 0 if drain_direction == 2 else 2 << 11
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
     slot = 4096
@@ -431,7 +433,7 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
 
     def publish(sample):
         if drain:
-            write(box + 88, 1)
+            write(box + 88, drain_direction)
             machine.mem_write(box, struct.pack('<4IQQ', 2 * sample + 2, 0x49464354, 9,
                               sample * 500, 0xffffff00 + sample * 5760, 0xffffff80 + sample * 64))
             return
@@ -447,11 +449,11 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         if command & 2:
             queues.append((read(ctrl + 4 + 40) >> 8) & 7)
             if drain:
-                assert read(ctrl + 4 + 40) in (0x7f1300, 0x7f1400, 0x7f1700)
+                assert read(ctrl + 4 + 40) in [drain_channel | value for value in (0x7f0300, 0x7f0400, 0x7f0700)]
         else:
             machine.mem_write(ctrl + 4, bytes(machine.mem_read(entry, 80)))
             if drain and visits == 4:
-                write(ctrl + 4 + 40, 0x421300)
+                write(ctrl + 4 + 40, drain_channel | 0x420300)
                 injected.append('meter')
             if drain and visits == 5:
                 write(box + 80, 0)
@@ -491,13 +493,13 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
         if visits <= 8:
             assert read(box + 84) == read(box + 68) == 8 and read(box + 76) == 1
         if visits <= 7:
-            assert not queues and read(entry + 40) == 0x7f1300, (visits, queues)
+            assert not queues and read(entry + 40) == (drain_channel | 0x7f0300), (visits, queues)
         if visits == 1:
             assert not read(box + 32)
             write(box + 80, 8)
         elif visits == 2:
             write(box + 80, 0)
-            write(box + 32, 1)
+            write(box + 32, drain_direction)
         elif visits == 3:
             write(box + 80, 6)
         elif visits in (4, 6):
@@ -528,7 +530,7 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
             write(box + 32, 0)
         elif visits == 16:
             assert queues[-1] == 3 and read(box + 84) == 14
-            write(box + 32, 1)
+            write(box + 32, drain_direction)
         elif visits == 17:
             assert injected[-1] == 'policy' and queues[-1] == 3
         elif visits == 18:
@@ -607,10 +609,10 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, d
     write(entry + 40, 0x7f0300)
     if drain:
         write(config + 92, 3, 0, 0, 2)
-        write(entry + 16, 1 << 5)
-        write(entry + 40, 0x7f1300)
+        write(entry + 16, (9 if drain_direction == 2 else 1) << 5)
+        write(entry + 40, drain_channel | 0x7f0300)
         write(box + 32, 0, slot, source, destination, ports, 7, 0, 7)
-        write(box + 80, 8, 8, 1)
+        write(box + 80, 8, 8, drain_direction)
     elif aged:
         write(config + 92, 3, 0, 0, 2)
         write(config + 112, wed_cap)
@@ -916,6 +918,7 @@ if __name__ == '__main__':
     emulate_core4(binary)
     emulate_long_game(binary)
     emulate_ifc_refresh(binary, drain=True)
+    emulate_ifc_refresh(binary, drain='down')
     emulate_ifc_refresh(binary, aged=True)
     emulate_ifc_refresh(binary, aged=True, wed_cap=10000)
     emulate_ifc_refresh(binary, game_dip=True)

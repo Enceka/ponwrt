@@ -55,7 +55,7 @@ static void test_small_drain(void)
 	assert(!ifc_small_sample(BULK, 0, 90 * 64, 64));
 	assert(!ifc_small_sample(UNKNOWN, 0, 90 * 64, 64));
 	assert(!ifc_small_sample(NORMAL, IFC_BULK_KBPS, 90 * 64, 64));
-#define DRAIN(data) ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, data, 0)
+#define DRAIN(data) ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, data, 1, 0)
 	assert(ifc_small_owner(&lease, &box));
 	box.drain_seq = 8;
 	assert(!DRAIN(0x7f1300));
@@ -65,7 +65,7 @@ static void test_small_drain(void)
 	box.drain_seq = 8;
 	assert(DRAIN(0x7f1300) && DRAIN(0x7f1400));
 	assert(!DRAIN(0x7f1100) && !DRAIN(0x7f1700) && !DRAIN(0x421300) && !DRAIN(0x7f0300));
-	assert(!ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, 0x7f1300, 1));
+	assert(!ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, 0x7f1300, 1, 1));
 #define REJECT_DRAIN(field) do { (field)++; assert(!DRAIN(0x7f1300)); (field)--; } while (0)
 	REJECT_DRAIN(box.seq);
 	REJECT_DRAIN(box.ack);
@@ -87,6 +87,16 @@ static void test_small_drain(void)
 	cfg.lan_qdma0_chan = 3;
 	assert(!DRAIN(0x7f1300));
 	cfg.lan_qdma0_chan = 1;
+	box.direction = box.sample_direction = 2;
+#define DOWN(data, port) ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, data, port, 0)
+	assert(!DOWN(0x7f0300, 9));
+	cfg.dl_kbps = 20000;
+	assert(DOWN(0x7f0300, 9) && DOWN(0x7f0400, 9));
+	assert(!DOWN(0x7f0300, 1) && !DOWN(0x7f0300, 3) && !DOWN(0x7f1300, 9));
+	assert(!DOWN(0x7f0700, 9) && !DOWN(0x440300, 9));
+	assert(!ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, 0x7f0300, 9, 1));
+	box.direction = box.sample_direction = 1;
+#undef DOWN
 	box.magic = NPU_IFC_UDP;
 	assert(!DRAIN(0x7f1300));
 #undef REJECT_DRAIN

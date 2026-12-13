@@ -40,6 +40,19 @@ experiments use `ppe/ifc_test`. The kernel restores the saved hardware state bef
 changes the SQM policy or stops Core 4. A missing `ifc_status` is supported
 on other kernels. Keep the test interface exclusive to the lab operator.
 
+With 999-44 and audit 3-r33, CT can temporarily place a measured small
+TCP peer in Q4 while draining Q1 on either wired channel. This requires
+a matching direction, active generation, tuple, egress channel and
+no explicit policy. QDMA0 counters 8 and 9 are borrowed only when free
+and only for a channel outside the regular SQM counter selection.
+`drainok` and `downdrain` count successful uplink and downlink drains.
+`homeok` and `downhome` count verified-slot returns separately.
+`drainpeak` reports the largest shared bank backlog seen at drain setup.
+`drainhigh` counts setups above 240 descriptors. `drainbusy` counts
+skips due to low backlog or unavailable counters. Q1 must be idle for
+3 ms after observing Q3. The hold budget is capped at 260 ms plus a
+single 20 ms grace period once the bulk binding reaches Q3.
+
 To schedule IFC automatically on CT, set `@sqm[0].ifc_auto=1` and
 `@sqm[0].auto_demote=0` with SQM enabled and WAN PSE port 1. The default
 is off. The 999-24 kernel and audit 3-r21 together admit wired IPv4 TCP
