@@ -15,7 +15,9 @@ def run(source):
     end = kernel.index('static int\nairoha_ppe_foe_l2_flow_commit_entry', start)
     debug = source.with_name('airoha_ppe_debugfs.c').read_text()
     eth = source.with_name('airoha_eth.c').read_text()
-    rx = eth.index('if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)')
+    reason = 'reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);'
+    rx = eth.index(reason) + len(reason)
+    tcp_flags = header.index('#define AIROHA_RX_REASON_TCP_FLAGS')
     delivery = eth.index('if (bypass_gro)', rx)
     ipv4 = (source.parents[4] / 'net/netfilter/nf_flow_table_ip.c').read_text()
     priority = ipv4.index('if (flow->priority)')
@@ -26,7 +28,8 @@ def run(source):
         reasons = offload.index('PPE_CPU_REASON_UN_HIT')
         types = header.index('PPE_PKT_TYPE_IPV4_HNAPT =')
         (path / 'layout.h').write_text(
-            offload[offload.rindex('enum {', 0, reasons):offload.index('};', reasons) + 2]
+            header[tcp_flags:header.index('\n', tcp_flags) + 1]
+            + offload[offload.rindex('enum {', 0, reasons):offload.index('};', reasons) + 2]
             + header[header.rindex('enum {', 0, types):header.index('};', types) + 2]
             + header[header.index('struct airoha_foe_mac_info_common {'):
                      header.index('#define AIROHA_FOE_IB1_UNBIND_PREBIND')]

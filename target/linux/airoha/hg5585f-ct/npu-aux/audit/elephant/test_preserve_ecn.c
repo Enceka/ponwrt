@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/tcp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -11,10 +12,11 @@
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
-struct sk_buff { u8 data[64]; unsigned int len, priority; };
+struct sk_buff { u8 data[64]; unsigned int len, priority; u16 protocol; };
 #define DECLARE_FLEX_ARRAY(type, name) type name[0]
 #define PPE_ENTRY_SIZE 80
 #include "layout.h"
+_Static_assert(AIROHA_RX_REASON_TCP_FLAGS == 0x0c, "AN7581 TCP flags reason");
 #define BUCKETS 64
 struct airoha_flow_table_entry { u32 hash, type, dpi_epoch, slot_gen; struct airoha_foe_entry data; };
 struct airoha_ppe_dev { struct airoha_ppe *priv; };
@@ -45,6 +47,9 @@ static unsigned long jiffies = 2000;
 #define AIROHA_PPE_SLOT_OWNER_NF 1
 #define __user
 #define ETH_HLEN 14
+#define ETH_P_IP 0x0800
+#define FE_PSE_PORT_GDM1 1
+#define AIROHA_FOE_IB2_PSE_PORT (15U << 5)
 #define INET_DSCP_MASK 252
 #define INET_ECN_MASK 3
 #define INET_ECN_NOT_ECT 0
@@ -53,6 +58,7 @@ static unsigned long jiffies = 2000;
 #define AIROHA_FOE_IB1_BIND_STATE (3U << 28)
 #define AIROHA_FOE_IB2_DSCP (255U << 24)
 #define AIROHA_FOE_STATE_BIND 2
+#define AIROHA_FOE_STATE_FIN 3
 #define AIROHA_PPE_SLOT_OWNER_INTRA 2
 #define FLOW_TYPE_L4 1
 #define FLOW_TYPE_L2_SUBFLOW 2
@@ -237,6 +243,104 @@ static void migrate(struct airoha_ppe *ppe, struct sk_buff *skb, bool wlan, u32 
 	flow = saved;
 }
 
+static void fin_receive(struct airoha_ppe *ppe, struct sk_buff skb, u16 hash, u8 reason, u32 expected)
+{
+	struct airoha_flow_table_entry saved = flow;
+	struct airoha_foe_entry live = hardware[1];
+	struct airoha_ppe before = *ppe;
+	struct sk_buff original = skb;
+
+	assert(!receive(ppe, &skb, hash, reason));
+	assert(skb.priority == expected && !commits && !retired);
+	assert(skb.len == original.len && skb.protocol == original.protocol);
+	assert(!memcmp(skb.data, original.data, original.len));
+	assert(!memcmp(&saved, &flow, sizeof(flow)));
+	assert(!memcmp(&live, &hardware[1], sizeof(live)));
+	assert(!memcmp(&before, ppe, sizeof(before)));
+}
+
+static void fin_queue(struct airoha_ppe ppe, struct sk_buff skb)
+{
+	struct airoha_foe_entry saved = hardware[1];
+	struct iphdr ip;
+	struct tcphdr tcp = { .doff = 5, .fin = 1, .ack = 1 };
+	struct airoha_foe_entry *live = &hardware[1];
+
+	ppe.dev.priv = &ppe;
+	memcpy(&ip, skb.data, sizeof(ip));
+	memcpy(&tcp, skb.data + sizeof(ip), 2 * sizeof(u16));
+	skb.protocol = htons(ETH_P_IP);
+	skb.len = sizeof(ip) + sizeof(tcp) + 1;
+	ip.tot_len = htons(skb.len);
+	memcpy(skb.data, &ip, sizeof(ip));
+	memcpy(skb.data + sizeof(ip), &tcp, sizeof(tcp));
+	live->ipv4.ib2 = FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM1);
+	for (u32 state = AIROHA_FOE_STATE_BIND; state <= AIROHA_FOE_STATE_FIN; state++) {
+		live->ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, state);
+		for (u32 qid = 0; qid < 8; qid++) {
+			live->ipv4.data = FIELD_PREP(AIROHA_FOE_QID, qid) | 0x351881;
+			fin_receive(&ppe, skb, 1, AIROHA_RX_REASON_TCP_FLAGS, qid);
+		}
+	}
+	skb.priority = 6;
+	fin_receive(&ppe, skb, 1, AIROHA_RX_REASON_TCP_FLAGS, 6);
+	skb.priority = 0;
+	fin_receive(&ppe, skb, 1, 0x10, 0);
+	fin_receive(&ppe, skb, 1, 0x11, 0);
+	fin_receive(&ppe, skb, BUCKETS, AIROHA_RX_REASON_TCP_FLAGS, 0);
+	fin_receive(&ppe, skb, 0xffff, AIROHA_RX_REASON_TCP_FLAGS, 0);
+	struct airoha_foe_entry valid = *live;
+	struct airoha_flow_table_entry original = flow;
+	struct sk_buff wed = { .len = ETH_HLEN + skb.len, .protocol = skb.protocol };
+	memcpy(wed.data + ETH_HLEN - sizeof(skb.protocol), &skb.protocol, sizeof(skb.protocol));
+	memcpy(wed.data + ETH_HLEN, skb.data, skb.len);
+	fin_receive(&ppe, wed, 1, AIROHA_RX_REASON_TCP_FLAGS, 0);
+	for (int fault = 0; fault < 27; fault++) {
+		struct sk_buff packet = skb;
+		struct iphdr header = ip;
+		struct tcphdr segment = tcp;
+		struct airoha_ppe_slot slot = ppe.slots[1];
+
+		switch (fault) {
+		case 0: packet.protocol = htons(0x86dd); break;
+		case 1: header.protocol = IPPROTO_UDP; break;
+		case 2: header.frag_off = htons(0x2000); break;
+		case 3: header.tos |= 0x04; break;
+		case 4: header.tos = 0x20; break;
+		case 5: header.tot_len = htons(skb.len - 1); break;
+		case 6: packet.len--; break;
+		case 7: segment.fin = 0; break;
+		case 8: segment.ack = 0; break;
+		case 9: segment.syn = 1; break;
+		case 10: segment.rst = 1; break;
+		case 11: segment.doff = 4; break;
+		case 12: segment.doff = 6; break;
+		case 13: slot.owner = AIROHA_PPE_SLOT_OWNER_NONE; break;
+		case 14: slot.owner = AIROHA_PPE_SLOT_OWNER_INTRA; break;
+		case 15: slot.generation++; break;
+		case 16: flow.hash++; break;
+		case 17: flow.type = FLOW_TYPE_L2_SUBFLOW; break;
+		case 18: flow.data.ipv4.orig_tuple.src_port++; break;
+		case 19: live->ipv4.orig_tuple.dest_ip++; break;
+		case 20: live->ib1 |= AIROHA_FOE_IB1_BIND_UDP; break;
+		case 21: live->ipv4.ib2 = FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, 2); break;
+		case 22: live->ib1 = 0; break;
+		case 23: live->ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_UNBIND); break;
+		case 24: header.ihl = 4; break;
+		case 25: segment.dest++; break;
+		case 26: header.version = 6; break;
+		}
+		memcpy(packet.data, &header, sizeof(header));
+		memcpy(packet.data + sizeof(header), &segment, sizeof(segment));
+		ppe.slots[1] = slot;
+		fin_receive(&ppe, packet, 1, AIROHA_RX_REASON_TCP_FLAGS, 0);
+		ppe.slots[1] = (struct airoha_ppe_slot){ 22, AIROHA_PPE_SLOT_OWNER_NF };
+		flow = original;
+		*live = valid;
+	}
+	*live = saved;
+}
+
 static void check(bool v6, bool wlan, bool udp, bool enabled, u8 ds, int mismatch)
 {
 	struct airoha_ppe ppe = { .preserve_ecn = enabled, .audit_dpi_epoch = 4 };
@@ -289,6 +393,8 @@ static void check(bool v6, bool wlan, bool udp, bool enabled, u8 ds, int mismatc
 	hardware[1].ib1 ^= 3U << 28;
 	ppe.slots[1] = (struct airoha_ppe_slot){ 22, AIROHA_PPE_SLOT_OWNER_NF };
 	ppe.dev.priv = &ppe;
+	if (!v6 && !wlan && !udp && !(ds & INET_DSCP_MASK) && !mismatch)
+		fin_queue(ppe, skb);
 	if (enabled && (ds & 3) && !mismatch) {
 		assert(!airoha_ppe_check_skb_migrate(&ppe.dev, &skb, 0, wlan));
 		ppe.ifc_migrate_until = jiffies + 1;
@@ -323,6 +429,7 @@ int main(void)
 			for (int mismatch = 0; mismatch < 5; mismatch++)
 				check(flags & 1, flags & 2, flags & 4, flags & 8, ds, mismatch);
 	puts("PASS strict debugfs writes and 20480 IPv4/IPv6 TCP/UDP Ethernet/WED bind cases");
+	puts("PASS wired TCP data FIN reason 0x0c, BIND/FIN Q0-Q7, ECN 0-3 unchanged with preserve_ecn off/on");
 	puts("PASS Q0/Q1/Q3/Q7 migration, RX races, GRO bypass, window and normal rate binding");
 	puts("PASS UN_HIT migration and read-only fallback for missing and invalid slots");
 	assert(forward_priority(3, 0, true, 0) == 3);
