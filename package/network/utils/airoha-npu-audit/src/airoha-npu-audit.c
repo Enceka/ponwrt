@@ -1128,6 +1128,61 @@ static uint32_t sqm_scaled_bucket(uint32_t rate_kbps, uint32_t bucket_kib)
 	return sqm_egress_bucket(b);
 }
 
+static bool sqm_channels_match(const struct sqm_apply_args *a)
+{
+	FILE *file = fopen(SQM_QOS, "r");
+	if (!file)
+		return false;
+	char line[256];
+	const unsigned int expected = (1U << a->lan_chan) | (1U << a->wan_chan);
+	unsigned int channels = 0, weights = 0;
+	bool wred = false, override = false, valid = true;
+	while (valid && fgets(line, sizeof(line), file)) {
+		unsigned int bank, chan, rate, bucket, mode, value;
+		char extra;
+		if (!strncmp(line, "chan ", 5)) {
+			if (sscanf(line, "chan qdma=%u ch=%u rate_kbps=%u bucket_kib=%u mode=%u %c",
+			           &bank, &chan, &rate, &bucket, &mode, &extra) != 5 || bank || mode != 3 ||
+			    (chan != 0 && chan != 2) || (channels & (1U << chan)) ||
+			    rate != (chan ? a->ul_kbps : a->dl_kbps) || bucket != sqm_scaled_bucket(rate, a->bucket_kib))
+				valid = false;
+			else
+				channels |= 1U << chan;
+		} else if (!strncmp(line, "weights ", 8)) {
+			int end = 0;
+			if (sscanf(line, "weights qdma=0 ch=%u%n", &chan, &end) != 1 ||
+			    strcmp(line + end, " 1 4 10 16 24 32 0 0\n") ||
+			    (chan != 0 && chan != 2) || (weights & (1U << chan)))
+				valid = false;
+			else
+				weights |= 1U << chan;
+		} else if (sscanf(line, "wred qdma=0 enabled=%u", &value) == 1) {
+			valid = !wred && value == a->wred;
+			wred = true;
+		} else if (sscanf(line, "wan_chan_override=%u", &value) == 1) {
+			valid = !override && value == a->wan_chan_ov;
+			override = true;
+		}
+	}
+	valid = valid && !ferror(file) && override && wred && channels == expected && weights == channels;
+	fclose(file);
+	return valid;
+}
+
+static bool sqm_can_switch(int fd, const struct sqm_apply_args *a, struct npu_sqm_cfg current,
+			   const struct npu_sqm_cfg *next)
+{
+	struct npu_sqm_stats stats;
+	if (a->wan_bank != 0 || a->wan_chan != 2 || a->wan_pse_port != 1 || a->wan_chan_ov != 3 ||
+	    a->lan_bank != 0 || a->lan_chan != 0 || a->rtt_probe || !current.enabled || !current.gen ||
+	    !next->gen || current.auto_demote_en == a->auto_demote || current.auto_demote_en != a->ifc_auto)
+		return false;
+	current.auto_demote_en = next->auto_demote_en;
+	return !memcmp(&current.ul_kbps, &next->ul_kbps, sizeof(current) - offsetof(struct npu_sqm_cfg, ul_kbps)) &&
+	       !transfer(fd, &stats, sizeof(stats), NPU_AUDIT_OFF_SQM_STATS, false) &&
+	       stats.active && stats.active_gen == current.gen && !stats.meter_pending && sqm_channels_match(a);
+}
+
 static int sqm_apply(const struct sqm_apply_args *a)
 {
 	if (ensure_debugfs())
@@ -1136,7 +1191,8 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	int wan_chan = a->wan_chan >= 0 ? a->wan_chan : 2;
 	int wan_pse = a->wan_pse_port >= 0 ? a->wan_pse_port : 2;
 	int wan_gdm = a->wan_gdm_idx >= 0 ? a->wan_gdm_idx : 1;
-	uint32_t lan_qdma0_chan = 0;
+	bool separate_lan = a->lan_bank >= 0 && a->lan_chan >= 0 &&
+		(a->lan_bank != wan_bank || a->lan_chan != wan_chan);
 
 	if (a->bulk_game > a->bulk_idle || a->bt_game > a->bt_idle || a->dscp_mark ||
 	    (a->ifc_auto && (a->auto_demote || wan_pse != 1))) {
@@ -1158,45 +1214,21 @@ static int sqm_apply(const struct sqm_apply_args *a)
 		errno = ENODEV;
 		return -1;
 	}
-	if (access(SQM_QOS, W_OK) || stop_sqm_hw())
+	if (access(SQM_QOS, W_OK))
 		return -1;
-	{
-		char cmd[128];
-		uint32_t ul_bkt = sqm_scaled_bucket(a->ul_kbps, a->bucket_kib);
-		uint32_t dl_bkt = sqm_scaled_bucket(a->dl_kbps, a->bucket_kib);
-		if (a->lan_bank >= 0 && a->lan_chan >= 0 &&
-		    !(a->lan_bank == wan_bank && a->lan_chan == wan_chan)) {
-			snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
-				 a->lan_bank, a->lan_chan, a->dl_kbps, dl_bkt);
-			if (write_text(SQM_QOS, cmd))
-				goto reset;
-			if (a->lan_bank == 0 && a->dl_kbps)
-				lan_qdma0_chan = (uint32_t)a->lan_chan + 1U;
-		}
-		snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
-			 wan_bank, wan_chan, a->ul_kbps, ul_bkt);
-		if (write_text(SQM_QOS, cmd))
-			goto reset;
-		snprintf(cmd, sizeof(cmd), "wred %d %u\n", wan_bank, a->wred);
-		if (write_text(SQM_QOS, cmd))
-			goto reset;
-	}
-
+	struct npu_sqm_cfg cfg;
 	int fd = open(AUX "shm", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
-		goto reset;
-	struct npu_sqm_cfg cfg;
-	memset(&cfg, 0, sizeof(cfg));
+		return -1;
 	if (transfer(fd, &cfg, sizeof(cfg), NPU_AUDIT_OFF_SQM_CFG, false)) {
-		int saved = errno;
 		close(fd);
-		errno = saved;
-		goto reset;
+		return -1;
 	}
+	struct npu_sqm_cfg current = cfg;
 	cfg.enabled = 0;
 	cfg.wan_bank = wan_bank;
 	cfg.wan_chan = wan_chan;
-	cfg.lan_qdma0_chan = lan_qdma0_chan;
+	cfg.lan_qdma0_chan = separate_lan && !a->lan_bank && a->dl_kbps ? (uint32_t)a->lan_chan + 1U : 0;
 	cfg.rtt_ms = cfg.rtt_ts_ms = 0;
 	cfg.ul_kbps = a->ul_kbps;
 	cfg.dl_kbps = a->dl_kbps;
@@ -1216,12 +1248,51 @@ static int sqm_apply(const struct sqm_apply_args *a)
 	cfg.wan_chan_override = a->wan_chan_ov;
 	cfg.wan_chan_orig = a->wan_chan_orig;
 	cfg.gen++;
+	int result;
+	if (sqm_can_switch(fd, a, current, &cfg)) {
+		if (cancel_ifc()) {
+			close(fd);
+			return -1;
+		}
+		result = transfer(fd, &cfg.auto_demote_en, sizeof(cfg.auto_demote_en),
+		                  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, auto_demote_en), true);
+		if (!result)
+			result = transfer(fd, &cfg.gen, sizeof(cfg.gen),
+			                  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, gen), true);
+		goto acknowledge;
+	}
+	close(fd);
+	if (stop_sqm_hw())
+		return -1;
+	{
+		char cmd[128];
+		uint32_t ul_bkt = sqm_scaled_bucket(a->ul_kbps, a->bucket_kib);
+		uint32_t dl_bkt = sqm_scaled_bucket(a->dl_kbps, a->bucket_kib);
+		if (separate_lan) {
+			snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
+				 a->lan_bank, a->lan_chan, a->dl_kbps, dl_bkt);
+			if (write_text(SQM_QOS, cmd))
+				goto reset;
+		}
+		snprintf(cmd, sizeof(cmd), "chan %d %d %u %u sp2wrr6\n",
+			 wan_bank, wan_chan, a->ul_kbps, ul_bkt);
+		if (write_text(SQM_QOS, cmd))
+			goto reset;
+		snprintf(cmd, sizeof(cmd), "wred %d %u\n", wan_bank, a->wred);
+		if (write_text(SQM_QOS, cmd))
+			goto reset;
+	}
+
+	fd = open(AUX "shm", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		goto reset;
 	off_t off = (off_t)(NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, gen));
-	int result = transfer(fd, &cfg.gen, sizeof(cfg) - offsetof(struct npu_sqm_cfg, gen), off, true);
+	result = transfer(fd, &cfg.gen, sizeof(cfg) - offsetof(struct npu_sqm_cfg, gen), off, true);
 	cfg.enabled = 1;
 	if (!result)
 		result = transfer(fd, &cfg.enabled, sizeof(cfg.enabled),
 				  NPU_AUDIT_OFF_SQM_CFG + offsetof(struct npu_sqm_cfg, enabled), true);
+acknowledge:
 	if (!result)
 		result = wait_sqm(fd, true, cfg.gen);
 	if (!result && a->ifc_auto)

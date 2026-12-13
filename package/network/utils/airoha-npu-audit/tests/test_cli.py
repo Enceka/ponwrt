@@ -166,6 +166,62 @@ def main():
                     status = json.loads(run(command, '--json'))['sqm']
                     assert status['bucket_kib'] == 256
                     assert (status['dl_egress_bucket_kib'], status['ul_egress_bucket_kib']) == expected
+        profile = ['sqm-apply', '--wan-bank', '0', '--wan-chan', '2', '--wan-pse-port', '1',
+                   '--wan-chan-ov', '3', '--lan-bank', '0', '--lan-chan', '0']
+        channels = ('wan_chan_override=3\nwred qdma=0 enabled=1\n'
+                    'chan qdma=0 ch=0 rate_kbps=500000 bucket_kib=128 mode=3\n'
+                    'weights qdma=0 ch=0 1 4 10 16 24 32 0 0\n'
+                    'chan qdma=0 ch=2 rate_kbps=100000 bucket_kib=128 mode=3\n'
+                    'weights qdma=0 ch=2 1 4 10 16 24 32 0 0\n')
+        active = memory.copy()
+        struct.pack_into('<4I', active, 0xc6000, 7, 8, 9, 10)
+        struct.pack_into('<24I', active, 0xc6010, 41, 1, 100000, 500000, 95, 60, 70, 25, 128,
+                         1, 3, 3000, 1, 1, 0, 0, 0, 15, 0, 3, 0, 0, 2, 1)
+        struct.pack_into('<II', active, 0xc7000, 1, 41)
+        shared = aux / 'shm'
+        shared.write_bytes(active)
+        automatic.write_text('0\n')
+        qos.write_text(channels)
+        observer.write_text('ready=1 active=1 isolated=0 arming=0 persistent=0 retryms=0\n')
+        run(*profile, '--ifc-auto', '1', success=False)
+        assert shared.read_bytes() == active and qos.read_text() == channels
+        for generation, requested in [(42, 1), (43, 0)]:
+            observer.write_text(f'ready=1 active=0 isolated=0 arming={1-requested} persistent=1 retryms=5000\n')
+            with subprocess.Popen([str(binary), *profile, '--ifc-auto', str(requested),
+                                   '--auto-demote', str(1-requested)]) as proc:
+                deadline = time.monotonic() + 1
+                while struct.unpack_from('<I', shared.read_bytes(), 0xc6010)[0] != generation:
+                    assert time.monotonic() < deadline and proc.poll() is None
+                    time.sleep(.005)
+                struct.pack_into('<I', active, 0xc6010, generation)
+                struct.pack_into('<I', active, 0xc6034, 1-requested)
+                assert shared.read_bytes() == active and automatic.read_text() == '0\n'
+                struct.pack_into('<I', active, 0xc7004, generation)
+                with shared.open('r+b', buffering=0) as stream:
+                    stream.seek(0xc7004)
+                    stream.write(struct.pack('<I', generation))
+                assert proc.wait(timeout=2) == 0
+            assert automatic.read_text() == f'{requested}\n' and qos.read_text() == channels
+        observer.unlink()
+        for old, new in [('mode=3', 'mode=1'), ('1 4 10', '1 5 10'), ('enabled=1', 'enabled=0'),
+                         ('bucket_kib=128', 'bucket_kib=64'), ('override=3', 'override=0'), ('ch=2', 'ch=0')]:
+            shared.write_bytes(active)
+            qos.write_text(channels.replace(old, new))
+            with subprocess.Popen([str(binary), *profile, '--ifc-auto', '1']) as proc:
+                deadline = time.monotonic() + 1
+                while struct.unpack_from('<I', shared.read_bytes(), 0xc6014)[0]:
+                    assert time.monotonic() < deadline and proc.poll() is None
+                    time.sleep(.005)
+                with shared.open('r+b', buffering=0) as stream:
+                    stream.seek(0xc7000)
+                    stream.write(struct.pack('<II', 0, 43))
+                    while struct.unpack_from('<II', shared.read_bytes(), 0xc6010) != (44, 1):
+                        assert time.monotonic() < deadline and proc.poll() is None
+                        time.sleep(.005)
+                    stream.seek(0xc7000)
+                    stream.write(struct.pack('<II', 1, 44))
+                assert proc.wait(timeout=2) == 0 and qos.read_text().startswith('wred 0 1')
+        print('PASS: live CT mode switches, cancellation failure and six full reconfiguration paths')
         (aux / 'shm').write_bytes(memory)
         automatic.unlink()
         assert data['events'][0]['seq'] == 2 and data['events'][1]['seq'] == 1

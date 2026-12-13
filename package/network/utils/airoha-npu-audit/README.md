@@ -35,6 +35,14 @@ choice through `sqm-apply --ifc-auto 1` and waits for the new policy
 generation before requesting both directions. Reload re-arms the scheduler
 when configured. `sqm-status --json` exposes `sqm.ifc_auto_supported`.
 
+Starting with 3-r31, switching between age demotion and automatic IFC on
+CT keeps both QDMA0 shapers running when the active policy and hardware
+settings match. This path requires LAN channel 0, WAN channel 2, override 3,
+the standard queue weights and RTT probing off. The CLI cancels the previous
+lease, updates the demotion flag and waits for Core 4 to acknowledge the
+new generation before starting IFC. Changes to rates, buckets, WRED or
+other policy settings still use the full configuration sequence.
+
 Starting with 3-r28, a game can trigger IFC measurement below 75% WAN
 utilization. Core 4 estimates potential payload in each direction by
 subtracting the minimum Ethernet, IPv4 and UDP headers (42 bytes per
