@@ -21,7 +21,10 @@ def run(source):
             function('static int airoha_ppe_foe_commit_entry('),
             function('static int airoha_ppe_retire_binding('),
             function('static bool ifc_current('),
-            function('static struct airoha_flow_table_entry *ifc_home_flow('),
+            function('static bool ifc_first_target('),
+            function('static struct airoha_flow_table_entry *\nifc_home_flow('),
+            function('static int ifc_move_binding('),
+            function('static int ifc_enter_hash('),
             function('static int ifc_switch_hash('),
         ]))
         binary = path / 'home'
@@ -29,6 +32,7 @@ def run(source):
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tmp,
                         str(Path(__file__).with_suffix('.c')), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+        subprocess.run([str(binary), '--dual'], check=True)
 
 
 if __name__ == '__main__':
