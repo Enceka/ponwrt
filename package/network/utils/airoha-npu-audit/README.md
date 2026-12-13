@@ -49,6 +49,14 @@ at 75% utilization or low descriptor headroom. It clears after three quiet
 100 ms samples. Game protection and RTT events take precedence. The IFC
 experiment checks directional pressure independently.
 
+`bucket_kib` is the requested size. `dl_egress_bucket_kib` and
+`ul_egress_bucket_kib` report the encoded sizes for the mapped QDMA0 LAN
+and WAN shapers. A zero means there is no matching channel. These values
+come from `sqm_qos` channel settings. The driver rounds down to a power
+of two after the low-rate cap. At 20 Mbps a 256 KiB request is capped at
+50 KiB and encoded as 32 KiB. `dl_bucket_kib` and `ul_bucket_kib` are the
+independent bulk meter sizes programmed by Core 4.
+
 WED downlink keeps QID 0 and its original channel. Starting with 3-r13,
 policy-classified Q3 uses meter 70 so that new unclassified downloads on
 meter 68 cannot consume its tokens during the age wait. Both buckets use

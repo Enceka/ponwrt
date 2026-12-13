@@ -136,7 +136,10 @@ def main():
             assert qos.read_text().startswith('wred qdma=0')
         for requested in ('0', '1'):
             (aux / 'shm').write_bytes(memory)
-            with subprocess.Popen([str(binary), 'sqm-apply', '--wan-pse-port', '1', '--ifc-auto', requested]) as proc:
+            bank = '0' if requested == '1' else '1'
+            with subprocess.Popen([str(binary), 'sqm-apply', '--wan-pse-port', '1', '--ifc-auto', requested,
+                                   '--wan-bank', bank, '--wan-chan', '2', '--lan-bank', '0', '--lan-chan', '0',
+                                   '--dl-kbps', '20000', '--ul-kbps', '100000', '--bucket-kib', '256']) as proc:
                 with (aux / 'shm').open('r+b', buffering=0) as shared:
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
@@ -151,6 +154,18 @@ def main():
                     shared.write(struct.pack('<II', 1, 1))
                     assert proc.wait(timeout=2) == 0
             assert automatic.read_text() == requested + '\n'
+            down = 'chan qdma=0 ch=0 rate_kbps=20000 bucket_kib=50 mode=3\n'
+            up = f'chan qdma={bank} ch=2 rate_kbps=100000 bucket_kib=256 mode=3\n'
+            unrelated = f'chan qdma={1-int(bank)} ch=2 rate_kbps=100000 bucket_kib=64 mode=3\n'
+            for lines, expected in [(down + up, (32, 256)), (up + down, (32, 256)),
+                                    (down.replace('=50 ', '=32 '), (32, 0)),
+                                    (down.replace('=20000 ', '=30000 '), (0, 0)),
+                                    (up.replace('=256 ', '=127 '), (0, 64)), ('', (0, 0))]:
+                qos.write_text(lines + unrelated)
+                for command in ('snapshot', 'sqm-status'):
+                    status = json.loads(run(command, '--json'))['sqm']
+                    assert status['bucket_kib'] == 256
+                    assert (status['dl_egress_bucket_kib'], status['ul_egress_bucket_kib']) == expected
         (aux / 'shm').write_bytes(memory)
         automatic.unlink()
         assert data['events'][0]['seq'] == 2 and data['events'][1]['seq'] == 1

@@ -54,6 +54,7 @@ struct snapshot {
 	bool have_sqm;
 	uint32_t q_tx[2][8], q_drop[2][8];
 	uint32_t q_chan[2], chan_rate[2];
+	uint32_t dl_egress_bucket_kib, ul_egress_bucket_kib;
 	bool q_armed[2], wred_en[2];
 };
 
@@ -683,8 +684,16 @@ static int read_oaf_snapshot(int fd, struct snapshot *snapshot)
 	return 0;
 }
 
+static uint32_t sqm_egress_bucket(uint32_t kib)
+{
+	if (kib < 4U)
+		return 4U;
+	return 1U << (31 - __builtin_clz(kib));
+}
+
 static void read_sqm_qos_file(struct snapshot *snapshot)
 {
+	const struct npu_sqm_cfg *cfg = &snapshot->sqm_cfg;
 	unsigned int seen[2] = { 0 };
 	uint32_t channel[2] = { 0 };
 	FILE *file = fopen(SQM_QOS, "r");
@@ -697,9 +706,15 @@ static void read_sqm_qos_file(struct snapshot *snapshot)
 		if (sscanf(line, "wred qdma=%u enabled=%u", &bank, &en) == 2 && bank < 2) {
 			snapshot->wred_en[bank] = !!en;
 		} else if (sscanf(line, "chan qdma=%u ch=%u rate_kbps=%u bucket_kib=%u mode=%u",
-				  &bank, &ch, &rate, &bkt, &mode) == 5 && bank < 2) {
+				  &bank, &ch, &rate, &bkt, &mode) == 5 && bank < 2 && ch < 32) {
 			if (rate > snapshot->chan_rate[bank])
 				snapshot->chan_rate[bank] = rate;
+			if (!cfg->enabled || !rate || !bkt)
+				continue;
+			if (bank == cfg->wan_bank && ch == cfg->wan_chan && rate == cfg->ul_kbps)
+				snapshot->ul_egress_bucket_kib = sqm_egress_bucket(bkt);
+			else if (bank == 0 && ch + 1 == cfg->lan_qdma0_chan && rate == cfg->dl_kbps)
+				snapshot->dl_egress_bucket_kib = sqm_egress_bucket(bkt);
 		} else if (!strncmp(line, "queue_", 6)) {
 			char kind[5], extra;
 			int n = sscanf(line, "queue_%4s qdma=%u ch=%u %u %u %u %u %u %u %u %u %c",
@@ -892,6 +907,8 @@ static void print_sqm(const struct snapshot *snapshot)
 	       "\"wan_bank\":%u,\"wan_chan\":%u,\"dl_bucket_kib\":%u,\"ul_bucket_kib\":%u,",
 	       c->gen, s->active_gen, s->meter_pending, c->wan_bank, c->wan_chan,
 	       s->dl_bucket_kib, s->ul_bucket_kib);
+	printf("\"dl_egress_bucket_kib\":%u,\"ul_egress_bucket_kib\":%u,",
+	       snapshot->dl_egress_bucket_kib, snapshot->ul_egress_bucket_kib);
 	printf("\"ifc_auto_supported\":%s,", access(IFC_AUTO, R_OK | W_OK) ? "false" : "true");
 	printf("\"available\":%s,\"enabled\":%s,\"active\":%s,\"mode_state\":%u,\"mode_name\":\"%s\","
 	       "\"last_adjust_reason\":%u,\"reason_name\":\"%s\",\"last_adjust_ms\":%u,\"adjust_count\":%u,"
@@ -1108,7 +1125,7 @@ static uint32_t sqm_scaled_bucket(uint32_t rate_kbps, uint32_t bucket_kib)
 		if (b > cap)
 			b = cap;
 	}
-	return b;
+	return sqm_egress_bucket(b);
 }
 
 static int sqm_apply(const struct sqm_apply_args *a)
