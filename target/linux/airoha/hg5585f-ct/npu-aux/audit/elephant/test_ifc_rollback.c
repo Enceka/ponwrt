@@ -73,6 +73,13 @@ static unsigned long jiffies = 5;
 static bool fail_enable, fail_disable, changed;
 static int candidate_result;
 
+static void ifc_finish_tcp_handoff(struct airoha_ifc *group, u32 *box)
+{
+	assert(group->permit == box + 8 && !box[8]);
+	box[17] = group->seq;
+	box[19] = 0;
+}
+
 static int ifc_candidates(struct airoha_ifc *head, struct ifc_pool *state)
 {
 	if (candidate_result)
@@ -207,7 +214,7 @@ static void begin(void)
 	assert(groups->active && hw.cfg == (CFG | 1));
 	for (int i = 0; i < 2; i++) {
 		assert(rows[i].action[2][0] & BIT(31));
-		ifc_publish(groups + i, boxes[i], 100 + i, w);
+		ifc_publish(groups + i, boxes[i], 100 + i, w, false);
 		assert(groups[i].permit && boxes[i][8] == 1);
 	}
 	calls = 0;
@@ -336,7 +343,7 @@ static void mixed_leases(void)
 
 			assert(group->tcp == bounded && group->bounded == bounded);
 			assert(rows[index].tcam[0][1][0] == (bounded ? IPPROTO_TCP : IPPROTO_UDP));
-			ifc_publish(group, boxes[index], group->lease, counts);
+			ifc_publish(group, boxes[index], group->lease, counts, false);
 			assert(boxes[index][1] == (bounded ? IFC_TCP : IFC_UDP));
 			assert(boxes[index][8] && boxes[index][9] == group->pair[0].slot);
 		}

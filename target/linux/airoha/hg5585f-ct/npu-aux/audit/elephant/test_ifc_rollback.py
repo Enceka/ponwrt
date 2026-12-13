@@ -25,6 +25,7 @@ def run(source):
             function('static bool ifc_observe_only('),
             function('static bool ifc_status_valid('),
             function('static int ifc_status_show('),
+            function('static bool ifc_needs_tcp_handoff('),
             function('static void ifc_publish('),
             function('static int ifc_stop('),
             function('static int ifc_disable_group('),
