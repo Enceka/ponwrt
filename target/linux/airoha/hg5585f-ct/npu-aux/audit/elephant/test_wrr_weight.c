@@ -9,10 +9,11 @@
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
-enum tx_sched_mode { TC_SCH_SP };
+enum tx_sched_mode { TC_SCH_WRR8, TC_SCH_SP, TC_SCH_WRR2 = 7 };
 struct airoha_qdma {
 	void *regs;
 	u16 weights[32][8];
+	u32 modes[4];
 	u32 counters[32], prob, cngst;
 };
 struct sk_buff { unsigned int mapping, priority; };
@@ -61,6 +62,8 @@ static u32 status, trace[32];
 #define AIROHA_SQM_CNTR_DROP_BASE 24
 #define NETREG_REGISTERED 1
 #define BIT(bit) (1U << (bit))
+#define GENMASK(high, low) ((UINT64_MAX << (low)) & (UINT64_MAX >> (63 - (high))))
+#define __field_prep(mask, value) (((uint64_t)(value) << __builtin_ctzll(mask)) & (mask))
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define FIELD_PREP(mask, value) (((u32)(value) << __builtin_ctz(mask)) & (mask))
 #define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctz(mask))
@@ -90,7 +93,7 @@ static u32 status, trace[32];
 #define seq_putc(out, ch) seq_printf(out, "%c", ch)
 #define airoha_npu_sqm_disable_meters(...) unexpected()
 #define airoha_qdma_set_tx_rate_limit_raw(...) unexpected()
-#define airoha_qdma_set_chan_tx_sched_raw(dev, ch, mode, values, count) ((void)(values), unexpected())
+#define airoha_qdma_clear(dev, reg, mask) ((void)(reg), (void)(mask))
 #define airoha_npu_sqm_cntr_disarm(...) abort()
 #define airoha_npu_sqm_cntr_arm(...) abort()
 #define airoha_npu_sqm_set_wred(...) unexpected()
@@ -101,7 +104,7 @@ static u32 status, trace[32];
 	(done) ? 0 : -ETIMEDOUT; \
 })
 
-static int unexpected(void)
+static _Noreturn int unexpected(void)
 {
 	abort();
 }
@@ -148,7 +151,35 @@ static u32 airoha_qdma_rr(struct airoha_qdma *qdma, u32 reg)
 	return qdma->counters[reg];
 }
 
+static void airoha_qdma_rmw(struct airoha_qdma *qdma, u32 reg, u32 mask, u32 value)
+{
+	assert(reg >= 0x1040 && reg <= 0x104c && !(reg & 3));
+	u32 *word = &qdma->modes[(reg - 0x1040) / 4];
+	*word = (*word & ~mask) | value;
+}
+
 #include "weight_functions.h"
+
+static void check_modes(void)
+{
+	struct airoha_qdma qdma = {};
+	u32 expected[4];
+
+	for (int channel = 0; channel < 32; channel++) {
+		unsigned int shift = 4 * (channel % 8);
+		for (u32 mode = TC_SCH_WRR8; mode <= TC_SCH_WRR2; mode++) {
+			for (int fill = 0; fill <= 1; fill++) {
+				memset(expected, fill ? 0xff : 0, sizeof(expected));
+				memcpy(qdma.modes, expected, sizeof(expected));
+				expected[channel / 8] &= ~(7U << shift);
+				expected[channel / 8] |= mode << shift;
+				assert(!airoha_qdma_set_chan_tx_sched_raw(&qdma, channel, mode, NULL, 0));
+				assert(!memcmp(qdma.modes, expected, sizeof(expected)));
+			}
+		}
+	}
+	puts("PASS 32 channels x 8 scheduler modes, adjacent and reserved bits preserved");
+}
 
 static void update(struct airoha_ppe *ppe, const char *cmd, int result,
 		   int expected_commands, int expected_writes, u16 weight)
@@ -285,5 +316,6 @@ int main(void)
 	show(&ppe, 5);
 	puts("PASS complete SQM output and per-channel read error recovery");
 	check_wan();
+	check_modes();
 	return 0;
 }
