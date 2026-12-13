@@ -57,17 +57,18 @@ typedef unsigned short uint16_t;
 #define NPU_AUDIT_OFF_UDP_ACTIVITY	0xCFC00U
 #define NPU_AUDIT_OFF_HTTP_TARGETS	0xD0000U
 #define NPU_AUDIT_OFF_SQM_FLOW_POL	0xE1000U
-/* Optional IFC3 observer. ARM owns the first cache line, Core 4 the second. */
+/* Optional IFC3 observer. ARM owns words 0..15, 20 and 22, Core 4 the rest. */
 #define NPU_AUDIT_OFF_IFC 0xFD000U
 #define NPU_IFC_GROUPS 2U
 #define NPU_IFC_STRIDE 128U
-#define NPU_IFC_V3 0x49464333U /* ready, unchanged 80-byte layout */
+#define NPU_IFC_V3 0x49464333U
 #define NPU_IFC_UDP 0x49464332U /* previous UDP sample format */
 #define NPU_IFC_TCP 0x49464354U /* wired IPv4 TCP payload lower bound */
 struct npu_ifc_observer {
 	uint32_t seq, magic, epoch, ms, bytes_lo, bytes_hi, packets_lo, packets_hi;
 	uint32_t direction, slot, sip, dip, ports, gen_lo, gen_hi, policy_gen;
 	uint32_t ready, ack, kbps, decision;
+	uint32_t drain_seq, small_seq, sample_direction;
 };
 /* Core 4 publishes completed eligibility scans in alternating banks. */
 #define NPU_AUDIT_OFF_POL_READY 0xFD100U
@@ -607,7 +608,10 @@ static inline int npu_oaf_layout_valid(const struct npu_oaf_db_hdr *db)
 #ifdef __STDC_VERSION__
 _Static_assert(NPU_AUDIT_OFF_IFC_MAP + sizeof(struct npu_ifc_map) <= 0x100000U, "ifc map outside shm");
 _Static_assert(sizeof(struct npu_ifc_map) == 4112 && NPU_AUDIT_FOE_SRAM_MAX == 512 * 32, "ifc bitmap ABI");
-_Static_assert(sizeof(struct npu_ifc_observer) == 80, "ifc layout");
+_Static_assert(__builtin_offsetof(struct npu_ifc_observer, drain_seq) == 80, "ifc prefix");
+_Static_assert(__builtin_offsetof(struct npu_ifc_observer, small_seq) == 84, "ifc small");
+_Static_assert(__builtin_offsetof(struct npu_ifc_observer, sample_direction) == 88, "ifc direction");
+_Static_assert(sizeof(struct npu_ifc_observer) == 92, "ifc layout");
 _Static_assert(sizeof(struct npu_ifc_observer) <= NPU_IFC_STRIDE, "ifc stride");
 _Static_assert(NPU_AUDIT_OFF_IFC + NPU_IFC_GROUPS * NPU_IFC_STRIDE <= NPU_AUDIT_OFF_POL_READY, "ifc overlap with policy marker");
 _Static_assert(NPU_AUDIT_OFF_POL_READY + 4U <= NPU_AUDIT_OFF_IFC_MAP, "policy marker overlap with map");

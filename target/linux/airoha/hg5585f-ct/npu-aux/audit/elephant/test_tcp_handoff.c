@@ -20,6 +20,7 @@ typedef int64_t ktime_t;
 #define FE_PSE_PORT_GDM4 9
 #define AIROHA_FOE_QID 0x700U
 #define AIROHA_FOE_CHANNEL 0xf800U
+#define AIROHA_FOE_SHAPER_ID 0xff0000U
 #define AIROHA_FOE_IB2_PSE_PORT 0x1e0U
 #define AIROHA_PPE_SLOT_OWNER_NF 1
 #include "handoff_modes.h"
@@ -82,6 +83,10 @@ static bool flow_offload_mutex = true, ppe_lock, rcu;
 static struct airoha_eth eth;
 static struct airoha_ppe ppe;
 static struct airoha_foe_entry entry;
+static struct airoha_foe_entry peer_entry;
+static u16 weights[8];
+static u32 return_fault, return_writes, return_slot;
+static bool returning;
 static struct airoha_gdm_port port;
 static struct airoha_gdm_dev device;
 static u32 bank, channel, reads, writes, warnings, fail_write, fail_read, q1_tick, runs;
@@ -96,8 +101,29 @@ static void usleep_range(int low, int high);
 static struct airoha_foe_entry *airoha_ppe_foe_get_entry_locked(struct airoha_ppe *owner, u32 slot)
 {
 	assert(ppe_lock && owner == &ppe && slot < 2);
-	return &entry;
+	return returning && slot == return_slot ? &peer_entry : &entry;
 }
+
+static int airoha_qdma_get_tx_queue_weight_raw(struct airoha_qdma *qdma, int ch,
+					      int queue, u16 *value)
+{
+	assert(qdma == device.qdma && !ppe_lock && ch == channel);
+	*value = weights[queue];
+	return 0;
+}
+
+static int airoha_qdma_write_tx_queue_weight_raw(struct airoha_qdma *qdma, int ch,
+						int queue, u16 value)
+{
+	assert(qdma == device.qdma && !ppe_lock && ch == channel && queue == 3);
+	return_writes++;
+	if (value && (return_fault == 8 || (return_fault == 7 && return_writes == 2)))
+		return -EIO;
+	weights[queue] = value;
+	return !value && return_fault == 6 ? -EIO : 0;
+}
+
+#define airoha_qdma_set_tx_queue_weight_raw airoha_qdma_write_tx_queue_weight_raw
 
 static u32 mode_mask(void)
 {
@@ -111,7 +137,7 @@ static void airoha_qdma_rmw(struct airoha_qdma *qdma, u32 slot, u32 mask, u32 va
 	assert(!ppe_lock && !rcu && qdma == device.qdma);
 	assert(slot == 0x1040 + 4 * (channel / 8) && mask == mode_mask());
 	assert(!(value & ~mask));
-	if (++writes == 1) {
+	if (++writes == 1 && !returning) {
 		assert(FIELD_GET(mask, value) == 6 && !box[8]);
 		assert(box[17] == box[0] && box[19] == 2);
 		if (change_after_arm)
@@ -133,7 +159,7 @@ static u32 airoha_qdma_rr(struct airoha_qdma *qdma, u32 slot)
 		return 0x51802000;
 	if (slot == REG_LMGR_FREE_DSCP)
 		return 0x80000000 | free_count;
-	assert(slot == 17 || slot == 19 || slot == 25);
+	assert(slot == 17 || slot == 19 || slot == 25 || slot == 27);
 	return qdma->counters[slot];
 }
 
@@ -162,6 +188,29 @@ static void usleep_range(int low, int high)
 {
 	assert(!ppe_lock && !rcu && flow_offload_mutex);
 	now_us += (low + high) / 2;
+	if (returning) {
+		u32 *other = ifc_box(groups + return_slot);
+
+		assert(other[8] == 1 && other[20] == other[0] && other[21] == other[0]);
+		if (low == 300) {
+			assert(weights[3] == 16 && box[8] == 1);
+			if (return_fault != 1)
+				peer_entry.ipv4.data = 0x7f1400;
+			return;
+		}
+		assert(!weights[3] && !box[8] && low == 900);
+		if (++ticks == 4)
+			entry.ipv4.data = 0x7f1300;
+		if (ticks < 57 || return_fault == 2)
+			device.qdma->counters[17]++;
+		if (return_fault == 3)
+			device.qdma->counters[27]++;
+		if (return_fault == 4)
+			shm[0]++;
+		if (return_fault == 5)
+			ppe.slots[return_slot].generation++;
+		return;
+	}
 	if (low == 100) {
 		assert(!box[8] && !writes && group->permit == box + 8);
 		if (!no_ack) {
@@ -270,6 +319,70 @@ static void run(void)
 	assert(!group->handoff_ok || (group->pair[group->direction].qid == 1 &&
 				     groups->handoff_ms == ktime_to_ms(now_us) &&
 				     group->handoff_ms == groups->handoff_ms));
+}
+
+static void test_return(void)
+{
+	for (u32 index = 0; index < 2; index++) {
+		for (return_fault = 0; return_fault <= 15; return_fault++) {
+			setup(0, 0);
+			returning = true;
+			return_slot = !index;
+			return_writes = 0;
+			free_count = 8192 - 90;
+			weights[3] = 16;
+			weights[4] = 24;
+			group->active = true;
+			group->count = 2;
+			group->samples = 7;
+			group->seq = 16;
+			groups[1] = *group;
+			groups[1].index = 1;
+			groups[1].pair[0].slot = 1;
+			groups[1].pair[1].slot = 0;
+			group = groups + index;
+			group->pair[0].qid = 1;
+			entry.ipv4.data = 0x7f1100;
+			peer_entry = entry;
+			peer_entry.ipv4.data = 0x7f1300;
+			box = ifc_box(group);
+			u32 *other = ifc_box(groups + return_slot);
+			group->permit = box + 8;
+			groups[return_slot].permit = other + 8;
+			box[0] = box[17] = other[0] = other[17] = other[21] = 16;
+			box[8] = box[22] = other[22] = other[19] = 1;
+			box[19] = 2;
+			switch (return_fault) {
+			case 9: other[21] = 14; break;
+			case 10: other[22] = 2; break;
+			case 11: free_count = 8192; break;
+			case 12: now_us = 1000000; break;
+			case 13: weights[4] = 0; break;
+			case 14: ppe.sqm_cntr_armed[0] = false; break;
+			case 15: groups[return_slot].permit = NULL; break;
+			}
+			ifc_drain_uplink(groups);
+			assert(!ppe_lock && !rcu && !other[8] && !other[20]);
+			assert(weights[3] == (return_fault == 8 ? 0 : 16));
+			assert(groups->isolated == (return_fault == 8));
+			assert(warnings == (return_fault == 8));
+			assert(groups->drain_ok == (!return_fault || return_fault == 7));
+			if (return_fault == 1 || return_fault >= 9)
+				assert(!return_writes && !ticks && box[8]);
+			else if (return_fault == 6)
+				assert(return_writes == 2 && box[8] && group->handoff_fail);
+			else {
+				assert(!box[8] && !group->permit);
+				assert(return_writes == (return_fault >= 7 ? 3 : 2));
+				assert(group->handoff_timeout == (return_fault == 2));
+				assert(group->handoff_abort == (return_fault == 3 || return_fault == 4));
+				if (!return_fault)
+					assert(ticks == 59);
+			}
+			runs++;
+			returning = false;
+		}
+	}
 }
 
 static void status_rows(void)
@@ -474,6 +587,7 @@ int main(void)
 	assert(airoha_npu_sqm_chan_mode_set(&ppe, 1, 0, 1) == -ENODEV);
 	assert(!airoha_npu_sqm_qdma_backlog(&ppe, 1));
 	assert(!airoha_npu_sqm_qdma_backlog(&ppe, 2));
+	test_return();
 	status_rows();
 	printf("TCP handoff passed %u runs including 32 channels x 8 modes\n", runs);
 	return 0;

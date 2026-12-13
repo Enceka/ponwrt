@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef AN7581_IFC_GATE_H
 #define AN7581_IFC_GATE_H
+#include "elephant.h"
 
 static inline int ifc_plain_binding(uint32_t ib1, uint32_t ib2, uint32_t data)
 {
@@ -22,8 +23,8 @@ static inline int ifc_candidate(uint32_t ib1, uint32_t ib2, uint32_t data,
 static inline int ifc_owner(volatile const struct npu_ifc_observer *a,
 		volatile const struct npu_ifc_observer *b, uint32_t slot)
 {
-	int first = a->direction && a->slot == slot;
-	int second = b->direction && b->slot == slot;
+	int first = a->slot == slot && (a->direction || (a->small_seq && a->small_seq == a->seq));
+	int second = b->slot == slot && (b->direction || (b->small_seq && b->small_seq == b->seq));
 	return first && second ? -2 : first ? 0 : second ? 1 : -1;
 }
 
@@ -61,6 +62,53 @@ static inline int ifc_pressure_ready(volatile const struct npu_sqm_cfg *cfg,
 }
 
 #define IFC_BULK_KBPS 10000U
+
+struct ifc_small_lease {
+	uint32_t epoch, gen_lo, gen_hi, policy_gen, slot, sip, dip, ports;
+};
+
+static inline int ifc_small_owner(const struct ifc_small_lease *lease,
+		volatile const struct npu_ifc_observer *box)
+{
+	return lease->epoch && lease->epoch == box->epoch && box->magic == NPU_IFC_TCP &&
+	       box->sample_direction == 1U && box->direction <= 1U && (lease->gen_lo || lease->gen_hi) &&
+	       lease->gen_lo == box->gen_lo && lease->gen_hi == box->gen_hi &&
+	       lease->policy_gen && lease->policy_gen == box->policy_gen &&
+	       lease->slot < NPU_AUDIT_FOE_SRAM_MAX && lease->slot == box->slot &&
+	       lease->sip == box->sip && lease->dip == box->dip && lease->ports == box->ports;
+}
+
+static inline int ifc_small_sample(uint32_t decision, uint32_t kbps,
+		uint64_t bytes, uint64_t packets)
+{
+	return decision == NORMAL && kbps < IFC_BULK_KBPS && packets >= 64U &&
+	       packets <= 5000000U && bytes >= packets * 78U && bytes <= packets * 100U;
+}
+
+static inline int ifc_small_config(volatile const struct npu_sqm_cfg *cfg,
+		volatile const struct npu_sqm_stats *stats, uint32_t generation)
+{
+	return generation && cfg->gen == generation && ifc_pressure_ready(cfg, stats) &&
+	       cfg->wan_pse_port == 1U && !cfg->wan_bank && cfg->ul_kbps &&
+	       cfg->wan_chan < 32U && cfg->lan_qdma0_chan != cfg->wan_chan + 1U &&
+	       (!cfg->wan_chan_override || cfg->wan_chan_override == cfg->wan_chan + 1U);
+}
+
+static inline int ifc_drain_allowed(volatile const struct npu_ifc_observer *box,
+		const struct ifc_small_lease *lease, uint32_t seq,
+		volatile const struct npu_sqm_cfg *cfg, volatile const struct npu_sqm_stats *stats,
+		uint32_t data, int policy)
+{
+	uint32_t queue = (data >> 8) & 7U;
+	return !policy && seq && !(seq & 1U) && box->seq == seq && box->ack == seq &&
+	       box->decision == NORMAL && box->kbps < IFC_BULK_KBPS &&
+	       box->direction == 1U && box->small_seq == seq && ifc_small_owner(lease, box) &&
+	       ifc_small_config(cfg, stats, lease->policy_gen) &&
+	       (queue == NPU_SQM_CLASS_Q3 || queue == NPU_SQM_CLASS_Q2) &&
+	       ((data >> 16) & 255U) == NPU_SQM_METER_NONE &&
+	       ((data >> 11) & 31U) == cfg->wan_chan &&
+	       box->drain_seq == seq && box->seq == seq;
+}
 
 static inline int ifc_game_demand(uint32_t bytes, uint32_t packets, uint32_t elapsed_ms,
 		int previous)

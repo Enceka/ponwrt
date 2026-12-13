@@ -288,13 +288,16 @@ def emulate_core4(binary_path):
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
-def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
+def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, drain=False):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
     slot = 4096
     entry, ctrl = 0x5a300000 + 80 * slot, 0x1fb50f1c
     source, destination, ports = 0x0a0a1402, 0x0a0a1401, 47776 << 16 | 47863
+    policy_hash = (destination ^ (source * 2654435761) ^ (47863 << 16 | 47776) ^ (6 * 2246822519)) & 0xffffffff
+    policy_hash = ((policy_hash ^ (policy_hash >> 16)) * 0x7feb352d) & 0xffffffff
+    policy = base + 0xe1000 + ((policy_hash ^ (policy_hash >> 15)) & 2047) * 40
     elapsed = visits = 0
     queues = []
     injected = []
@@ -306,6 +309,11 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
         return struct.unpack('<I', machine.mem_read(address, 4))[0]
 
     def publish(sample):
+        if drain:
+            write(box + 88, 1)
+            machine.mem_write(box, struct.pack('<4IQQ', 2 * sample + 2, 0x49464354, 9,
+                              sample * 500, 0xffffff00 + sample * 5760, 0xffffff80 + sample * 64))
+            return
         machine.mem_write(box, struct.pack('<4IQQ', 2 * sample + 2, 0x49464354, 9,
                           sample * 500, sample * 1158000, sample * 1000))
 
@@ -317,8 +325,23 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
         assert command >> 8 == slot, hex(command)
         if command & 2:
             queues.append((read(ctrl + 4 + 40) >> 8) & 7)
+            if drain:
+                assert read(ctrl + 4 + 40) in (0x7f1300, 0x7f1400, 0x7f1700)
         else:
             machine.mem_write(ctrl + 4, bytes(machine.mem_read(entry, 80)))
+            if drain and visits == 4:
+                write(ctrl + 4 + 40, 0x421300)
+                injected.append('meter')
+            if drain and visits == 5:
+                write(box + 80, 0)
+                injected.append('revoke')
+            if drain and visits == 6:
+                write(ctrl + 4 + 12, ports + 1)
+                injected.append('ports')
+            if drain and visits == 16:
+                machine.mem_write(policy, struct.pack('<IIHHBBBB6I', destination, source, 47863, 47776,
+                                  6, 4, 7, 1, 0, 2, 0, 65535, 0, 0))
+                injected.append('policy')
             if changed and visits == 1:
                 offset, mask = changed
                 write(ctrl + 4 + offset, read(entry + offset) | mask)
@@ -338,8 +361,66 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
             write(config + 52, 1, 2)
             machine.mem_write(base + 0xf5000 + slot, b'\x20')
             machine.mem_write(base + 0xf5000 + 16384, b'\x20' * 4)
+        if drain and elapsed == 110:
+            assert not any(machine.mem_read(box + 80, 12))
         if not aged and elapsed in (110, 120, 130, 140):
             publish((elapsed - 110) // 10)
+
+    def scan_drain():
+        if visits <= 8:
+            assert read(box + 84) == read(box + 68) == 8 and read(box + 76) == 1
+        if visits <= 7:
+            assert not queues and read(entry + 40) == 0x7f1300, (visits, queues)
+        if visits == 1:
+            assert not read(box + 32)
+            write(box + 80, 8)
+        elif visits == 2:
+            write(box + 80, 0)
+            write(box + 32, 1)
+        elif visits == 3:
+            write(box + 80, 6)
+        elif visits in (4, 6):
+            write(box + 80, 8)
+        elif visits == 7:
+            assert injected == ['meter', 'revoke', 'ports']
+        elif visits == 8:
+            assert queues == [4]
+            write(box + 80, 0)
+        elif visits == 9:
+            assert queues == [4, 3]
+            publish(4)
+            write(box + 80, 10)
+        elif visits == 10:
+            assert read(box + 84) == 10 and queues == [4, 3]
+        elif visits == 11:
+            assert queues == [4, 3, 4]
+            write(box + 52, 8)
+        elif visits == 12:
+            assert queues == [4, 3, 4, 3] and not read(box + 84)
+            publish(5)
+        elif visits == 13:
+            assert not read(box + 84)
+            publish(6)
+            write(box + 80, 14)
+        elif visits == 15:
+            assert read(box + 84) == 14 and queues == [4, 3, 4, 3, 4]
+            write(box + 32, 0)
+        elif visits == 16:
+            assert queues[-1] == 3 and read(box + 84) == 14
+            write(box + 32, 1)
+        elif visits == 17:
+            assert injected[-1] == 'policy' and queues[-1] == 3
+        elif visits == 18:
+            assert queues[-1] == 7
+            machine.mem_write(policy, bytes(40))
+            publish(7)
+            write(box + 80, 16)
+        elif visits == 20:
+            assert queues[-3:] == [7, 3, 4]
+        elif visits == 31:
+            assert not read(box + 84) and not read(box + 68)
+            assert queues == [4, 3, 4, 3, 4, 3, 7, 3, 4, 3], queues
+            machine.emu_stop()
 
     def scan(_machine, _access, _address, _size, _value, _data):
         nonlocal visits
@@ -347,6 +428,8 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
             return
         visits += 1
         assert read(stats + 4) == 7
+        if drain:
+            return scan_drain()
         if game_dip and visits >= 2:
             if visits == 4:
                 assert read(stats + 8) and not read(stats + 60)
@@ -399,7 +482,13 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
     write(config + 108, 1)
     write(entry, 0x21000000, source, destination, ports, 9 << 5)
     write(entry + 40, 0x7f0300)
-    if aged:
+    if drain:
+        write(config + 92, 3, 0, 0, 2)
+        write(entry + 16, 1 << 5)
+        write(entry + 40, 0x7f1300)
+        write(box + 32, 0, slot, source, destination, ports, 7, 0, 7)
+        write(box + 80, 8, 8, 1)
+    elif aged:
         write(config + 92, 3, 0, 0, 2)
         for index, (binding, pse) in enumerate(((0x21000000, 1), (0x61000000, 1),
                                                 (0x21400000, 9), (0x21000000, 3))):
@@ -411,6 +500,10 @@ def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False):
     machine.hook_add(UC_HOOK_MEM_READ, complete_sram, begin=ctrl, end=ctrl + 3)
     machine.hook_add(UC_HOOK_MEM_READ, scan, begin=entry, end=entry + 3)
     run_core4(machine, blob, cycle)
+    if drain:
+        assert visits == 31, (elapsed, visits, queues)
+        print('Unicorn Core 4 PASS: deferred TCP Q3, requested Q4, SRAM checks, Q7, revocation, reuse and timeout')
+        return
     if game_dip:
         assert visits == 6, (elapsed, visits, queues)
         print('Unicorn Core 4 PASS: game load dip retains confirmed IFC direction until revocation')
@@ -682,6 +775,7 @@ if __name__ == '__main__':
     ap.add_argument('binary', type=Path)
     binary = ap.parse_args().binary
     emulate_core4(binary)
+    emulate_ifc_refresh(binary, drain=True)
     emulate_ifc_refresh(binary, aged=True)
     emulate_ifc_refresh(binary, game_dip=True)
     emulate_ifc_refresh(binary)

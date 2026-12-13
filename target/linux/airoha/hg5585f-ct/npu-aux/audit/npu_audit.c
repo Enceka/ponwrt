@@ -1486,6 +1486,22 @@ static int clear_foe_dpi_bit(uint32_t foe_hash, uint32_t foe_dram_base,
 	return cleared;
 }
 
+static int sqm_drain_policy(const uint32_t *words)
+{
+	volatile const struct npu_sqm_flow_pol *table = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_FLOW_POL);
+	volatile const struct npu_audit_stats *stats = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_STATS);
+	for (uint32_t offset = 1; offset <= 5; offset += 4) {
+		uint32_t lo, hi, ports = words[offset + 2];
+		uint16_t sport, dport;
+		uint8_t cls;
+		sqm_normalize_key_v4(words[offset], ports >> 16, words[offset + 1], ports,
+				     &lo, &hi, &sport, &dport);
+		if (sqm_pol_lookup(table, lo, hi, sport, dport, 6U, 4U, stats->uptime_ms, &cls))
+			return 1;
+	}
+	return 0;
+}
+
 static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			   volatile struct npu_audit_sram_lock *sram_lock,
 			   uint32_t core_idx, uint32_t wan_pse_port,
@@ -1493,7 +1509,8 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			   uint32_t dl_kbps, uint8_t sqm_class, int policy, int restore,
 			   volatile struct npu_sqm_stats *sqm_stats,
 			   volatile uint8_t *foe_mark, uint32_t exact_seq,
-			   volatile struct npu_ifc_observer *exact_box)
+			   volatile struct npu_ifc_observer *exact_box,
+			   const struct ifc_small_lease *drain)
 {
 	volatile struct npu_audit_bakery_lock *bakery =
 		(volatile struct npu_audit_bakery_lock *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_FOE_LOCK);
@@ -1566,9 +1583,14 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t pse_port = (ib2 >> 5) & 0xfU;
 			if (exact_seq) {
 				volatile struct npu_ifc_observer *b = exact_box;
-				if (!b || b->seq != exact_seq || b->ack != exact_seq || b->decision != 2U ||
+				volatile const struct npu_sqm_cfg *cfg = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG);
+				if (!b || b->seq != exact_seq || b->ack != exact_seq ||
 				    !ifc_key_valid(b, foe_hash, words[0], words[1], words[2], words[3],
-						   words[10], ib2, wan_pse_port) || b->seq != exact_seq) {
+						   words[10], ib2, wan_pse_port) ||
+				    (drain ? (sqm_class != NPU_SQM_CLASS_Q2 || wan_pse_port != 1U ||
+					      wan_chan_ov != cfg->wan_chan_override || sqm_drain_policy(words) ||
+					      !ifc_drain_allowed(b, drain, exact_seq, cfg, sqm_stats, words[10], policy))
+					   : b->decision != BULK) || b->seq != exact_seq) {
 					sram_lock_release(sram_lock);
 					foe_bakery_release(bakery, core_idx);
 					return 0;
@@ -1749,7 +1771,7 @@ static void sqm_restore_all_foe(uint32_t foe_dram_base,
 		if (foe_mark[idx] & 0x08U)
 			sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 					wan_pse_port, wan_chan_ov, wan_chan_orig,
-					0U, 0U, 0, 1, sqm_stats, foe_mark, 0, 0);
+					0U, 0U, 0, 1, sqm_stats, foe_mark, 0, 0, 0);
 		else if (foe_mark[idx])
 			foe_mark[idx] = 0U;
 	}
@@ -2414,15 +2436,18 @@ static void sample_gdm_mib(volatile struct npu_audit_stats *stats)
 	}
 }
 
-#include "elephant/elephant.h"
-
-/* Diagnostic only. No writes to FOE, IFC or SQM policy. */
 static void observe_ifc(volatile struct npu_ifc_observer *box,
-			struct elephant *meter, uint32_t now, uint32_t *last, uint32_t *seen)
+			struct elephant *meter, uint32_t now, uint32_t *last, uint32_t *seen,
+			struct ifc_small_lease *lease, volatile const struct npu_sqm_cfg *cfg,
+			volatile const struct npu_sqm_stats *stats)
 {
 	uint32_t seq = box->seq;
+	if (box->small_seq && (seq != *seen || !ifc_small_owner(lease, box) ||
+	    !ifc_small_config(cfg, stats, lease->policy_gen)))
+		box->small_seq = 0;
 	if (!seq || (seq & 1U) || seq == *seen) {
 		if (meter->generation && now - *last > 1250U) {
+			box->small_seq = 0;
 			box->ack = 0;
 			mem_fence();
 			box->decision = box->kbps = meter->generation = 0;
@@ -2433,18 +2458,40 @@ static void observe_ifc(volatile struct npu_ifc_observer *box,
 	uint32_t magic = box->magic, epoch = box->epoch, ms = box->ms;
 	uint64_t bytes = ((uint64_t)box->bytes_hi << 32) | box->bytes_lo;
 	uint64_t packets = ((uint64_t)box->packets_hi << 32) | box->packets_lo;
+	uint64_t delta_bytes = bytes - meter->bytes, delta_packets = packets - meter->packets;
+	int same = ifc_small_owner(lease, box) && meter->generation == epoch;
+	uint32_t previous_ms = meter->ms, previous_epoch = meter->generation;
 	mem_fence();
 	if (seq != box->seq || (magic != NPU_IFC_UDP && magic != NPU_IFC_TCP))
 		return;
 	*seen = seq;
 	*last = now;
 	box->ack = 0;
+	box->small_seq = 0;
 	mem_fence();
 	if (magic == NPU_IFC_TCP)
 		box->decision = elephant_tcp4(meter, epoch, ms, bytes, packets, IFC_BULK_KBPS);
 	else
 		box->decision = elephant_sample(meter, epoch, ms, bytes, packets, IFC_BULK_KBPS, 66, epoch != 0);
 	box->kbps = box->decision ? meter->kbps : 0;
+	if (meter->ms != previous_ms || meter->generation != previous_epoch) {
+		lease->epoch = epoch;
+		lease->gen_lo = box->gen_lo;
+		lease->gen_hi = box->gen_hi;
+		lease->policy_gen = box->policy_gen;
+		lease->slot = box->slot;
+		lease->sip = box->sip;
+		lease->dip = box->dip;
+		lease->ports = box->ports;
+		if (!ifc_small_owner(lease, box) || !ifc_small_config(cfg, stats, lease->policy_gen) ||
+		    box->seq != seq)
+			lease->epoch = 0;
+	} else if (!same) {
+		lease->epoch = 0;
+	}
+	if (same && lease->epoch && ifc_small_sample(box->decision, box->kbps, delta_bytes, delta_packets) &&
+	    box->seq == seq)
+		box->small_seq = seq;
 	mem_fence();
 	box->ack = seq;
 }
@@ -2562,11 +2609,14 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	map->magic = map->seq = 0;
 	volatile struct npu_ifc_observer *boxes[NPU_IFC_GROUPS];
 	struct elephant meters[NPU_IFC_GROUPS];
+	struct ifc_small_lease small[NPU_IFC_GROUPS];
+	zero_mem32((volatile uint32_t *)small, sizeof(small) / 4U);
 	uint32_t last_ifc[NPU_IFC_GROUPS], seen_ifc[NPU_IFC_GROUPS];
 	zero_mem32((volatile uint32_t *)meters, sizeof(meters) / 4U);
 	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++) {
 		boxes[g] = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_IFC + g * NPU_IFC_STRIDE);
 		last_ifc[g] = seen_ifc[g] = 0;
+		boxes[g]->drain_seq = boxes[g]->small_seq = boxes[g]->sample_direction = 0;
 		boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;
 		mem_fence();
 		boxes[g]->ready = NPU_IFC_V3;
@@ -2585,7 +2635,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 		}
 
 		for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
-			observe_ifc(boxes[g], &meters[g], ts_ms, &last_ifc[g], &seen_ifc[g]);
+			observe_ifc(boxes[g], &meters[g], ts_ms, &last_ifc[g], &seen_ifc[g],
+				    &small[g], sqm_cfg, sqm_stats);
 		uint32_t win_ms = hdr->window_ms;
 		if (win_ms < 500U || win_ms > 60000U)
 			win_ms = NPU_AUDIT_DEF_WINDOW_MS;
@@ -2727,6 +2778,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					int policy = matched;
 					uint32_t exact_seq = 0;
 					volatile struct npu_ifc_observer *ifc = 0;
+					const struct ifc_small_lease *drain = 0;
 					if (!matched) {
 						uint8_t base_cls = sqm_port_baseline_class(sport, dport, proto);
 						if (publish && idx < NPU_AUDIT_FOE_SRAM_MAX &&
@@ -2755,6 +2807,15 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 								exact_seq = seen_ifc[g];
 								cls = NPU_SQM_CLASS_BULK;
 								demoted = matched = 1;
+							} else if (ifc->drain_seq && ts_ms - last_ifc[g] <= 1250U &&
+								   ifc->epoch == meters[g].generation &&
+								   ifc_key_valid(ifc, idx, ib1, sip, dip, ports, data, ib2, wan_pse) &&
+								   ifc_drain_allowed(ifc, &small[g], seen_ifc[g], sqm_cfg,
+										     sqm_stats, data, policy)) {
+								drain = &small[g];
+								exact_seq = seen_ifc[g];
+								cls = NPU_SQM_CLASS_Q2;
+								matched = 1;
 							}
 						} else if (g == -1 && demote_en) {
 							uint8_t mk = foe_mark[idx];
@@ -2789,7 +2850,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						uint8_t previous = foe_mark[idx] & 0x0fU;
 						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,
 								    wan_pse, wan_ch_ov, wan_ch_orig, cfg_dl,
-								    cls, policy, 0, sqm_stats, foe_mark, exact_seq, ifc)) {
+								    cls, policy, 0, sqm_stats, foe_mark, exact_seq, ifc, drain)) {
 							sqm_stats->foe_rev_sync++;
 							if (demoted && previous != (0x08U | NPU_SQM_CLASS_BULK))
 								sqm_stats->auto_demoted++;
@@ -3132,7 +3193,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 	activity->magic = activity->gen = 0;
 	map->magic = map->seq = 0;
 	for (uint32_t g = 0; g < NPU_IFC_GROUPS; g++)
-		boxes[g]->ready = boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = 0;
+		boxes[g]->ready = boxes[g]->ack = boxes[g]->decision = boxes[g]->kbps = boxes[g]->small_seq = 0;
 	hdr->core4_state = NPU_AUDIT_STATE_STOPPED;
 	mem_fence();
 	return scans;
@@ -3592,7 +3653,7 @@ static uint32_t run_core6(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 							sqm_rewrite_foe(event.foe_hash, foe_base, sram_lock, 2U,
 									sqm_cfg->wan_pse_port, sqm_cfg->wan_chan_override,
 									sqm_cfg->wan_chan_orig, sqm_cfg->dl_kbps,
-									cls, 1, 0, sqm_stats, foe_mark, 0, 0);
+									cls, 1, 0, sqm_stats, foe_mark, 0, 0, 0);
 					}
 				}
 			}

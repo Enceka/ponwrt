@@ -46,6 +46,7 @@ static void ifc_finish_tcp_handoff(struct airoha_ifc *group, u32 *box)
 	box[19] = 2;
 	handed = true;
 }
+static void ifc_drain_uplink(struct airoha_ifc *head) { assert(head == groups && head->active); }
 #include "scheduler.h"
 #include "reset.h"
 

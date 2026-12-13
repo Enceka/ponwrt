@@ -38,8 +38,64 @@ static void test_game_directions(void)
 	assert(!ifc_direction_pressure(2, &cfg, &stats, 2, 3));
 }
 
+static void test_small_drain(void)
+{
+	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 100000,
+		.wan_pse_port = 1, .wan_chan = 2, .wan_chan_override = 3, .lan_qdma0_chan = 1 };
+	struct npu_sqm_stats stats = { .active = 1, .active_gen = 7 };
+	struct npu_ifc_observer box = { .seq = 8, .ack = 8, .small_seq = 8,
+		.magic = NPU_IFC_TCP, .epoch = 9, .sample_direction = 1, .gen_hi = 1,
+		.policy_gen = 7, .slot = 17, .sip = 1, .dip = 2, .ports = 3, .decision = NORMAL };
+	struct ifc_small_lease lease = { 9, 0, 1, 7, 17, 1, 2, 3 };
+	assert(ifc_small_sample(NORMAL, 0, 78 * 64, 64));
+	assert(ifc_small_sample(NORMAL, 0, 100 * 64, 64));
+	assert(!ifc_small_sample(NORMAL, 0, 78 * 64 - 1, 64));
+	assert(!ifc_small_sample(NORMAL, 0, 100 * 64 + 1, 64));
+	assert(!ifc_small_sample(NORMAL, 0, 90 * 63, 63));
+	assert(!ifc_small_sample(BULK, 0, 90 * 64, 64));
+	assert(!ifc_small_sample(UNKNOWN, 0, 90 * 64, 64));
+	assert(!ifc_small_sample(NORMAL, IFC_BULK_KBPS, 90 * 64, 64));
+#define DRAIN(data) ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, data, 0)
+	assert(ifc_small_owner(&lease, &box));
+	box.drain_seq = 8;
+	assert(!DRAIN(0x7f1300));
+	box.direction = 1;
+	box.drain_seq = 0;
+	assert(!DRAIN(0x7f1300));
+	box.drain_seq = 8;
+	assert(DRAIN(0x7f1300) && DRAIN(0x7f1400));
+	assert(!DRAIN(0x7f1100) && !DRAIN(0x7f1700) && !DRAIN(0x421300) && !DRAIN(0x7f0300));
+	assert(!ifc_drain_allowed(&box, &lease, 8, &cfg, &stats, 0x7f1300, 1));
+#define REJECT_DRAIN(field) do { (field)++; assert(!DRAIN(0x7f1300)); (field)--; } while (0)
+	REJECT_DRAIN(box.seq);
+	REJECT_DRAIN(box.ack);
+	REJECT_DRAIN(box.small_seq);
+	REJECT_DRAIN(box.drain_seq);
+	REJECT_DRAIN(box.direction);
+	REJECT_DRAIN(box.sample_direction);
+	REJECT_DRAIN(box.epoch);
+	REJECT_DRAIN(box.gen_hi);
+	REJECT_DRAIN(box.gen_lo);
+	REJECT_DRAIN(box.ports);
+	REJECT_DRAIN(box.policy_gen);
+	REJECT_DRAIN(box.decision);
+	REJECT_DRAIN(stats.active_gen);
+	REJECT_DRAIN(stats.meter_pending);
+	REJECT_DRAIN(cfg.wan_bank);
+	REJECT_DRAIN(cfg.wan_chan_override);
+	REJECT_DRAIN(cfg.wan_pse_port);
+	cfg.lan_qdma0_chan = 3;
+	assert(!DRAIN(0x7f1300));
+	cfg.lan_qdma0_chan = 1;
+	box.magic = NPU_IFC_UDP;
+	assert(!DRAIN(0x7f1300));
+#undef REJECT_DRAIN
+#undef DRAIN
+}
+
 int main(void)
 {
+	test_small_drain();
 	test_game_directions();
 	struct npu_ifc_observer b = { .magic = NPU_IFC_UDP, .direction = 1, .slot = 17, .sip = 1,
 		.dip = 2, .ports = 3, .gen_hi = 1 };

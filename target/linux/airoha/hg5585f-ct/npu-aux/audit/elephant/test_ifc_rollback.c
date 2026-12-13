@@ -108,6 +108,7 @@ static bool ifc_current(struct airoha_ifc *group)
 	return group->pair[0].generation == 1 && group->pair[1].generation == 1;
 }
 
+static void ifc_drain_uplink(struct airoha_ifc *head) { assert(head == groups && head->active); }
 static u32 *ifc_box(struct airoha_ifc *g) { return boxes[g->index]; }
 static u32 ifc_policy_gen(u32 *box) { return box ? gen : 0; }
 static u32 airoha_fe_rr(struct airoha_eth *eth, u32 reg)
@@ -128,6 +129,12 @@ static void airoha_fe_wr(struct airoha_eth *eth, u32 reg, u32 val)
 		if (fail_disable) return;
 	}
 	eth->cfg = val;
+}
+
+static int ifc_restore_hash(struct airoha_ifc *head)
+{
+	airoha_fe_wr(head->ppe->eth, REG_FE_CSR_IFC_CFG, head->cfg);
+	return airoha_fe_rr(head->ppe->eth, REG_FE_CSR_IFC_CFG) == head->cfg ? 0 : -EIO;
 }
 
 static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,
