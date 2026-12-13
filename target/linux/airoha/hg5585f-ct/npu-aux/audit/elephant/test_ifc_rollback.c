@@ -131,10 +131,12 @@ static void airoha_fe_wr(struct airoha_eth *eth, u32 reg, u32 val)
 	eth->cfg = val;
 }
 
-static int ifc_restore_hash(struct airoha_ifc *head)
+static int ifc_switch_hash(struct airoha_ifc *head, bool enter)
 {
-	airoha_fe_wr(head->ppe->eth, REG_FE_CSR_IFC_CFG, head->cfg);
-	return airoha_fe_rr(head->ppe->eth, REG_FE_CSR_IFC_CFG) == head->cfg ? 0 : -EIO;
+	u32 cfg = head->cfg | enter;
+
+	airoha_fe_wr(head->ppe->eth, REG_FE_CSR_IFC_CFG, cfg);
+	return airoha_fe_rr(head->ppe->eth, REG_FE_CSR_IFC_CFG) == cfg ? 0 : -EIO;
 }
 
 static int ifc_page(struct airoha_eth *eth, u32 bank, u32 id, u32 page,

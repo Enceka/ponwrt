@@ -22,7 +22,7 @@ def run(source):
             function('static int airoha_ppe_retire_binding('),
             function('static bool ifc_current('),
             function('static struct airoha_flow_table_entry *ifc_home_flow('),
-            function('static int ifc_restore_hash('),
+            function('static int ifc_switch_hash('),
         ]))
         binary = path / 'home'
         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-g', '-Wall', '-Werror',
