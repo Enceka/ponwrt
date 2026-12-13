@@ -288,6 +288,127 @@ def emulate_core4(binary_path):
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
+def emulate_long_game(binary_path):
+    machine, blob = core4_machine(binary_path)
+    base = 0x44520000
+    config, stats, bitmap = base + 0xc6000, base + 0xc7000, base + 0xfe000
+    uptime = base + 0x50 + 40 * 4
+    client, wan, server = 0x0a0a0a0a, 0x0a0a1401, 0x0a0a1402
+    up, down = 0x130c, 0xddc
+    ctrl = 0x1fb50f1c
+    elapsed = step = stamp = 0
+
+    def write(address, *values):
+        machine.mem_write(address, struct.pack(f'<{len(values)}I', *values))
+
+    def read(address):
+        return struct.unpack('<I', machine.mem_read(address, 4))[0]
+
+    def entry(slot):
+        return 0x5a300000 + 80 * slot
+
+    def policy_address(local):
+        key = (local ^ (server * 2654435761) ^ (43635 << 16 | 53635) ^ (17 * 2246822519)) & 0xffffffff
+        key = ((key ^ (key >> 16)) * 0x7feb352d) & 0xffffffff
+        return base + 0xe1000 + ((key ^ (key >> 15)) & 2047) * 40
+
+    def policy(local, queue, seq):
+        machine.mem_write(policy_address(local), struct.pack('<IIHHBBBB6I', local, server, 43635, 53635,
+                          17, 4, queue, 1, read(uptime), seq, 0, up, 0, 0))
+
+    def complete(_machine, _access, address, _size, _value, _data):
+        command = read(address)
+        if address != ctrl:
+            write(address, command | 0x40000000)
+            return
+        slot = command >> 8
+        assert slot in (up, down)
+        if not command & 2:
+            machine.mem_write(ctrl + 4, bytes(machine.mem_read(entry(slot), 80)))
+            write(ctrl + 4, 0x61000000 | stamp)
+        write(ctrl, command | 0x80000000)
+
+    def check(queues, candidates):
+        seq = read(bitmap + 4)
+        assert seq == step and read(bitmap + 8) == 7, (seq, step)
+        for slot, queue, eligible in zip((up, down), queues, candidates):
+            actual = (read(entry(slot) + 40) >> 8) & 7
+            word = read(bitmap + 16 + (seq & 1) * 2048 + (slot // 32) * 4)
+            assert actual == queue, (step, slot, actual, queue)
+            assert bool(word & (1 << (slot % 32))) == eligible, (step, slot, word)
+
+    def cycle(_machine, address, _size, _data):
+        nonlocal elapsed, step, stamp
+        elapsed += 110 if read(base + 48) > step else 2
+        register = (read(address) >> 7) & 31
+        machine.reg_write(UC_RISCV_REG_X0 + register, (elapsed * 800000) & 0xffffffff)
+        machine.reg_write(UC_RISCV_REG_PC, address + 4)
+        if read(base + 48) <= step:
+            return
+        step += 1
+        if step == 1:
+            forward, reverse = 43635 << 16 | 53635, 53635 << 16 | 43635
+            write(entry(up), 0x61000001, client, server, forward, 1 << 5, wan, server, forward)
+            write(entry(down), 0x61000001, server, wan, reverse, 9 << 5, server, client, reverse)
+            write(uptime, 1000)
+            policy(client, 7, 2)
+            write(uptime, 301000)
+        elif step == 2:
+            check((7, 7), (False, False))
+            write(uptime, 301001)
+        elif step == 3:
+            check((7, 7), (False, False))
+            write(uptime, 901000)
+        elif step == 4:
+            check((7, 7), (False, False))
+            assert read(stats + 12) == 2
+            write(entry(up) + 40, 0x7f0300)
+        elif step == 5:
+            check((3, 7), (True, False))
+            write(entry(down), 0)
+        elif step == 6:
+            write(entry(down), 0x61000001)
+            assert read(entry(down) + 40) == 0x7f0700
+        elif step == 7:
+            check((3, 3), (True, True))
+            policy(client, 7, 4)
+        elif step == 8:
+            check((7, 7), (False, False))
+            write(uptime, read(uptime) + 300001)
+        elif step == 9:
+            check((3, 3), (True, True))
+        elif step == 10:
+            check((3, 3), (True, True))
+            policy(client, 7, 6)
+        elif step == 11:
+            check((7, 7), (False, False))
+            write(uptime, read(uptime) + 300001)
+            policy(wan, 3, 2)
+        elif step == 12:
+            check((3, 3), (False, False))
+            write(policy_address(wan) + 36, 2)
+            policy(client, 7, 8)
+        elif step == 13:
+            check((7, 7), (False, False))
+            write(uptime, read(uptime) + 300001)
+            write(policy_address(client) + 36, 8)
+        elif step == 14:
+            check((3, 3), (True, True))
+        elif step == 15:
+            check((3, 3), (True, True))
+            machine.emu_stop()
+        stamp = 300 + step
+        write(0x1fb50010, stamp + (2 if step == 8 else 0))
+
+    write(config + 16, 7, 1, 100000, 20000)
+    write(config + 64, 1)
+    for port in (0x1fb54074, 0x1fb56074, ctrl):
+        machine.hook_add(UC_HOOK_MEM_READ, complete, begin=port, end=port + 3)
+    run_core4(machine, blob, cycle)
+    assert step == 15, step
+    print('Unicorn Core 4 PASS: long UDP Q7, NAT, IFC exclusion, reuse, idle, explicit Q3 and retirement')
+
+
 def emulate_ifc_refresh(binary_path, changed=None, aged=False, game_dip=False, drain=False):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
@@ -775,6 +896,7 @@ if __name__ == '__main__':
     ap.add_argument('binary', type=Path)
     binary = ap.parse_args().binary
     emulate_core4(binary)
+    emulate_long_game(binary)
     emulate_ifc_refresh(binary, drain=True)
     emulate_ifc_refresh(binary, aged=True)
     emulate_ifc_refresh(binary, game_dip=True)

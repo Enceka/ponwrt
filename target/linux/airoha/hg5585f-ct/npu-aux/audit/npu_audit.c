@@ -1094,11 +1094,11 @@ static void sqm_pol_upsert(volatile struct npu_sqm_flow_pol *table,
 	slot->seq = next_seq + 1U;
 }
 
-static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
+static int sqm_pol_match(const volatile struct npu_sqm_flow_pol *table,
 			  uint32_t ip_lo, uint32_t ip_hi,
 			  uint16_t p_lo, uint16_t p_hi,
 			  uint8_t proto, uint8_t ip_ver,
-			  uint32_t now_ms, uint8_t *out_class)
+			  uint32_t now_ms, uint8_t *out_class, int *expired_game)
 {
 	uint32_t base = sqm_pol_hash(ip_lo, ip_hi, p_lo, p_hi, proto);
 
@@ -1119,13 +1119,25 @@ static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
 			sqm_pol_fence();
 			if (e->retired_seq == s1 || e->seq != s1)
 				continue;
-			if ((uint32_t)(now_ms - ts) > 300000U)
+			if ((uint32_t)(now_ms - ts) > 300000U) {
+				if (expired_game && cls == NPU_SQM_CLASS_GAME)
+					*expired_game = 1;
 				return 0;
+			}
 			*out_class = cls;
 			return 1;
 		}
 	}
 	return 0;
+}
+
+static int sqm_pol_lookup(const volatile struct npu_sqm_flow_pol *table,
+			  uint32_t ip_lo, uint32_t ip_hi,
+			  uint16_t p_lo, uint16_t p_hi,
+			  uint8_t proto, uint8_t ip_ver,
+			  uint32_t now_ms, uint8_t *out_class)
+{
+	return sqm_pol_match(table, ip_lo, ip_hi, p_lo, p_hi, proto, ip_ver, now_ms, out_class, 0);
 }
 
 static inline int sqm_udp_activity(volatile struct npu_udp_ring *ring,
@@ -2753,7 +2765,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					uint32_t ip_lo, ip_hi;
 					uint16_t p_lo, p_hi;
 					uint8_t cls = NPU_SQM_CLASS_INHERIT;
-					int matched = 0, demoted = 0;
+					int matched = 0, demoted = 0, expired_game = 0;
+					uint32_t game_age = 0U;
 
 					if (ptype == 5U) {
 						cls = sqm_v6_lookup(ea, sport, dport, proto, stats->uptime_ms);
@@ -2761,8 +2774,8 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 					} else {
 						sqm_normalize_key_v4(sip, sport, dip, dport,
 								     &ip_lo, &ip_hi, &p_lo, &p_hi);
-						matched = sqm_pol_lookup(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
-									 proto, 4U, stats->uptime_ms, &cls);
+						matched = sqm_pol_match(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
+									proto, 4U, stats->uptime_ms, &cls, &expired_game);
 					}
 					if (!matched && ptype == 0U) {
 						uint32_t nsip = rd32(ea + 20U);
@@ -2772,8 +2785,21 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						uint16_t nsport = (uint16_t)(nports >> 16);
 						sqm_normalize_key_v4(nsip, nsport, ndip, ndport,
 								     &ip_lo, &ip_hi, &p_lo, &p_hi);
-						matched = sqm_pol_lookup(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
-									 proto, 4U, stats->uptime_ms, &cls);
+						matched = sqm_pol_match(flow_pol, ip_lo, ip_hi, p_lo, p_hi,
+									proto, 4U, stats->uptime_ms, &cls, &expired_game);
+					}
+					if (ptype == 0U && proto == 17U) {
+						int retain = !matched && expired_game &&
+							(foe_mark[idx] & 0x0fU) == (0x08U | NPU_SQM_CLASS_GAME) &&
+							(data & (AIROHA_FOE_QID_MASK | AIROHA_FOE_DPI_BIT)) ==
+							(NPU_SQM_CLASS_GAME << AIROHA_FOE_QID_SHIFT);
+						if (poll_games && (retain || cls == NPU_SQM_CLASS_GAME))
+							game_age = sqm_game_udp_age(idx, ib1, sip, dip, ports,
+										   &game_budget, sram_lock);
+						if (retain && game_age <= 1U) {
+							cls = NPU_SQM_CLASS_GAME;
+							matched = 1;
+						}
 					}
 					int policy = matched;
 					uint32_t exact_seq = 0;
@@ -2836,14 +2862,10 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 						cls = NPU_SQM_CLASS_Q3;
 					acc_class_flows[cls]++;
 					if (poll_games && cls == NPU_SQM_CLASS_GAME) {
-						uint32_t age = 0U;
-						if (ptype == 0U && proto == 17U)
-							age = sqm_game_udp_age(idx, ib1, sip, dip, ports,
-									       &game_budget, sram_lock);
 						/* Tolerate the second boundary without extending the hold. */
-						if (age <= 1U)
+						if (game_age <= 1U)
 							acc_game_flows++;
-						fresh_game |= age == 0U;
+						fresh_game |= game_age == 0U;
 					}
 					uint32_t want = sqm_binding_word10(data, ib1, ib2, wan_pse, wan_ch_ov, cfg_dl, cls, policy, 0);
 					if (want != data) {
