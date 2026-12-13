@@ -111,10 +111,41 @@ static void active(void)
 	assert(groups->pair[0].qid == 1 && groups->pair[1].qid == 3);
 }
 
+static void intermittent_pressure(u32 direction)
+{
+	prepare();
+	map[3] = BIT(2) | BIT(direction);
+	tick();
+	assert(groups->direction == direction);
+	map[3] = BIT(2) | 3;
+	tick();
+	unsigned long deadline = pool.slice;
+	for (int step = 1; step <= 30; step++) {
+		map[3] = BIT(2) | (step % 4 ? 3 : BIT(direction));
+		tick();
+		if (time_before(jiffies, deadline))
+			assert(groups->direction == direction);
+	}
+	assert(groups->direction != direction);
+	map[3] = BIT(2) | BIT(groups->direction);
+	jiffies += 45 * HZ;
+	tick();
+	map[3] = BIT(2) | 3;
+	tick();
+	assert(groups->direction == direction && pool.slice == jiffies + 15 * HZ);
+	tick();
+	assert(groups->direction == direction);
+	map[3] = BIT(2);
+	tick();
+	assert(!pool.shared);
+}
+
 int main(void)
 {
 	u64 state;
 
+	intermittent_pressure(0);
+	intermittent_pressure(1);
 	prepare();
 	tick();
 	assert(!pool.eligible && !groups->active);
