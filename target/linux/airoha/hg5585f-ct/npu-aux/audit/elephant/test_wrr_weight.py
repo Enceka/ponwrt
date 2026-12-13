@@ -9,6 +9,7 @@ import tempfile
 
 def run(source):
     kernel = source.read_text()
+    ppe = source.with_name('airoha_ppe.c').read_text()
 
     def section(start, end):
         begin = kernel.index(start)
@@ -17,6 +18,8 @@ def run(source):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)
         (path / 'weight_functions.h').write_text(''.join([
+            ppe[ppe.index('#define AIROHA_SQM_GEN_OFFSET'):ppe.index('static void airoha_ppe_sqm_sync_work(')],
+            section('static u16 airoha_dev_select_queue(', 'static u32 airoha_get_dsa_tag('),
             section('static int airoha_qdma_get_tx_queue_weight_raw(',
                     'static int airoha_qdma_set_chan_tx_sched_raw('),
             section('int airoha_npu_sqm_qos_write(', 'static int airoha_tc_matchall_act_validate('),

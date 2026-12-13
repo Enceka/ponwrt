@@ -23,7 +23,10 @@ struct airoha_ppe {
 	u32 audit_dpi_epoch;
 	struct airoha_npu *audit_npu;
 	bool hw_initialized;
+	unsigned long ifc_migrate_until;
 };
+#define WRITE_ONCE(field, value) ((field) = (value))
+#define airoha_ppe_sync_sqm_wan_chan(ppe) ((void)(ppe))
 #define rcu_dereference_protected(p, condition) (p)
 #define readl(p) (*(p))
 struct delayed_work { unsigned int pending; };
@@ -373,6 +376,7 @@ static void tcp_relearn(unsigned int direction)
 	ifc_assign(groups, choice, jiffies);
 	ifc_assign(peer, choice + 1, jiffies);
 	assert(!ifc_start(groups, direction));
+	assert(ppe.ifc_migrate_until == jiffies + 2 * HZ);
 	groups->migrated = peer->migrated = true;
 	groups->samples = peer->samples = 8;
 	groups->pair[direction].slot = 12;
@@ -394,7 +398,10 @@ static void tcp_relearn(unsigned int direction)
 	choice->used = false;
 	choice->pair[direction].qid = 7;
 	assert(ifc_poll_group(groups, &pool, &decision) == -ESTALE);
+	choice->pair[direction].qid = 1;
+	assert(ifc_migration(groups, choice->pair) == -EREMCHG);
 	choice->pair[direction].qid = 3;
+	assert(ifc_migration(groups, choice->pair) == -EREMCHG);
 	choice->used = false;
 	groups->bounded = groups->tcp = false;
 	for (unsigned int side = 0; side < 2; side++)

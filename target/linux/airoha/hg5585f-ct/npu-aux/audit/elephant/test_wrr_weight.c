@@ -8,25 +8,47 @@
 
 typedef uint32_t u32;
 typedef uint16_t u16;
+typedef uint8_t u8;
 enum tx_sched_mode { TC_SCH_SP };
 struct airoha_qdma {
 	void *regs;
 	u16 weights[32][8];
 	u32 counters[32], prob, cngst;
 };
-struct net_device { int reg_state; const char *name; };
-struct airoha_gdm_dev { struct net_device dev; struct airoha_qdma *qdma; };
+struct sk_buff { unsigned int mapping, priority; };
+struct net_device { int reg_state; const char *name; int num_tx_queues; };
+struct airoha_gdm_dev {
+	struct net_device dev;
+	struct airoha_qdma *qdma;
+	struct airoha_gdm_port *port;
+	struct airoha_eth *eth;
+};
 struct airoha_gdm_port { int id; struct airoha_gdm_dev *devs[1]; };
 struct airoha_eth {
 	struct airoha_qdma qdma[2];
 	struct airoha_gdm_port *ports[1];
+	struct airoha_ppe *ppe;
 };
+struct airoha_npu { void *binary_base; size_t binary_size; };
 struct airoha_ppe {
 	struct airoha_eth *eth;
 	u32 sqm_chan_mask[2], sqm_chan_rate[2][32], sqm_chan_bucket[2][32];
 	u32 sqm_chan_mode[2][32], sqm_cntr_chan[2];
 	bool sqm_wred_saved[2], sqm_cntr_armed[2];
+	struct airoha_npu *audit_npu;
+	u8 sqm_wan_chan_override, sqm_wan_chan_orig, sqm_wan_pse_port;
 };
+#define __iomem
+#define U8_MAX UINT8_MAX
+#define READ_ONCE(value) (value)
+#define WRITE_ONCE(field, value) ((field) = (value))
+#define readl(ptr) (*(ptr))
+#define rcu_dereference_protected(ptr, condition) (ptr)
+#define mod_delayed_work(...) ((void)0)
+#define netdev_priv(netdev) ((struct airoha_gdm_dev *)(netdev))
+#define netdev_uses_dsa(netdev) true
+#define skb_get_queue_mapping(skb) ((skb)->mapping)
+#define airoha_get_fe_port(dev) ((dev)->port->id)
 struct seq_file { char text[2048]; size_t used; };
 
 static int flow_offload_mutex, rcu, commands, writes, timeout_at, mismatch_at;
@@ -162,6 +184,7 @@ static void show(struct airoha_ppe *ppe, int failure)
 	assert(!flow_offload_mutex && !rcu && !writes && commands == (failure ? failure + 8 : 16));
 	snprintf(error, sizeof(error), "err=%d", -ETIMEDOUT);
 	snprintf(expected, sizeof(expected),
+		 "wan_chan_override=0\n"
 		 "port lan1 gdm=4 qdma=0 chan=0\n"
 		 "wred qdma=0 enabled=1 prob=260d0502 cngst=f00700fa\n"
 		 "chan qdma=0 ch=0 rate_kbps=300000 bucket_kib=256 mode=3\n"
@@ -172,6 +195,46 @@ static void show(struct airoha_ppe *ppe, int failure)
 		 "queue_drop qdma=0 ch=0 24 25 26 27 28 29 30 31\n",
 		 failure ? error : "0 4 2 3 4 5 6 7");
 	assert(!strcmp(output.text, expected));
+}
+
+static void check_wan(void)
+{
+	static u32 memory[0x5e6100 / 4];
+	struct airoha_npu npu = { memory, sizeof(memory) };
+	struct airoha_ppe ppe = { .audit_npu = &npu };
+	struct airoha_eth eth = { .ppe = &ppe };
+	struct airoha_gdm_port port = { .id = 1 };
+	struct airoha_gdm_dev dev = { .dev.num_tx_queues = 32, .port = &port, .eth = &eth };
+	struct sk_buff skb = { 4, 3 };
+	u32 *cfg = memory + 0x5e6010 / 4;
+
+	cfg[1] = cfg[12] = 1;
+	cfg[19] = 3;
+	airoha_ppe_sync_sqm_wan_chan(&ppe);
+	assert(ppe.sqm_wan_chan_override == 3);
+	for (skb.mapping = 1; skb.mapping <= 4; skb.mapping++)
+		for (skb.priority = 0; skb.priority < 16; skb.priority++) {
+			u32 channel = skb.mapping == 4 ? 2 : skb.mapping;
+			assert(airoha_dev_select_queue(&dev.dev, &skb, NULL) == channel * 8 + skb.priority % 8);
+		}
+	skb = (struct sk_buff){ 4, 7 };
+	port.id = 4;
+	assert(airoha_dev_select_queue(&dev.dev, &skb, NULL) == 7);
+	port.id = 1;
+	dev.dev.num_tx_queues = 16;
+	assert(!airoha_dev_select_queue(&dev.dev, &skb, NULL));
+	dev.dev.num_tx_queues = 32;
+	const u32 bad[][2] = { { 1, 0 }, { 12, 0 }, { 19, 0 }, { 19, 5 }, { 20, 4 } };
+	for (int index = 0; index < ARRAY_SIZE(bad); index++) {
+		u32 *word = cfg + bad[index][0], saved = *word;
+		*word = bad[index][1];
+		airoha_ppe_sync_sqm_wan_chan(&ppe);
+		assert(!ppe.sqm_wan_chan_override && airoha_dev_select_queue(&dev.dev, &skb, NULL) == 7);
+		*word = saved;
+		airoha_ppe_sync_sqm_wan_chan(&ppe);
+		assert(airoha_dev_select_queue(&dev.dev, &skb, NULL) == 23);
+	}
+	puts("PASS WAN port/channel selection, priority, queue bounds and SQM disable/re-enable");
 }
 
 int main(void)
@@ -221,5 +284,6 @@ int main(void)
 	show(&ppe, 0);
 	show(&ppe, 5);
 	puts("PASS complete SQM output and per-channel read error recovery");
+	check_wan();
 	return 0;
 }
