@@ -19,6 +19,28 @@ class IfcChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bindings(lines, 47839, 60001, 47731)
 
+    def test_rotation_snapshot(self):
+        from unittest.mock import patch
+        from test_ifc_rotate import rotation_snapshot
+
+        flags = 'isolated=0 failures=0 rejected=0 epoch='
+        report = '{"sqm":{"active":true}}'
+        crossed = '\n'.join([flags + '4', report, *self.lines, *self.lines, flags + '6'])
+        stable = '\n'.join([flags + '6', report, *self.lines, flags + '6'])
+        with patch('test_ifc_rotate.remote', side_effect=[crossed, stable]):
+            state, sqm, lines = rotation_snapshot()
+            self.assertEqual((state['epoch'], sqm, lines), (6, {'active': True}, self.lines))
+        with patch('test_ifc_rotate.remote', return_value=crossed) as command:
+            with self.assertRaisesRegex(RuntimeError, 'three consecutive'):
+                rotation_snapshot()
+            self.assertEqual(command.call_count, 3)
+        with patch('test_ifc_rotate.remote', return_value=crossed.replace('epoch=4', 'epoch=6')):
+            with self.assertRaisesRegex(RuntimeError, 'duplicate binding'):
+                bindings(rotation_snapshot()[2], 47839, 60001, 47731)
+        with patch('test_ifc_rotate.remote', return_value=crossed.replace('failures=0', 'failures=1', 1)):
+            with self.assertRaisesRegex(RuntimeError, 'IFC error'):
+                rotation_snapshot()
+
     def test_neighbour_first_bind(self):
         from test_ifc_limit import neighbour_snapshot
         pair = self.before['rows']

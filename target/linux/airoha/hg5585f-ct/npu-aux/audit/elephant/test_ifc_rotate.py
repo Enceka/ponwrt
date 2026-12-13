@@ -12,6 +12,22 @@ from test_ifc_policy import GAME, bindings, http_pair, match, observe
 from test_ifc_udp_policy import classify
 
 
+def rotation_snapshot():
+    for attempt in range(3):
+        raw = remote("cat ifc_status && airoha-npu-audit sqm-status --json && "
+                     "{ grep ' BND .*10[.]10[.]20[.]2:477[345][0-9]' entries || test $? = 1; } && "
+                     "cat ifc_status")
+        flags, report, *lines, last = raw.splitlines()
+        before, after = [dict((key, int(value)) for key, value in
+                              (item.split('=') for item in text.split())) for text in (flags, last)]
+        check(not after['isolated'] and before['failures'] == after['failures'] and
+              before['rejected'] == after['rejected'], 'IFC error during rotation snapshot')
+        if before['epoch'] == after['epoch']:
+            return before, json.loads(report)['sqm'], lines
+        print(json.dumps(dict(retry=attempt + 1, epoch_before=before['epoch'], epoch_after=after['epoch'])), flush=True)
+    raise RuntimeError('IFC epoch changed during three consecutive rotation snapshots')
+
+
 def run(direction, *, game=False, policy=False):
     base = status()
     cfg = remote('devmem 0x1fb50200 32')
@@ -45,11 +61,7 @@ def run(direction, *, game=False, policy=False):
                     phase = 'warmup'
                     launched = time.monotonic()
                 time.sleep(.14)
-                raw = remote("cat ifc_status && airoha-npu-audit sqm-status --json && "
-                             "{ grep ' BND .*10[.]10[.]20[.]2:477[345][0-9]' entries || :; }")
-                flags, report, *lines = raw.splitlines()
-                row = {k: int(v) for k, v in (item.split('=') for item in flags.split())}
-                sqm = json.loads(report)['sqm']
+                row, sqm, lines = rotation_snapshot()
                 if generation is None:
                     generation = sqm['config_gen']
                 pairs = [bindings(lines, p, f[2][0][1], s) if f[2] else {}
