@@ -282,7 +282,7 @@ def emulate_core4(binary_path):
     print('Unicorn Core 4 PASS: dual IFC isolation, carry, TCP lower bound, padded ACKs, hysteresis, epoch and odd sequence, meter retry, DNS, IPv6 reverse policy, unique cap and stale alerts')
 
 
-def emulate_ifc_refresh(binary_path, changed=None):
+def emulate_ifc_refresh(binary_path, changed=None, aged=False):
     machine, blob = core4_machine(binary_path)
     base = 0x44520000
     config, stats, box = base + 0xc6000, base + 0xc7000, base + 0xfd080
@@ -326,7 +326,11 @@ def emulate_ifc_refresh(binary_path, changed=None):
         machine.reg_write(UC_RISCV_REG_X0 + register, (elapsed * 800000) & 0xffffffff)
         machine.reg_write(UC_RISCV_REG_PC, address + 4)
         write(0x1fb5065c, elapsed * 2250)
-        if elapsed in (110, 120, 130, 140):
+        if aged and elapsed == 110:
+            write(config + 52, 1, 2)
+            machine.mem_write(base + 0xf5000 + slot, b'\x20')
+            machine.mem_write(base + 0xf5000 + 16384, b'\x20' * 4)
+        if not aged and elapsed in (110, 120, 130, 140):
             publish((elapsed - 110) // 10)
 
     def scan(_machine, _access, _address, _size, _value, _data):
@@ -335,6 +339,13 @@ def emulate_ifc_refresh(binary_path, changed=None):
             return
         visits += 1
         assert read(stats + 60) >= 15000 and read(stats + 4) == 7
+        if aged:
+            if visits == 2:
+                assert queues == [1] and read(entry + 40) == 0x7f0100, (queues, hex(read(entry + 40)))
+                values = [read(0x5a440000 + index * 80 + 40) for index in range(4)]
+                assert values == [0x7f1100, 0x421100, 0x400100, 0x400000], list(map(hex, values))
+                machine.emu_stop()
+            return
         if visits == 1:
             assert read(box + 76) == 2
         elif visits == 2:
@@ -370,12 +381,22 @@ def emulate_ifc_refresh(binary_path, changed=None):
     write(config + 108, 1)
     write(entry, 0x21000000, source, destination, ports, 9 << 5)
     write(entry + 40, 0x7f0300)
-    write(box + 32, 2, slot, source, destination, ports, 7, 0, 7)
+    if aged:
+        write(config + 92, 3, 0, 0, 2)
+        for index, (binding, pse) in enumerate(((0x21000000, 1), (0x61000000, 1),
+                                                (0x21400000, 9), (0x21000000, 3))):
+            write(0x5a440000 + index * 80, binding, source, destination, ports + index + 1, pse << 5)
+    else:
+        write(box + 32, 2, slot, source, destination, ports, 7, 0, 7)
     for port in (0x1fb54074, 0x1fb56074):
         machine.hook_add(UC_HOOK_MEM_READ, complete_meter, begin=port, end=port + 3)
     machine.hook_add(UC_HOOK_MEM_READ, complete_sram, begin=ctrl, end=ctrl + 3)
     machine.hook_add(UC_HOOK_MEM_READ, scan, begin=entry, end=entry + 3)
     run_core4(machine, blob, cycle)
+    if aged:
+        assert visits == 2, (elapsed, visits, queues)
+        print('Unicorn Core 4 PASS: aged TCP in SRAM and DRAM, WAN remap, UDP, PPPoE and WED meters')
+        return
     if changed:
         assert visits == 2, (elapsed, visits, queues)
         return
@@ -639,6 +660,7 @@ if __name__ == '__main__':
     ap.add_argument('binary', type=Path)
     binary = ap.parse_args().binary
     emulate_core4(binary)
+    emulate_ifc_refresh(binary, aged=True)
     emulate_ifc_refresh(binary)
     for changed in ((0, 1 << 16), (0, 1 << 22), (16, 32 << 24), (40, 1 << 7)):
         emulate_ifc_refresh(binary, changed)

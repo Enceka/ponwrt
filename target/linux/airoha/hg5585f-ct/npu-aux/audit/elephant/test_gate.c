@@ -99,13 +99,18 @@ int main(void)
 	_Static_assert(sizeof(struct npu_sqm_cfg) == 128, "SQM ABI");
 	cfg.wan_pse_port = 1;
 	cfg.wan_chan = 2;
-#define SHAPED(pse, chan) ifc_tcp_shaped(&cfg, 2, 0x20000000, NPU_SQM_CLASS_BULK, pse, chan)
+#define SHAPED(pse, chan) sqm_tcp_shaped(&cfg, 1, 0x20000000, NPU_SQM_CLASS_BULK, pse, chan)
 	assert(SHAPED(1, 2) && !SHAPED(1, 0) && !SHAPED(9, 0));
 	cfg.lan_qdma0_chan = 1;
 	assert(SHAPED(9, 0) && !SHAPED(9, 1) && !SHAPED(3, 0));
-	assert(!ifc_tcp_shaped(&cfg, 0, 0x20000000, NPU_SQM_CLASS_BULK, 1, 2));
-	assert(!ifc_tcp_shaped(&cfg, 2, 0x60000000, NPU_SQM_CLASS_BULK, 1, 2));
-	assert(!ifc_tcp_shaped(&cfg, 2, 0x20000000, NPU_SQM_CLASS_BT, 1, 2));
+	assert(!sqm_tcp_shaped(&cfg, 0, 0x20000000, NPU_SQM_CLASS_BULK, 1, 2));
+	assert(!sqm_tcp_shaped(&cfg, 0, 0x20000000, NPU_SQM_CLASS_BULK, 9, 0));
+	assert(!sqm_tcp_shaped(&cfg, 1, 0x60000000, NPU_SQM_CLASS_BULK, 1, 2));
+	assert(!sqm_tcp_shaped(&cfg, 1, 0x20000000, NPU_SQM_CLASS_BT, 1, 2));
+	assert(!sqm_tcp_shaped(&cfg, 1, 0x2a000000, NPU_SQM_CLASS_BULK, 9, 0));
+	cfg.wan_bank = 1;
+	assert(!SHAPED(1, 2) && !SHAPED(9, 0));
+	cfg.wan_bank = 0;
 	st.active_gen = cfg.gen;
 	st.game_active = 0;
 	cfg.dl_kbps = 20000;

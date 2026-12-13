@@ -961,13 +961,16 @@ static uint32_t sqm_compute_word10(uint32_t old_w10, uint32_t pse_port,
 	return w10;
 }
 
-static inline uint32_t sqm_ifc_word10(uint32_t w10, uint32_t seq, uint32_t ib1,
-			       uint32_t cls, uint32_t pse)
+static inline uint32_t sqm_binding_word10(uint32_t data, uint32_t ib1, uint32_t ib2,
+				   uint32_t wan, uint32_t override, uint32_t dl_kbps,
+				   uint8_t cls, int policy, uint32_t *wed_skipped)
 {
 	volatile const struct npu_sqm_cfg *cfg = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_CFG);
+	uint32_t pse = (ib2 >> 5) & 0xfU;
+	uint32_t w10 = sqm_compute_word10(data, pse, wan, override, dl_kbps, cls, policy, wed_skipped);
 	uint32_t chan = (w10 & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT;
 
-	if (ifc_tcp_shaped(cfg, seq, ib1, cls, pse, chan))
+	if (ifc_plain_binding(ib1, ib2, data) && sqm_tcp_shaped(cfg, !policy, ib1, cls, pse, chan))
 		w10 = (w10 & ~AIROHA_FOE_SHAPER_MASK) | (NPU_SQM_METER_NONE << AIROHA_FOE_SHAPER_SHIFT);
 	return w10;
 }
@@ -1519,7 +1522,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t wed_sk = 0U;
 			uint32_t new_w10 = restore ?
 				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
-				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
+				sqm_binding_word10(old_w10, ib1, ib2, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
 			if (new_w10 != old_w10) {
 				wr32(ea + 40U, new_w10);
 				mem_fence();
@@ -1575,8 +1578,7 @@ static int sqm_rewrite_foe(uint32_t foe_hash, uint32_t foe_dram_base,
 			uint32_t wed_sk = 0U;
 			uint32_t new_w10 = restore ?
 				sqm_restore_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, wan_chan_orig) :
-				sqm_compute_word10(old_w10, pse_port, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
-			new_w10 = sqm_ifc_word10(new_w10, exact_seq, words[0], sqm_class, pse_port);
+				sqm_binding_word10(old_w10, words[0], ib2, wan_pse_port, wan_chan_ov, dl_kbps, sqm_class, policy, &wed_sk);
 			if (new_w10 != old_w10) {
 				words[10] = new_w10;
 				for (uint32_t i = 0; i < 20; i++)
@@ -2777,8 +2779,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 							acc_game_flows++;
 						fresh_game |= age == 0U;
 					}
-					uint32_t want = sqm_compute_word10(data, pse_port, wan_pse, wan_ch_ov, cfg_dl, cls, policy, 0);
-					want = sqm_ifc_word10(want, exact_seq, ib1, cls, pse_port);
+					uint32_t want = sqm_binding_word10(data, ib1, ib2, wan_pse, wan_ch_ov, cfg_dl, cls, policy, 0);
 					if (want != data) {
 						uint8_t previous = foe_mark[idx] & 0x0fU;
 						if (sqm_rewrite_foe(idx, foe_dram_base, sram_lock, 0U,

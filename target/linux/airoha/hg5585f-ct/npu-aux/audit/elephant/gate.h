@@ -89,10 +89,10 @@ static inline uint32_t ifc_sample_load(struct ifc_load_history *history,
 
 /* CT wired GDM1/GDM4 use QDMA0. Only replace the loss policer when
  * the final FOE channel (including WAN remap) has its own shaper. */
-static inline int ifc_tcp_shaped(volatile const struct npu_sqm_cfg *cfg,
-		uint32_t seq, uint32_t ib1, uint32_t cls, uint32_t pse, uint32_t chan)
+static inline int sqm_tcp_shaped(volatile const struct npu_sqm_cfg *cfg,
+		int automatic, uint32_t ib1, uint32_t cls, uint32_t pse, uint32_t chan)
 {
-	if (!seq || cls != NPU_SQM_CLASS_BULK || ((ib1 >> 25) & 63U) != 16U ||
+	if (!automatic || cls != NPU_SQM_CLASS_BULK || ((ib1 >> 25) & 63U) != 16U ||
 	    !cfg->enabled || cfg->wan_pse_port != 1U || cfg->wan_bank != 0U)
 		return 0;
 	if (pse == 1U)
@@ -107,7 +107,7 @@ static inline uint32_t ifc_tcp_retained(volatile const struct npu_sqm_cfg *cfg,
 		uint32_t ib1, uint32_t pse, uint32_t chan, uint32_t qid, uint32_t meter,
 		uint32_t lan_tx_kbps, uint32_t recent)
 {
-	if (meter != NPU_SQM_METER_NONE || !ifc_tcp_shaped(cfg, 1U, ib1, qid, pse, chan))
+	if (meter != NPU_SQM_METER_NONE || !sqm_tcp_shaped(cfg, 1, ib1, qid, pse, chan))
 		return 0;
 	if (pse == 9U && lan_tx_kbps >= cfg->dl_kbps - cfg->dl_kbps / 4U)
 		return 2U;
