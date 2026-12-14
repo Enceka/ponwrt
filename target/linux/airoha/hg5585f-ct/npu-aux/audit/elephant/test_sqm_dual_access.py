@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Compare default-service wired and Wi-Fi probes during one CT TCP upload."""
 import argparse
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 import json
+import select
+import socket
 import time
 
 from test_ifc_live import check, remote
-from test_ifc_policy import WAN
+from test_ifc_policy import IP_BOUND_IF, NAT, WAN
+from test_ifc_tcp import tcp_state
 from test_ifc_udp_policy import classify, policy_events
 from test_sqm_datagrams import inspect, probes, snapshot, wait_for_idle_game_table
 from test_sqm_load import CLIENTS, client_address, iperf, latency, profile, result, streams
@@ -31,7 +35,84 @@ def summarize(start, probe):
     return stats
 
 
-def run(nic, port, tcp_window=None):
+@contextmanager
+def socket_upload(nic, lan, load, side, kib):
+    with ExitStack() as stack:
+        def channel(interface, address, port):
+            sock = stack.enter_context(socket.socket())
+            sock.settimeout(3)
+            sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(interface))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((address, port))
+            return sock
+
+        listener = channel('en4', WAN, load)
+        listener.listen(4)
+        pairs, local, public = [], [], []
+        for _ in range(4):
+            sender = channel(nic, lan, 0)
+            sender.connect((WAN, load))
+            receiver, peer = listener.accept()
+            stack.enter_context(receiver)
+            check(peer[0] == NAT, 'unexpected WAN peer')
+            receiver.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex('en4'))
+            receiver.settimeout(4)
+            sender.setblocking(False)
+            if side == 'send':
+                sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, kib * 1024)
+            if side == 'receive':
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, kib * 1024)
+            local.append(dict(local_host=lan, local_port=sender.getsockname()[1], remote_host=WAN))
+            public.append(dict(remote_host=peer[0], remote_port=peer[1], local_host=WAN, local_port=load))
+            pairs.append((sender, receiver))
+
+        def drain(receiver):
+            received = measured = 0
+            while True:
+                data = receiver.recv(131072)
+                if not data:
+                    return received, measured
+                received += len(data)
+                if time.monotonic() < end:
+                    measured = received
+
+        def upload(sender):
+            data = bytes(131072)
+            submitted = 0
+            while time.monotonic() < end:
+                if select.select([], [sender], [], .05)[1]:
+                    try:
+                        submitted += sender.send(data)
+                    except BlockingIOError:
+                        continue
+            sender.shutdown(socket.SHUT_WR)
+            return submitted
+
+        with ThreadPoolExecutor(8) as pool:
+            start = time.monotonic()
+            end = start + 7
+            jobs = [(pool.submit(drain, receiver), pool.submit(upload, sender)) for sender, receiver in pairs]
+            buffers = []
+
+            def running():
+                states = [tcp_state(*pair) for pair in pairs]
+                buffers.append([{key: state[key] for key in ('sndbuf', 'rcvbuf', 'pending', 'send_window')}
+                                for state in states])
+                return all(not job.done() for group in jobs for job in group)
+
+            report = dict(start=dict(connected=local))
+            yield start, running, report, dict(start=dict(connected=public))
+            total = 0
+            for consumer, producer in jobs:
+                submitted = producer.result(timeout=5)
+                delivered, measured = consumer.result(timeout=5)
+                check(delivered == submitted and measured > 0, 'incomplete TCP drain')
+                total += measured
+            report['end'] = dict(sum_received=dict(bits_per_second=total * 8 / 7))
+            print(json.dumps(dict(side=side, kib=kib, buffers=buffers)), flush=True)
+
+
+def run(nic, port, tcp_window=None, buffer_side=None, kib=None):
     addresses = {name: client_address(name) for name in CLIENTS}
     before = profile()
     dest, load = port + 1000, port - 42000
@@ -64,25 +145,34 @@ def run(nic, port, tcp_window=None):
                    and event['dst_ip'] == WAN and event['dst_port'] == dest + 1}
         check(matches == {(2124, 1)}, ('Wi-Fi game classification', matches))
         bulk = []
-        window = ['-w', tcp_window] if tcp_window else []
-        with iperf('-s', '-1', '-B', WAN + '%en4', '-p', str(load)) as server:
-            time.sleep(.3)
-            with iperf('-c', WAN, '-B', addresses[nic] + '%' + nic, '-t', '7', '-P', '4',
-                       '--connect-timeout', '2500', '-p', str(load), *window) as client:
-                start = time.monotonic()
-                for offset in (1, 4, 6):
-                    time.sleep(max(0, start + offset - time.monotonic()))
-                    state = snapshot(dest, load, other=dest + 1)
-                    check(games(state) == pairs, 'game bindings changed')
-                    check(client.poll() is None, 'load ended early')
-                    if offset >= 4:
-                        bulk.append(state[2])
-                report = result(client)
-            back = result(server)
+        def sample(start, running):
+            for offset in (1, 4, 6):
+                time.sleep(max(0, start + offset - time.monotonic()))
+                state = snapshot(dest, load, other=dest + 1)
+                check(games(state) == pairs, 'game bindings changed')
+                check(running(), 'load ended early')
+                if offset >= 4:
+                    bulk.append(state[2])
+
+        if buffer_side:
+            with socket_upload(nic, addresses[nic], load, buffer_side, kib) as session:
+                start, running, report, back = session
+                sample(start, running)
+        else:
+            window = ['-w', tcp_window] if tcp_window else []
+            with iperf('-s', '-1', '-B', WAN + '%en4', '-p', str(load)) as server:
+                time.sleep(.3)
+                with iperf('-c', WAN, '-B', addresses[nic] + '%' + nic, '-t', '7', '-P', '4',
+                           '--connect-timeout', '2500', '-p', str(load), *window) as client:
+                    start = time.monotonic()
+                    sample(start, lambda: client.poll() is None)
+                    report = result(client)
+                back = result(server)
         time.sleep(1)
     stats = {name: summarize(start, probe) for name, probe in active.items()}
     mbps = report['end']['sum_received']['bits_per_second'] / 1e6
-    print(json.dumps(dict(upload=nic, tcp_window=tcp_window or 'default', mbps=round(mbps, 3),
+    print(json.dumps(dict(upload=nic, tcp_window=tcp_window or 'default', buffer_side=buffer_side,
+                          kib=kib, mbps=round(mbps, 3),
                           probes=stats)), flush=True)
     first, second = [streams(lines, report, back, addresses[nic], load, nic == 'en0', 4) for lines in bulk]
     check(first == second, 'bulk identity changed')
@@ -97,7 +187,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('nic', choices=CLIENTS)
     parser.add_argument('port', type=int, choices=range(47600, 47679), metavar='47600..47678')
-    parser.add_argument('--tcp-window', choices=('8K', '10K', '11K', '12K', '13K', '14K', '16K', '32K'),
-                        help='cap each TCP stream window for controlled queue-delay measurements')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--tcp-window', choices=('8K', '10K', '11K', '12K', '13K', '14K', '16K', '32K'),
+                      help='set iperf3 socket buffers at both ends')
+    mode.add_argument('--buffer-side', choices=('default', 'send', 'receive'),
+                      help='use native sockets and vary just one end of each TCP stream')
+    parser.add_argument('--kib', type=int, choices=range(8, 129), metavar='8..128')
     args = parser.parse_args()
-    run(args.nic, args.port, args.tcp_window)
+    if (args.buffer_side in ('send', 'receive')) != bool(args.kib):
+        parser.error('use --kib only with --buffer-side send or receive')
+    run(args.nic, args.port, args.tcp_window, args.buffer_side, args.kib)

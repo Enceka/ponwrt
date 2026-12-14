@@ -160,7 +160,8 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
                                 continue
                             check(peer == address and i in seen, 'unexpected UDP reply')
                             kind = 'udp'
-                        check(i in sent[kind] and i not in replies[kind], 'unknown or duplicate reply')
+                        check(i in sent[kind], ('unknown reply', nic, kind, port, i))
+                        check(i not in replies[kind], ('duplicate reply', nic, kind, port, i))
                         replies[kind][i] = end
                         if delays is not None:
                             delays[kind][i] = receive_delay(control, received)
