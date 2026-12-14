@@ -31,7 +31,7 @@ def summarize(start, probe):
     return stats
 
 
-def run(nic, port):
+def run(nic, port, tcp_window=None):
     addresses = {name: client_address(name) for name in CLIENTS}
     before = profile()
     dest, load = port + 1000, port - 42000
@@ -64,10 +64,11 @@ def run(nic, port):
                    and event['dst_ip'] == WAN and event['dst_port'] == dest + 1}
         check(matches == {(2124, 1)}, ('Wi-Fi game classification', matches))
         bulk = []
+        window = ['-w', tcp_window] if tcp_window else []
         with iperf('-s', '-1', '-B', WAN + '%en4', '-p', str(load)) as server:
             time.sleep(.3)
             with iperf('-c', WAN, '-B', addresses[nic] + '%' + nic, '-t', '7', '-P', '4',
-                       '--connect-timeout', '2500', '-p', str(load)) as client:
+                       '--connect-timeout', '2500', '-p', str(load), *window) as client:
                 start = time.monotonic()
                 for offset in (1, 4, 6):
                     time.sleep(max(0, start + offset - time.monotonic()))
@@ -81,7 +82,8 @@ def run(nic, port):
         time.sleep(1)
     stats = {name: summarize(start, probe) for name, probe in active.items()}
     mbps = report['end']['sum_received']['bits_per_second'] / 1e6
-    print(json.dumps(dict(upload=nic, mbps=round(mbps, 3), probes=stats)), flush=True)
+    print(json.dumps(dict(upload=nic, tcp_window=tcp_window or 'default', mbps=round(mbps, 3),
+                          probes=stats)), flush=True)
     first, second = [streams(lines, report, back, addresses[nic], load, nic == 'en0', 4) for lines in bulk]
     check(first == second, 'bulk identity changed')
     check(all(139 <= sample['sent'] <= 141 for pair in stats.values() for sample in pair.values()),
@@ -95,5 +97,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('nic', choices=CLIENTS)
     parser.add_argument('port', type=int, choices=range(47600, 47679), metavar='47600..47678')
+    parser.add_argument('--tcp-window', choices=('8K', '16K', '32K'),
+                        help='cap each TCP stream window for controlled queue-delay measurements')
     args = parser.parse_args()
-    run(args.nic, args.port)
+    run(args.nic, args.port, args.tcp_window)
