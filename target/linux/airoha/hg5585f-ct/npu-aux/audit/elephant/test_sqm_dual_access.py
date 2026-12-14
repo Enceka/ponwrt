@@ -97,7 +97,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('nic', choices=CLIENTS)
     parser.add_argument('port', type=int, choices=range(47600, 47679), metavar='47600..47678')
-    parser.add_argument('--tcp-window', choices=('8K', '16K', '32K'),
+    parser.add_argument('--tcp-window', choices=('8K', '10K', '11K', '12K', '13K', '14K', '16K', '32K'),
                         help='cap each TCP stream window for controlled queue-delay measurements')
     args = parser.parse_args()
     run(args.nic, args.port, args.tcp_window)
