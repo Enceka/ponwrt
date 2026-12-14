@@ -170,6 +170,12 @@ CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三
 
 `send_errors` 单列本机发送缓冲耗尽的序号。`missing_at_ap`、`missing_response`、`missing_at_client` 依次统计成功发送后缺少 AP 入站记录、AP 出站记录、客户端回包的序号数。`duplicates` 列出重复序号在 AP 上的请求和应答，每条为微秒时间戳和 IPv4 ID。出现重复、缺失或发送失败时测试以非零状态退出。
 
+### CT 隔离 PPPoE 重拨
+
+在 CT 上准备 `ip-full`、`tcpdump`、`pppd` 和 `pppoe.so`，将带内核模式支持的 `rp-pppoe` 4.0 `pppoe-server` 放入临时目录。运行 `sh test_pppoe_qinq.sh /tmp/目录/pppoe-server`。脚本在三个独立网络命名空间中创建客户端、路由器和接入服务器，使用 veth、外层 802.1ad 932 和内层 802.1Q 132。管理口和生产 WAN 保持原配置。
+
+每轮核对 PADI、PADO、PADR、PADS、PADT 顺序和会话号，在 MTU 1492 下双向发送 IPv4 和 IPv6 各 10 个满长探针。退出后清理测试进程和命名空间。物理 WAN 口及 PPE 硬件绑定需另测。
+
 ### UDP 游戏活跃时间
 
 从 3-r14 起，Core 4 每隔至少 100 ms 检查一轮匹配游戏策略的 IPv4 HNAPT UDP 绑定。按 FE 秒钟与 IB1 的 15 位时间戳取模，差值为 0 时刷新保持时间，差值为 1 时仅计活跃，之后退出活跃计数。静默期间保留原队列和桶，恢复发包后相同绑定可以再次触发保护。默认保持 3000 ms，观察停发到 idle 时需计入秒钟量化与状态轮询间隔。
