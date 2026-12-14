@@ -160,6 +160,10 @@ CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三
 
 默认保留客户端套接字的系统服务类型。`--probe-service best-effort`、`--probe-service responsive`、`--probe-service voice` 用于对照 macOS 客户端发送优先级，仅设置并读回 UDP 和 ICMP 两个探针的 `SO_NET_SERVICE_TYPE`。负载流、WAN 回显端、AP 设置及验收门槛保持不变。单独记录带 `probe_service` 的结果，默认场景仍需独立通过。
 
+用 `python3 -B test_sqm_dual_access.py en0 47620` 在 Wi-Fi 上运行四条 TCP 上传，待恢复 idle 后用 `python3 -B test_sqm_dual_access.py en6 47622` 换有线上传。每轮同时从两个接口发出 20 Hz UDP 游戏和 ICMP 探针。使用连续两个空闲端口，起始值为 47600–47678。临时启用全端口 DPI，仅读取探针的系统服务类型并要求为 0。两对游戏流均须命中 2124，核对负载期间的绑定、代际和队列。时长降级的普通 IPv4 TCP 在已整形的 GDM1/GDM4 出口使用 Q1 和空计量器 127，WED 回程仍为 Q0 和计量器 64。
+
+按发送时间统计全程 7 秒、启动 3 秒和后续 4 秒的延迟与丢包。`request_ms` 和 `echo_ms` 以模拟 WAN 的用户态收包时刻划分，包含主机调度。`recovered` 表示配置代际保持且已回到 idle。此诊断保留超标结果，原单接口测试继续执行 10 ms 验收门槛。
+
 ### UDP 游戏活跃时间
 
 从 3-r14 起，Core 4 每隔至少 100 ms 检查一轮匹配游戏策略的 IPv4 HNAPT UDP 绑定。按 FE 秒钟与 IB1 的 15 位时间戳取模，差值为 0 时刷新保持时间，差值为 1 时仅计活跃，之后退出活跃计数。静默期间保留原队列和桶，恢复发包后相同绑定可以再次触发保护。默认保持 3000 ms，观察停发到 idle 时需计入秒钟量化与状态轮询间隔。

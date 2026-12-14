@@ -82,6 +82,11 @@ def order_latency(kind, ids, sent, replies, start):
 def probe_service(client, icmp, service):
     if service is None:
         return
+    if service == 'default':
+        for channel in (client, icmp):
+            check(channel.getsockopt(socket.SOL_SOCKET, SO_NET_SERVICE_TYPE) == 0,
+                  'unexpected default service type')
+        return
     value = PROBE_SERVICES[service]
     for channel in (client, icmp):
         channel.setsockopt(socket.SOL_SOCKET, SO_NET_SERVICE_TYPE, value)
@@ -196,17 +201,18 @@ def wait_for_idle_game_table(generation):
         time.sleep(1)
 
 
-def snapshot(dest, load=None):
-    ports = str(dest) if load is None else f'({dest}|{load})'
+def snapshot(dest, load=None, *, other=None):
+    targets = [str(port) for port in (dest, other, load) if port is not None]
+    ports = '(' + '|'.join(targets) + ')' if len(targets) > 1 else targets[0]
     raw = remote('airoha-npu-audit sqm-status --json && '
                  f"{{ grep -E '10[.]10[.]20[.]2:{ports}([^0-9]|$)' entries || test $? = 1; }}")
     msg, *lines = raw.splitlines()
-    game = [line for line in lines if f'{WAN}:{dest}' in line]
+    game = [line for line in lines if any(f'{WAN}:{port}' in line for port in (dest, other) if port)]
     bulk = [line for line in lines if ' BND ' in line and f'{WAN}:{load}' in line] if load else []
     return json.loads(msg)['sqm'], game, bulk
 
 
-def inspect(lan, port, dest, peer, gen, cold, state):
+def inspect(lan, port, dest, peer, gen, cold, state, *, game_flows=2):
     s, lines, _ = state
     check(s['active_gen'] == s['config_gen'] == gen and s['active'] and not s['meter_pending'] and
           not s['meter_prog_fail'] and not s['foe_rewrite_fail'], 'profile changed')
@@ -216,7 +222,7 @@ def inspect(lan, port, dest, peer, gen, cold, state):
     if cold:
         check(not rows, 'unexpected hardware binding')
         return unbound_game(lines, lan, port, dest, peer, s)
-    if s['mode_name'] != 'game' or s['game_flows'] != 2 or len(rows) != 2:
+    if s['mode_name'] != 'game' or s['game_flows'] != game_flows or len(rows) != 2:
         return None
     for side in ('up', 'down'):
         row = rows[side]

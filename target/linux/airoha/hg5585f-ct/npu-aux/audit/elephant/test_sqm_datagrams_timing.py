@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from test_sqm_datagrams import WAN, order_latency, probe_service, probe_timeline, send_pair, snapshot
+from test_sqm_dual_access import summarize
 from sqm_path_probe import packet_tos
 
 
@@ -28,6 +29,38 @@ class ProbeTosTests(unittest.TestCase):
 
 
 class ProbeTimelineTests(unittest.TestCase):
+    def test_dual_access_snapshot(self):
+        games = [f'00101 BND orig={WAN}:48620->one', f'00102 BND orig=two->{WAN}:48621']
+        bulk = [f'00103 BND orig={WAN}:5620->three']
+        with patch('test_sqm_datagrams.remote', return_value='\n'.join(['{"sqm":{}}', *games, *bulk])) as read:
+            self.assertEqual(snapshot(48620, 5620, other=48621), ({}, games, bulk))
+            read.assert_called_once()
+            self.assertIn(':(48620|48621|5620)([^0-9]|$)', read.call_args.args[0])
+
+    def test_dual_access_loss_and_late_reply(self):
+        sent = {'udp': {1: 9.99, 2: 10, 3: 13, 4: 15, 5: 16.99, 6: 17}, 'icmp': {1: 11}}
+        replies = {'udp': {1: 10, 2: 10.005, 5: 17.09}, 'icmp': {}}
+        seen = {1: 9.995, 2: 10.003, 3: 13.005, 5: 17.05}
+        result = summarize(10, (sent, replies, seen, []))
+        stats = result['udp']
+        self.assertEqual((stats['sent'], stats['lost'], stats['uplink_lost']), (4, 2, 1))
+        self.assertEqual((stats['startup_ms']['p95'], stats['steady_ms']['p95']), (5, 100))
+        self.assertEqual((stats['request_ms']['p95'], stats['echo_ms']['p95']), (60, 40))
+        self.assertEqual(result['icmp']['lost'], 1)
+        self.assertEqual(result['icmp']['ms'], {'count': 0})
+
+    def test_default_service_is_read_only(self):
+        channels = [Mock(), Mock()]
+        for channel in channels:
+            channel.getsockopt.return_value = 0
+        probe_service(*channels, 'default')
+        for channel in channels:
+            channel.setsockopt.assert_not_called()
+            channel.getsockopt.assert_called_once_with(socket.SOL_SOCKET, 0x1116)
+        channels[1].getsockopt.return_value = 5
+        with self.assertRaisesRegex(RuntimeError, 'default service'):
+            probe_service(*channels, 'default')
+
     def test_single_dump_for_probe_and_bulk(self):
         probe = [f'000e1 UNB orig={WAN}:48661->other', f'000e2 BND orig=other->{WAN}:48661']
         bulk = [f'000e3 BND orig={WAN}:5661->other', f'000e4 BND orig=other->{WAN}:5661']

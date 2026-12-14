@@ -94,7 +94,7 @@ def streams(lines, report, server, lan, port, wifi, count):
         rows = bindings(lines, src, translated, port, lan)
         for side in ('up', 'down'):
             row = rows[side]
-            expected = (1, 1, 66) if side == 'up' else (3, 0, 64) if wifi else (9, 1, 64)
+            expected = (1, 1, 127) if side == 'up' else (3, 0, 64) if wifi else (9, 1, 127)
             check((row['pse'], row['qid'], row['meter']) == expected, (side, row))
         pairs[src] = rows
     return pairs
