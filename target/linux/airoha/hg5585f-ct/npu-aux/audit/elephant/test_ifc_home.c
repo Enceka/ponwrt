@@ -81,6 +81,7 @@ static u32 policy, writes, cfg_writes, verifies, revoked, timeout_slot;
 static bool locked, cfg_fault, stale, entering, miss_once;
 static u32 wrong_reg;
 static u32 up_reads;
+static u32 miss_slot, skip_reads, miss_reads;
 
 #define spin_lock_bh(lock) do { assert(!locked); locked = true; } while (0)
 #define spin_unlock_bh(lock) do { assert(locked); locked = false; } while (0)
@@ -125,6 +126,13 @@ static void airoha_fe_wr(struct airoha_eth *eth, u32 reg, u32 value)
 static struct airoha_foe_entry *airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 slot)
 {
 	assert(locked && slot < LIMIT);
+	if (slot == miss_slot && miss_reads) {
+		if (!skip_reads) {
+			miss_reads--;
+			return NULL;
+		}
+		skip_reads--;
+	}
 	if (slot == HOME && miss_once) {
 		miss_once = false;
 		return NULL;
@@ -274,6 +282,7 @@ static void reset(void)
 {
 	scenario = SINGLE;
 	up_reads = writes = cfg_writes = verifies = revoked = timeout_slot = 0;
+	miss_slot = skip_reads = miss_reads = 0;
 	cfg_fault = stale = entering = miss_once = false;
 	wrong_reg = 0;
 	policy = 9;
@@ -441,6 +450,58 @@ static void resume_test(void)
 	}
 }
 
+static void entry_reads(void)
+{
+	for (unsigned int test = 0; test < 16; test++) {
+		bool persistent = test & 1;
+		bool first = test & 2;
+
+		reset();
+		committed(0);
+		entering = true;
+		writes = cfg_writes = verifies = revoked = 0;
+		groups->pair[0].slot = HOME;
+		groups->pair[0].generation = candidate.slot_gen;
+		groups->bounded = true;
+		groups->migrated = groups->drained = false;
+		if (first)
+			groups->resume_gen = 0;
+		miss_slot = test & 4 ? HOME : UP;
+		skip_reads = !!(test & 8);
+		miss_reads = persistent ? 3 : 1;
+		assert(!ifc_switch_hash(groups, true));
+		assert(!locked && cfg_writes == 1 && hw.cfg == (CFG | 1));
+		assert(groups->slot_retry == 1 && miss_reads == persistent);
+		assert(groups->slot_miss == persistent && groups->enter_skip == persistent);
+		assert(groups->stage_skip == (persistent && (test & 8)));
+		assert(!groups->slot_busy);
+		assert(groups->first_ok == (!persistent && first));
+		assert(groups->resume_ok == (!persistent && !first));
+		assert(writes == (persistent ? 0 : 2));
+		assert(candidate.hash == (persistent ? HOME : UP));
+	}
+}
+
+static void return_reads(void)
+{
+	for (unsigned int test = 0; test < 8; test++) {
+		bool persistent = test & 1;
+		bool staging = test & 2;
+
+		reset();
+		miss_slot = test & 4 ? HOME : UP;
+		skip_reads = staging;
+		miss_reads = persistent ? 5 : 1;
+		restore(0);
+		assert(groups->slot_retry == (persistent && !staging ? 2 : 1));
+		assert(groups->slot_miss == (persistent ? groups->slot_retry : 0));
+		assert(groups->home_skip == persistent && !groups->home_retry);
+		assert(groups->stage_skip == (persistent && staging));
+		assert(writes == (persistent ? 0 : 2));
+		assert(candidate.hash == (persistent ? UP : HOME));
+	}
+}
+
 static void first_test(void)
 {
 	for (int scenario = 0; scenario < 13; scenario++) {
@@ -471,6 +532,8 @@ static void first_test(void)
 		assert(ifc_switch_hash(groups, true) == (timeout_slot ? -ETIMEDOUT : cfg_fault ? -EIO : 0));
 		assert(!locked && hw.cfg == (CFG | !(timeout_slot || cfg_fault)));
 		assert(groups->first_ok == (scenario == 0));
+		assert(groups->slot_busy == (scenario == 4 || scenario == 5));
+		assert(!groups->slot_retry);
 		assert(!groups->resume_ok);
 		assert(writes == (scenario == 11 ? 3 : scenario == 0 || scenario >= 10 ? 2 : 0));
 		assert(candidate.hash == (scenario == 0 ? UP : HOME));
@@ -622,6 +685,8 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	assert(argc == 1);
+	entry_reads();
+	return_reads();
 	first_test();
 	downlink_return();
 	resume_test();
@@ -631,7 +696,7 @@ int main(int argc, char **argv)
 	reset();
 	miss_once = true;
 	committed(0);
-	assert(groups->home_retry == 1 && !groups->home_skip);
+	assert(groups->slot_retry == 1 && !groups->home_skip);
 	reset();
 	stale = true;
 	restore(0);
