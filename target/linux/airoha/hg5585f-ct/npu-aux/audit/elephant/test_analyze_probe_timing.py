@@ -4,6 +4,7 @@ import unittest
 
 from analyze_probe_timing import align, bound_delays, summary
 from capture_probe_timing import WAN, events
+from test_wifi_rx_duplicate import AP, count_edges
 
 
 def event(edge, stamp, proto='udp', seq=135):
@@ -42,6 +43,31 @@ class ProbeCaptureTest(unittest.TestCase):
         for capture in (self.header[:10], self.header + frame[:15], self.header + frame[:-1]):
             with self.assertRaises(ValueError):
                 list(events(capture, self.lan, 47666))
+
+    def test_same_request_and_two_distinct_ap_replies(self):
+        frames = []
+        for request, ip_id in ((True, 17), (False, 25), (True, 17), (False, 26)):
+            frame = bytearray(self.record(socket.IPPROTO_ICMP, request))
+            struct.pack_into('!H', frame, 16 + 18, ip_id)
+            frames.append(frame.replace(socket.inet_aton(WAN), socket.inet_aton(AP)))
+        capture = self.header + b''.join(frames)
+        rows = events(capture, self.lan, 47666, peer=AP, include_id=True)
+        stats = count_edges({135, 136}, {137}, {135: 2}, rows)
+        self.assertEqual(stats['duplicates'][135]['requests'], [(5000023, 17)] * 2)
+        self.assertEqual(stats['duplicates'][135]['responses'], [(5000023, 25), (5000023, 26)])
+        self.assertEqual(stats['extra_replies'], 1)
+        self.assertEqual(stats['send_errors'], [137])
+        self.assertEqual(stats['missing_at_ap'], 1)
+        self.assertEqual(stats['missing_response'], 1)
+        self.assertEqual(stats['missing_at_client'], 1)
+
+    def test_direct_loss_after_ap_and_failed_send(self):
+        rows = [dict(event(edge, 42, 'icmp', seq), ip_id=seq) for seq in (135, 136) for edge in ('in', 'out')]
+        stats = count_edges({135}, {136}, {}, rows)
+        self.assertEqual(stats['failed_seen'], [136])
+        self.assertEqual(stats['missing_at_ap'], 0)
+        self.assertEqual(stats['missing_at_client'], 1)
+        self.assertEqual(stats['duplicates'], {})
 
 
 class ProbeTimingTest(unittest.TestCase):

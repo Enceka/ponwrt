@@ -19,10 +19,10 @@ def probe_filter(lan, port):
             'and icmp[8:4] = 0x63742d73 and icmp[12:4] = 0x716d2d65 and icmp[16:4] = 0x63686f2d))')
 
 
-def events(data, lan, port):
+def events(data, lan, port, *, peer=WAN, include_id=False):
     if len(data) < 24 or data[:4] != b'\xd4\xc3\xb2\xa1' or struct.unpack_from('<I', data, 20)[0] != 1:
         raise ValueError('expected a CT Ethernet capture with microsecond timestamps')
-    outgoing = socket.inet_aton(lan) + socket.inet_aton(WAN)
+    outgoing = socket.inet_aton(lan) + socket.inet_aton(peer)
     incoming = outgoing[4:] + outgoing[:4]
     offset = 24
     while offset < len(data):
@@ -51,8 +51,11 @@ def events(data, lan, port):
         else:
             continue
         if token == port:
-            yield dict(port=port, proto=proto, seq=seq, edge='in' if request else 'out',
-                       ts_us=seconds * 1000000 + micros)
+            event = dict(port=port, proto=proto, seq=seq, edge='in' if request else 'out',
+                         ts_us=seconds * 1000000 + micros)
+            if include_id:
+                event['ip_id'] = int.from_bytes(frame[18:20], 'big')
+            yield event
 
 
 def main():
