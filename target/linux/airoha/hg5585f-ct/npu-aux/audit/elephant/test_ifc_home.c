@@ -34,7 +34,7 @@ struct airoha_foe_ipv4_tuple { u32 src_ip, dest_ip, ports; };
 #define airoha_is_7581(eth) true
 #define CFG 0x00ffbb1eU
 #define LIVE_DATA ((127U << 16) | (3U << 8) | 5U)
-enum { AIROHA_FOE_STATE_INVALID, AIROHA_FOE_STATE_BIND = 2 };
+enum { AIROHA_FOE_STATE_INVALID, AIROHA_FOE_STATE_UNBIND, AIROHA_FOE_STATE_BIND };
 enum { AIROHA_PPE_SLOT_OWNER_NONE, AIROHA_PPE_SLOT_OWNER_NF };
 enum { PPE_PKT_TYPE_IPV4_HNAPT, FLOW_TYPE_L4 };
 enum { HOME = 4, UP = HOME ^ 0x334, DOWN = 3, HOME2 = 8, UP2 = HOME2 ^ 0x330,
@@ -81,6 +81,8 @@ static u32 policy, writes, cfg_writes, verifies, revoked, timeout_slot;
 static bool locked, cfg_fault, stale, entering, miss_once;
 static u32 wrong_reg;
 static u32 up_reads;
+static u32 return_slot, spare_reads;
+static bool reuse_spare;
 static u32 miss_slot, skip_reads, miss_reads;
 
 #define spin_lock_bh(lock) do { assert(!locked); locked = true; } while (0)
@@ -93,10 +95,10 @@ static u32 miss_slot, skip_reads, miss_reads;
 #define airoha_ppe_l4_data(entry) (&(entry)->ipv4.data)
 #define airoha_intra_evict(ppe, slot) assert(scenario && !entering ? \
 	(slot) == HOME || (slot) == HOME2 || (slot) == UP : scenario ? (slot) == UP || (slot) == UP2 || \
-	((slot) == HOME && scenario == RETIRE_FAIL) : (slot) == (entering ? UP : HOME))
+	((slot) == HOME && scenario == RETIRE_FAIL) : (slot) == (entering ? UP : return_slot))
 #define ifc_revoke_slot(ppe, slot) do { assert((slot) == (scenario && !entering ? \
 	(revoked ? HOME : UP) : scenario && revoked ? \
-	(scenario == RETIRE_FAIL ? UP : HOME2) : entering ? HOME : UP)); revoked++; } while (0)
+	(scenario == RETIRE_FAIL ? UP : HOME2) : entering ? return_slot : UP)); revoked++; } while (0)
 #define ifc_box(head) (&policy)
 #define ifc_policy_gen(box) (*(box))
 
@@ -126,6 +128,8 @@ static void airoha_fe_wr(struct airoha_eth *eth, u32 reg, u32 value)
 static struct airoha_foe_entry *airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 slot)
 {
 	assert(locked && slot < LIMIT);
+	if (reuse_spare && slot == HOME + 1 && ++spare_reads == 2)
+		ppe->entries[slot].ib1 = AIROHA_FOE_STATE_BIND << 28;
 	if (slot == miss_slot && miss_reads) {
 		if (!skip_reads) {
 			miss_reads--;
@@ -235,24 +239,24 @@ static int airoha_ppe_foe_write_entry(struct airoha_ppe *ppe, struct airoha_foe_
 			assert(entry->ipv4.data == LIVE_DATA);
 			entry->ib1 |= 17;
 		} else {
-			assert(slot == HOME && !sampled && cfg_writes && hw.cfg == (CFG | 1));
+			assert(slot == return_slot && !sampled && cfg_writes && hw.cfg == (CFG | 1));
 			assert(!(entry->ib1 & AIROHA_FOE_IB1_BIND_STATE));
 		}
 		writes++;
 		ppe->entries[slot] = *entry;
 		return slot == timeout_slot ? -ETIMEDOUT : 0;
 	}
-	if (slot == HOME && !writes) {
+	if (slot == return_slot && !writes) {
 		assert(!cfg_writes && hw.cfg == (CFG | 1) && sampled && !revoked);
 		assert(device.slots[UP].owner == AIROHA_PPE_SLOT_OWNER_NF);
 		assert(entry->ipv4.data == device.entries[UP].ipv4.data);
 		entry->ib1 |= 17;
 	} else if (slot == UP) {
 		assert(writes == 1 && cfg_writes == 1 && hw.cfg == CFG && !sampled);
-		assert(device.slots[HOME].owner == AIROHA_PPE_SLOT_OWNER_NF);
+		assert(device.slots[return_slot].owner == AIROHA_PPE_SLOT_OWNER_NF);
 		assert(!(entry->ib1 & AIROHA_FOE_IB1_BIND_STATE));
 	} else {
-		assert(slot == HOME && sampled && hw.cfg == (CFG | 1));
+		assert(slot == return_slot && sampled && hw.cfg == (CFG | 1));
 		assert(!(entry->ib1 & AIROHA_FOE_IB1_BIND_STATE));
 		ppe->entries[slot] = *entry;
 		writes++;
@@ -271,7 +275,7 @@ static void airoha_ppe_verify_migration(struct airoha_ppe *ppe, struct airoha_fl
 		assert(flow->hash == (verifies ? UP2 : UP));
 		assert(writes == (scenario == TARGET_BUSY ? 2 : 4));
 	} else {
-		assert(flow == &candidate && flow->hash == (entering ? UP : HOME) && writes == 2);
+		assert(flow == &candidate && flow->hash == (entering ? UP : return_slot) && writes == 2);
 	}
 	verifies++;
 }
@@ -281,6 +285,9 @@ static void airoha_ppe_verify_migration(struct airoha_ppe *ppe, struct airoha_fl
 static void reset(void)
 {
 	scenario = SINGLE;
+	return_slot = HOME;
+	spare_reads = 0;
+	reuse_spare = false;
 	up_reads = writes = cfg_writes = verifies = revoked = timeout_slot = 0;
 	miss_slot = skip_reads = miss_reads = 0;
 	cfg_fault = stale = entering = miss_once = false;
@@ -502,6 +509,57 @@ static void return_reads(void)
 	}
 }
 
+static void spare_home_test(void)
+{
+	for (int test = 0; test < 12; test++) {
+		reset();
+		return_slot = HOME + 1;
+		groups->bounded = true;
+		device.entries[HOME].ib1 = AIROHA_FOE_STATE_UNBIND << 28;
+		device.entries[HOME].ipv4.orig_tuple.ports++;
+		switch (test) {
+		case 1: device.entries[HOME].ipv4.orig_tuple = groups->pair[0].orig; break;
+		case 2: device.entries[HOME].ib1 = AIROHA_FOE_STATE_BIND << 28; break;
+		case 3: device.slots[HOME].generation++; break;
+		case 4: device.slots[HOME].owner = AIROHA_PPE_SLOT_OWNER_NF; break;
+		case 5: device.slots[return_slot].owner = AIROHA_PPE_SLOT_OWNER_NF; break;
+		case 6: device.entries[return_slot].ib1 = AIROHA_FOE_STATE_UNBIND << 28; break;
+		case 7: wrong_reg = REG_PPE_HASH_SEED(0); break;
+		case 8: groups->index = 1; break;
+		case 9: reuse_spare = true; break;
+		case 10: timeout_slot = return_slot; break;
+		case 11: timeout_slot = UP; break;
+		}
+		struct airoha_foe_entry occupied = device.entries[HOME];
+		struct airoha_ppe_slot owner = device.slots[HOME];
+
+		restore(timeout_slot ? -ETIMEDOUT : 0);
+		assert(groups->home_spare == (test == 0));
+		assert(groups->stage_skip == reuse_spare);
+		if (!test) {
+			assert(candidate.hash == return_slot && groups->resume_slot == return_slot);
+			assert(groups->resume_gen == candidate.slot_gen);
+			groups->pair[0].slot = return_slot;
+			groups->pair[0].generation = candidate.slot_gen;
+			groups->migrated = groups->drained = false;
+			entering = true;
+			writes = cfg_writes = verifies = revoked = 0;
+			assert(!ifc_switch_hash(groups, true));
+			assert(candidate.hash == UP && groups->resume_ok == 1);
+		} else {
+			assert(candidate.hash == UP && !verifies);
+			if (timeout_slot) {
+				assert(device.slots[return_slot].owner == AIROHA_PPE_SLOT_OWNER_NONE);
+				assert(!(device.entries[return_slot].ib1 & AIROHA_FOE_IB1_BIND_STATE));
+			} else {
+				assert(!writes);
+			}
+		}
+		assert(!memcmp(&occupied, &device.entries[HOME], sizeof(occupied)));
+		assert(!memcmp(&owner, &device.slots[HOME], sizeof(owner)));
+	}
+}
+
 static void first_test(void)
 {
 	for (int scenario = 0; scenario < 13; scenario++) {
@@ -687,6 +745,7 @@ int main(int argc, char **argv)
 	assert(argc == 1);
 	entry_reads();
 	return_reads();
+	spare_home_test();
 	first_test();
 	downlink_return();
 	resume_test();

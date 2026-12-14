@@ -23,6 +23,7 @@ def run(source):
             function('static bool ifc_current('),
             function('static bool ifc_first_target('),
             function('static struct airoha_foe_entry *ifc_read_slot('),
+            function('static bool ifc_spare_home('),
             function('static struct airoha_flow_table_entry *\nifc_home_flow('),
             function('static int ifc_move_binding('),
             function('static int ifc_stage_hash('),
