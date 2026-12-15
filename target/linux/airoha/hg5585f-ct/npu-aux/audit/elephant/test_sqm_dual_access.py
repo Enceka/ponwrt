@@ -112,17 +112,18 @@ def socket_upload(nic, lan, load, side, kib):
             print(json.dumps(dict(side=side, kib=kib, buffers=buffers)), flush=True)
 
 
-def run(nic, port, tcp_window=None, buffer_side=None, kib=None):
+def run(nic, port, tcp_window=None, buffer_side=None, kib=None, write_bytes=None):
     addresses = {name: client_address(name) for name in CLIENTS}
     before = profile()
     dest, load = port + 1000, port - 42000
     initial = snapshot(dest, load, other=dest + 1)
     check(not initial[1] and not initial[2], 'test ports in use')
     check(remote('cat ifc_auto preserve_ecn').split() == ['0', '0'], 'expected default CT configuration')
+    copies = {name: [] for name in CLIENTS}
     with classify(port, 2124, 1, server=dest) as confirm, ExitStack() as stack:
         base = json.loads(remote('airoha-npu-audit snapshot --json --limit 0'))
         active = {name: stack.enter_context(probes(name, addresses[name], port + index, dest + index,
-                                                  200, service='default'))
+                                                  200, service='default', copies=copies[name]))
                   for index, name in enumerate(CLIENTS)}
 
         def games(state):
@@ -159,11 +160,13 @@ def run(nic, port, tcp_window=None, buffer_side=None, kib=None):
                 start, running, report, back = session
                 sample(start, running)
         else:
-            window = ['-w', tcp_window] if tcp_window else []
+            options = ['-w', tcp_window] if tcp_window else []
+            if write_bytes:
+                options = ['-b', '22M', '-l', str(write_bytes)]
             with iperf('-s', '-1', '-B', WAN + '%en4', '-p', str(load)) as server:
                 time.sleep(.3)
                 with iperf('-c', WAN, '-B', addresses[nic] + '%' + nic, '-t', '7', '-P', '4',
-                           '--connect-timeout', '2500', '-p', str(load), *window) as client:
+                           '--connect-timeout', '2500', '-p', str(load), *options) as client:
                     start = time.monotonic()
                     sample(start, lambda: client.poll() is None)
                     report = result(client)
@@ -172,8 +175,8 @@ def run(nic, port, tcp_window=None, buffer_side=None, kib=None):
     stats = {name: summarize(start, probe) for name, probe in active.items()}
     mbps = report['end']['sum_received']['bits_per_second'] / 1e6
     print(json.dumps(dict(upload=nic, tcp_window=tcp_window or 'default', buffer_side=buffer_side,
-                          kib=kib, mbps=round(mbps, 3),
-                          probes=stats)), flush=True)
+                          kib=kib, write_bytes=write_bytes, mbps=round(mbps, 3),
+                          probes=stats, duplicates=copies)), flush=True)
     first, second = [streams(lines, report, back, addresses[nic], load, nic == 'en0', 4) for lines in bulk]
     check(first == second, 'bulk identity changed')
     check(all(139 <= sample['sent'] <= 141 for pair in stats.values() for sample in pair.values()),
@@ -181,6 +184,7 @@ def run(nic, port, tcp_window=None, buffer_side=None, kib=None):
     wait_for_idle_game_table(before[1])
     check(profile() == before, 'CT recovery')
     print(json.dumps(dict(upload=nic, bulk=first, recovered=True)), flush=True)
+    check(not any(copies.values()), ('duplicate probes', copies))
 
 
 if __name__ == '__main__':
@@ -192,8 +196,10 @@ if __name__ == '__main__':
                       help='set iperf3 socket buffers at both ends')
     mode.add_argument('--buffer-side', choices=('default', 'send', 'receive'),
                       help='use native sockets and vary just one end of each TCP stream')
+    mode.add_argument('--write-bytes', type=int, choices=(1448, 4096, 131072),
+                      help='compare TCP write sizes at a fixed target of 22 Mbps per stream')
     parser.add_argument('--kib', type=int, choices=range(8, 129), metavar='8..128')
     args = parser.parse_args()
     if (args.buffer_side in ('send', 'receive')) != bool(args.kib):
         parser.error('use --kib only with --buffer-side send or receive')
-    run(args.nic, args.port, args.tcp_window, args.buffer_side, args.kib)
+    run(args.nic, args.port, args.tcp_window, args.buffer_side, args.kib, args.write_bytes)

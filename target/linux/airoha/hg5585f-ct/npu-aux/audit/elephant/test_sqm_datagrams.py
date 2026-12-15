@@ -94,11 +94,20 @@ def probe_service(client, icmp, service):
               'probe service type not applied')
 
 
+def first_arrival(records, index, stamp, kind, copies):
+    if index in records:
+        copies.append(dict(kind=kind, seq=index, lag_ms=round((stamp - records[index]) * 1000, 3)))
+        return False
+    records[index] = stamp
+    return True
+
+
 @contextmanager
-def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, service=None):
+def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, service=None, copies=None):
     sent = {'udp': {}, 'icmp': {}}
     replies = {'udp': {}, 'icmp': {}}
     seen, peers, errors = {}, [], []
+    duplicates = [] if copies is None else copies
     stop = threading.Event()
     with endpoint(nic, lan, port) as client, endpoint('en4', WAN, dest) as server, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as icmp:
@@ -150,8 +159,8 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
                                 if not peers:
                                     peers.append(peer)
                                 check(peer[0] == NAT and peers[0] == peer, ('UDP NAT', peers[0], peer, i))
-                                check(i not in seen, ('duplicate UDP request', i, len(seen)))
-                                seen[i] = end
+                                if not first_arrival(seen, i, end, 'udp_request', duplicates):
+                                    continue
                                 if delays is not None:
                                     delays['echo_start'][i] = time.monotonic()
                                 server.sendto(data, peer)
@@ -161,8 +170,8 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
                             check(peer == address and i in seen, 'unexpected UDP reply')
                             kind = 'udp'
                         check(i in sent[kind], ('unknown reply', nic, kind, port, i))
-                        check(i not in replies[kind], ('duplicate reply', nic, kind, port, i))
-                        replies[kind][i] = end
+                        if not first_arrival(replies[kind], i, end, kind + '_reply', duplicates):
+                            continue
                         if delays is not None:
                             delays[kind][i] = receive_delay(control, received)
             except Exception as exc:
@@ -175,8 +184,10 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
         finally:
             stop.set()
             thread.join()
-            if errors:
-                raise errors[0]
+        if errors:
+            raise errors[0]
+        if copies is None:
+            check(not duplicates, ('duplicate probes', nic, port, duplicates))
 
 
 def unbound_game(lines, lan, port, dest, peer, sqm):

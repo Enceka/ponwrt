@@ -1,8 +1,11 @@
 import socket
+import threading
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock, call, patch
 
-from test_sqm_datagrams import WAN, order_latency, probe_service, probe_timeline, send_pair, snapshot
+from test_sqm_datagrams import (NAT, WAN, first_arrival, order_latency, probe_service, probe_timeline,
+                                probes, send_pair, snapshot)
 from test_sqm_dual_access import summarize
 from sqm_path_probe import packet_tos
 
@@ -29,6 +32,44 @@ class ProbeTosTests(unittest.TestCase):
 
 
 class ProbeTimelineTests(unittest.TestCase):
+    def test_duplicate_request_echo_and_exit(self):
+        for mode in ('strict', 'record', 'interrupted'):
+            client, server = Mock(), Mock()
+            server.recvfrom.side_effect = lambda size: (client.sendto.call_args.args[0], (NAT, 50000))
+            done = threading.Event()
+
+            def ready(*args):
+                if not server.recvfrom.called:
+                    return [server, server], [], []
+                done.set()
+                return [], [], []
+
+            copies = [] if mode == 'record' else None
+            expected = nullcontext() if copies is not None else self.assertRaisesRegex(
+                RuntimeError, 'load failed' if mode == 'interrupted' else 'duplicate probes')
+            with patch('test_sqm_datagrams.endpoint', side_effect=[nullcontext(client), nullcontext(server)]), \
+                    patch('socket.socket'), patch('socket.if_nametoindex', return_value=1), \
+                    patch('select.select', side_effect=ready), expected, \
+                    probes('en0', '10.10.10.20', 47600, 48600, 0, copies=copies):
+                self.assertTrue(done.wait(1))
+                if mode == 'interrupted':
+                    raise RuntimeError('load failed')
+            server.sendto.assert_called_once()
+            if copies is not None:
+                self.assertEqual([(item['kind'], item['seq']) for item in copies], [('udp_request', 0)])
+
+    def test_retries_keep_first_timestamp(self):
+        copies = []
+        for kind in ('udp_request', 'udp_reply', 'icmp_reply'):
+            records = {}
+            self.assertTrue(first_arrival(records, 12, 1.0, kind, copies))
+            self.assertFalse(first_arrival(records, 12, 1.003, kind, copies))
+            self.assertFalse(first_arrival(records, 12, 1.007, kind, copies))
+            self.assertTrue(first_arrival(records, 13, 1.008, kind, copies))
+            self.assertEqual(records, {12: 1.0, 13: 1.008})
+            self.assertEqual(copies[-2:], [dict(kind=kind, seq=12, lag_ms=lag) for lag in (3, 7)])
+        self.assertEqual(len(copies), 6)
+
     def test_dual_access_snapshot(self):
         games = [f'00101 BND orig={WAN}:48620->one', f'00102 BND orig=two->{WAN}:48621']
         bulk = [f'00103 BND orig={WAN}:5620->three']
