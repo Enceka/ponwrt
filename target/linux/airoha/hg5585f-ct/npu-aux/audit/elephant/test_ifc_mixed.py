@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check CT persistent TCP and UDP leases on identical wired endpoints."""
 import argparse
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
@@ -93,20 +94,31 @@ def tcp_target(fast, now, dip_until):
     return 10000 if now < dip_until else 15400
 
 
-@contextmanager
-def stream(direction, port, server, more_acks=False):
-    with ExitStack() as stack:
-        def bound(device, address, number):
-            sock = stack.enter_context(socket.socket())
-            sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(device))
-            sock.settimeout(3)
-            sock.bind((address, number))
-            return sock
+def bind_tcp(channel, device, address, number):
+    channel.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(device))
+    channel.settimeout(3)
+    channel.bind((address, number))
 
-        listener = bound('en4', WAN, server)
-        listener.listen(1)
-        client = bound('en6', LAN, port)
-        client.connect((WAN, server))
+
+def reserve_client(stack, records):
+    busy = set()
+    while True:
+        ports = fresh_ports(records, exclude=busy)
+        client = stack.enter_context(socket.socket())
+        try:
+            bind_tcp(client, 'en6', LAN, ports[0][0])
+            return client, ports
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            client.close()
+            busy.add(ports[0][0])
+
+
+@contextmanager
+def stream(direction, client, listener, more_acks=False):
+    with ExitStack() as stack:
+        client.connect(listener.getsockname())
         peer, public = listener.accept()
         stack.enter_context(peer)
         check(public[0] == NAT, 'unexpected TCP peer')
@@ -207,15 +219,20 @@ def run(direction, server, hold=0, rotate_probe=False, more_acks=False, pressure
     check((config['ul_kbps'], config['dl_kbps']) == rates and config['wred'][0] and
           not config['auto_demote_en'] and config['active'], 'unexpected SQM profile')
     records = remote("grep 'src=10[.]10[.]10[.]10 dst=10[.]10[.]20[.]2 ' /proc/net/nf_conntrack || :")
-    ports = fresh_ports(records)
-    port = ports[0][0]
     reverse = 'down' if direction == 'up' else 'up'
     with ExitStack() as stack, ExitStack() as extra:
+        listener = stack.enter_context(socket.socket())
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bind_tcp(listener, 'en4', WAN, server)
+        listener.listen(1)
+        client, ports = reserve_client(stack, records)
+        port = ports[0][0]
         channel = 2 if direction == 'up' else 0
         select_counters(stack, channel)
         monitor = Observer(stack, server)
         udp, counts, peers, errors = stack.enter_context(traffic(port, server_port=server))
-        tcp, public, reader, writer, sample, dip_until = stack.enter_context(stream(direction, port, server, more_acks))
+        tcp, public, reader, writer, sample, dip_until = stack.enter_context(
+            stream(direction, client, listener, more_acks))
         dips, observed = 0, set()
         rate_key = 'wan_tx_kbps' if direction == 'up' else 'wan_rx_kbps'
         start = time.monotonic()

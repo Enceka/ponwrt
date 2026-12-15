@@ -11,8 +11,8 @@ from test_ifc_live import check, remote, status
 from test_ifc_policy import GAME, LAN, WAN, bindings, http_pair, match, observe
 
 
-def fresh_ports(records, count=2):
-    busy = set()
+def fresh_ports(records, count=2, *, exclude=()):
+    busy = set(exclude)
     for line in records.splitlines():
         match = re.search(rf'\bsrc={re.escape(LAN)} dst={re.escape(WAN)} sport=(\d+) ', line)
         if match:

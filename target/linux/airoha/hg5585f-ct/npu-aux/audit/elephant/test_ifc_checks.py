@@ -509,9 +509,11 @@ class LoadChecks(unittest.TestCase):
         from test_ifc_tcp import Observer
         observer = Observer.__new__(Observer)
         observer.proc = Mock()
+        flags = 'isolated=0 failures=0 rejected=0 epoch=7'
+        frame = f'{flags}\n{{}}\n{flags}\nEN'.encode()
         with patch('test_ifc_tcp.select.select', return_value=([1], [], [])), \
-                patch('test_ifc_tcp.os.read', side_effect=[b'info\n{}\nEN', b'D\n', b'info\n', b'']):
-            self.assertEqual(observer.read(), ['info', '{}'])
+                patch('test_ifc_tcp.os.read', side_effect=[frame, b'D\n', b'info\n', b'']):
+            self.assertEqual(observer.read(), [flags, '{}'])
             with self.assertRaisesRegex(RuntimeError, 'incomplete CT snapshot'):
                 observer.read()
         with patch('test_ifc_tcp.select.select', return_value=([], [], [])):
@@ -686,6 +688,43 @@ class TcpStateChecks(unittest.TestCase):
 
 
 class DualLeaseChecks(unittest.TestCase):
+    def test_tcp_epoch_retry(self):
+        from unittest.mock import Mock
+        from test_ifc_tcp import Observer
+
+        flags = 'isolated=0 failures=0 rejected=0 epoch='
+        crossed = [flags + '3', '{}', 'old', 'new', flags + '4']
+        stable = [flags + '4', '{}', 'new', 'new', flags + '4']
+        monitor = Mock()
+        monitor.poll.side_effect = [crossed, stable]
+        self.assertEqual(Observer.read(monitor), stable[:-1])
+        self.assertEqual(monitor.poll.call_args_list[0], monitor.poll.call_args_list[1])
+        monitor.poll.side_effect = [crossed] * 3
+        with self.assertRaisesRegex(RuntimeError, 'three consecutive'):
+            Observer.read(monitor)
+        monitor.poll.side_effect = [crossed[:-1] + [crossed[-1].replace('failures=0', 'failures=1')]]
+        with self.assertRaisesRegex(RuntimeError, 'IFC error'):
+            Observer.read(monitor)
+
+    def test_mixed_reserves_available_client(self):
+        import errno
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        from test_ifc_mixed import reserve_client
+
+        records = f'src={LAN} dst={WAN} sport=47864 '
+        with ExitStack() as stack, patch('test_ifc_mixed.bind_tcp') as bind:
+            bind.side_effect = [OSError(errno.EADDRINUSE, 'busy'), None]
+            client, ports = reserve_client(stack, records)
+            self.assertEqual(ports, [(47865, 47734), (47866, 47735)])
+            self.assertEqual(bind.call_args_list[0].args[0].fileno(), -1)
+            bind.assert_called_with(client, 'en6', LAN, 47865)
+            self.assertGreaterEqual(client.fileno(), 0)
+            bind.side_effect = OSError(errno.EADDRNOTAVAIL, 'interface down')
+            with self.assertRaisesRegex(OSError, 'interface down'):
+                reserve_client(stack, records)
+        self.assertEqual(client.fileno(), -1)
+
     def test_fresh_ports(self):
         from test_ifc_dual import fresh_ports
         rows = [f'src={LAN} dst={WAN} sport={port} dport=47734' for port in range(47863, 47899)]

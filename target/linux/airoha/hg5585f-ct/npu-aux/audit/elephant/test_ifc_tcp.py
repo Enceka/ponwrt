@@ -22,7 +22,7 @@ class Observer:
     def __init__(self, stack, server):
         cmd = ("while read -r request; do cat ifc_status && airoha-npu-audit snapshot --json --limit 0 && "
                "{ grep ' BND .*10[.]10[.]20[.]2:%d' bind || test $? = 1; } && "
-               "echo END || exit 1; done" % server)
+               "cat ifc_status && echo END || exit 1; done" % server)
         self.proc = stack.enter_context(subprocess.Popen(ct_ssh(cmd), stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, bufsize=0))
         stack.callback(self.close)
@@ -36,6 +36,19 @@ class Observer:
 
     def read(self):
         deadline = time.monotonic() + 6
+        for attempt in range(3):
+            flags, report, *lines, last = self.poll(deadline)
+            before, after = [dict(item.split('=') for item in text.split()) for text in (flags, last)]
+            check(before['isolated'] == after['isolated'] == '0' and
+                  all(before[key] == after[key] for key in ('failures', 'rejected')),
+                  'IFC error during TCP snapshot')
+            if before['epoch'] == after['epoch']:
+                return [flags, report, *lines]
+            print(json.dumps(dict(retry=attempt + 1, epoch_before=before['epoch'],
+                                  epoch_after=after['epoch'], discarded=lines)), flush=True)
+        raise RuntimeError('IFC epoch changed during three consecutive TCP snapshots')
+
+    def poll(self, deadline):
         self.proc.stdin.write(b'poll\n')
         data = bytearray()
         while not data.endswith(b'\nEND\n'):
