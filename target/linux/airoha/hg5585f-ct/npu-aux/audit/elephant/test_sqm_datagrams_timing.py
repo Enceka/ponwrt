@@ -7,6 +7,7 @@ from unittest.mock import Mock, call, patch
 from test_sqm_datagrams import (NAT, WAN, first_arrival, order_latency, probe_service, probe_timeline,
                                 probes, send_pair, snapshot)
 from test_sqm_dual_access import delivery, summarize, uplink_window
+from test_sqm_oneway import pump, summarize as summarize_oneway
 from sqm_path_probe import packet_tos
 
 
@@ -32,6 +33,31 @@ class ProbeTosTests(unittest.TestCase):
 
 
 class ProbeTimelineTests(unittest.TestCase):
+    def test_oneway_window_uses_send_time(self):
+        stats = summarize_oneway({0: 9, 1: 10, 2: 11, 3: 16.99, 4: 17},
+                                 {0: 10.1, 1: 10.003, 3: 17.09, 4: 17.3},
+                                 {1: .002, 3: .0005}, 10, 17)
+        self.assertEqual((stats['sent'], stats['missing']), (3, [2]))
+        self.assertEqual((stats['path_ms']['p95'], stats['socket_wait_ms']['p95']), (100, 2))
+
+    def test_oneway_downstream_needs_no_uplink_reply(self):
+        client, server, stop = Mock(), Mock(), threading.Event()
+        client.getsockname.return_value = ('10.10.10.20', 47617)
+        server.getsockname.return_value = (WAN, 48617)
+        peer = (NAT, 55172)
+        client.recvmsg.side_effect = lambda *_: (server.sendto.call_args.args[0], [], 0, (WAN, 48617))
+
+        def ready(*args):
+            stop.set()
+            return [client, client], [], []
+
+        with patch('select.select', side_effect=ready), patch('test_sqm_oneway.receive_delay', return_value=0):
+            records, copies = pump(client, server, [peer], stop)
+        self.assertEqual(server.sendto.call_args.args[1], peer)
+        self.assertEqual(records['up'][1], {})
+        self.assertEqual(list(records['down'][1]), [0])
+        self.assertEqual([(item['kind'], item['seq']) for item in copies], [('down', 0)])
+
     def test_dual_access_uplink_window(self):
         first = dict(active_gen=4, queue_armed=[True], queue_chan=[2], wred=[True],
                      queue_tx=[[0] * 8], queue_drop=[[0, 0xfffffffe, 0, 3, 0, 0, 0, 0]])
