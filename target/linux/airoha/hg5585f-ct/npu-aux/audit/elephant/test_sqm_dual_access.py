@@ -10,7 +10,7 @@ import time
 
 from test_ifc_live import check, remote
 from test_ifc_policy import IP_BOUND_IF, NAT, WAN
-from test_ifc_tcp import tcp_state
+from test_ifc_tcp import counter_channel, queue_delta, socket_counts, tcp_state
 from test_ifc_udp_policy import classify, policy_events
 from test_sqm_datagrams import inspect, probes, snapshot, wait_for_idle_game_table
 from test_sqm_load import CLIENTS, client_address, iperf, latency, profile, result, streams
@@ -33,6 +33,20 @@ def summarize(start, probe):
                                request_ms=latency(requests, start, start + 7, diagnostic=True),
                                echo_ms=latency(echoes, start, float('inf'), diagnostic=True))
     return stats
+
+
+def delivery(submitted, delivered, tx, rx):
+    check(delivered == submitted > 0, 'incomplete TCP drain')
+    check(tx['tx_bytes'] - tx['retransmit_bytes'] == submitted and rx['rx_bytes'] >= delivered,
+          ('TCP byte counters', submitted, tx, rx))
+    return dict(payload=delivered, tx=tx, rx=rx, extra_rx_bytes=rx['rx_bytes'] - delivered,
+                excess_over_tx=max(0, rx['rx_bytes'] - tx['tx_bytes']))
+
+
+def uplink_window(first, last):
+    check(first['active_gen'] == last['active_gen'] and counter_channel(first) == 2,
+          'expected stable CT WAN channel 2')
+    return {qid: dict(zip(('tx', 'drop'), queue_delta(first, last, qid))) for qid in (1, 3, 7)}
 
 
 @contextmanager
@@ -96,20 +110,24 @@ def socket_upload(nic, lan, load, side, kib):
 
             def running():
                 states = [tcp_state(*pair) for pair in pairs]
-                buffers.append([{key: state[key] for key in ('sndbuf', 'rcvbuf', 'pending', 'send_window')}
-                                for state in states])
+                buffers.append([dict(sndbuf=state['sndbuf'], rcvbuf=state['rcvbuf'], pending=state['pending'],
+                                     send_window=state['send_window'], retransmit=state['tx']['retransmit_bytes'],
+                                     unordered=state['rx']['out_of_order_bytes']) for state in states])
                 return all(not job.done() for group in jobs for job in group)
 
             report = dict(start=dict(connected=local))
             yield start, running, report, dict(start=dict(connected=public))
             total = 0
-            for consumer, producer in jobs:
+            counters = {}
+            for (consumer, producer), (sender, receiver), stream in zip(jobs, pairs, local):
                 submitted = producer.result(timeout=5)
                 delivered, measured = consumer.result(timeout=5)
-                check(delivered == submitted and measured > 0, 'incomplete TCP drain')
+                check(measured > 0, 'no TCP data during measurement')
+                counters[stream['local_port']] = delivery(submitted, delivered, socket_counts(sender),
+                                                          socket_counts(receiver))
                 total += measured
             report['end'] = dict(sum_received=dict(bits_per_second=total * 8 / 7))
-            print(json.dumps(dict(side=side, kib=kib, buffers=buffers)), flush=True)
+            print(json.dumps(dict(side=side, kib=kib, buffers=buffers, counters=counters)), flush=True)
 
 
 def run(nic, port, tcp_window=None, buffer_side=None, kib=None, write_bytes=None):
@@ -146,19 +164,27 @@ def run(nic, port, tcp_window=None, buffer_side=None, kib=None, write_bytes=None
                    and event['dst_ip'] == WAN and event['dst_port'] == dest + 1}
         check(matches == {(2124, 1)}, ('Wi-Fi game classification', matches))
         bulk = []
+        windows = []
+        baseline = snapshot(dest, other=dest + 1)[0]
+
         def sample(start, running):
+            previous = baseline
             for offset in (1, 4, 6):
                 time.sleep(max(0, start + offset - time.monotonic()))
                 state = snapshot(dest, load, other=dest + 1)
                 check(games(state) == pairs, 'game bindings changed')
                 check(running(), 'load ended early')
+                windows.append(dict(seconds=round(time.monotonic() - start, 3),
+                                    queues=uplink_window(previous, state[0])))
+                previous = state[0]
                 if offset >= 4:
                     bulk.append(state[2])
+            return previous
 
         if buffer_side:
             with socket_upload(nic, addresses[nic], load, buffer_side, kib) as session:
                 start, running, report, back = session
-                sample(start, running)
+                previous = sample(start, running)
         else:
             options = ['-w', tcp_window] if tcp_window else []
             if write_bytes:
@@ -168,15 +194,17 @@ def run(nic, port, tcp_window=None, buffer_side=None, kib=None, write_bytes=None
                 with iperf('-c', WAN, '-B', addresses[nic] + '%' + nic, '-t', '7', '-P', '4',
                            '--connect-timeout', '2500', '-p', str(load), *options) as client:
                     start = time.monotonic()
-                    sample(start, lambda: client.poll() is None)
+                    previous = sample(start, lambda: client.poll() is None)
                     report = result(client)
                 back = result(server)
+        final = snapshot(dest, other=dest + 1)[0]
+        windows.append(dict(seconds=round(time.monotonic() - start, 3), queues=uplink_window(previous, final)))
         time.sleep(1)
     stats = {name: summarize(start, probe) for name, probe in active.items()}
     mbps = report['end']['sum_received']['bits_per_second'] / 1e6
     print(json.dumps(dict(upload=nic, tcp_window=tcp_window or 'default', buffer_side=buffer_side,
                           kib=kib, write_bytes=write_bytes, mbps=round(mbps, 3),
-                          probes=stats, duplicates=copies)), flush=True)
+                          probes=stats, duplicates=copies, uplink=windows)), flush=True)
     first, second = [streams(lines, report, back, addresses[nic], load, nic == 'en0', 4) for lines in bulk]
     check(first == second, 'bulk identity changed')
     check(all(139 <= sample['sent'] <= 141 for pair in stats.values() for sample in pair.values()),

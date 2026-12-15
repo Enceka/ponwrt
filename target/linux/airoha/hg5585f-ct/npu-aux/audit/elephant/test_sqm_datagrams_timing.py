@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 
 from test_sqm_datagrams import (NAT, WAN, first_arrival, order_latency, probe_service, probe_timeline,
                                 probes, send_pair, snapshot)
-from test_sqm_dual_access import summarize
+from test_sqm_dual_access import delivery, summarize, uplink_window
 from sqm_path_probe import packet_tos
 
 
@@ -32,6 +32,29 @@ class ProbeTosTests(unittest.TestCase):
 
 
 class ProbeTimelineTests(unittest.TestCase):
+    def test_dual_access_uplink_window(self):
+        first = dict(active_gen=4, queue_armed=[True], queue_chan=[2], wred=[True],
+                     queue_tx=[[0] * 8], queue_drop=[[0, 0xfffffffe, 0, 3, 0, 0, 0, 0]])
+        last = dict(first, queue_tx=[[0, 20, 0, 10, 0, 0, 0, 5]], queue_drop=[[0, 1, 0, 4, 0, 0, 0, 0]])
+        self.assertEqual(uplink_window(first, last),
+                         {1: dict(tx=20, drop=3), 3: dict(tx=10, drop=1), 7: dict(tx=5, drop=0)})
+        for change in (dict(active_gen=5), dict(queue_chan=[0]), dict(wred=[False])):
+            with self.assertRaises(RuntimeError):
+                uplink_window(first, dict(last, **change))
+
+    def test_dual_access_repeated_ranges(self):
+        for retry, extra, excess in ((0, 0, 0), (0, 1360, 1360), (1360, 0, 0),
+                                     (1360, 1360, 0), (1360, 4080, 2720)):
+            tx = dict(tx_bytes=13600 + retry, retransmit_bytes=retry)
+            rx = dict(rx_bytes=13600 + extra)
+            result = delivery(13600, 13600, tx, rx)
+            self.assertEqual((result['extra_rx_bytes'], result['excess_over_tx']), (extra, excess))
+
+    def test_dual_access_incomplete_counters(self):
+        for delivered, sent, received in ((999, 1000, 1000), (1000, 999, 1000), (1000, 1000, 999)):
+            with self.assertRaises(RuntimeError):
+                delivery(1000, delivered, dict(tx_bytes=sent, retransmit_bytes=0), dict(rx_bytes=received))
+
     def test_duplicate_request_echo_and_exit(self):
         for mode in ('strict', 'record', 'interrupted'):
             client, server = Mock(), Mock()
