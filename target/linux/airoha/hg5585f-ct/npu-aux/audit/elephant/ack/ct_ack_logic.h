@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #define CT_ACK_MAX 64
 #define CT_BW_WIN 6U
-#define CT_BULK 65536U
+#define CT_BULK 32768U
 #define CT_IDLE 150U
 #define CT_DRAIN 300U
+#define CT_REPEAT 8000U
+#define CT_MIXED_MIN (2U * 5888U)
 #define CT_WAN_CAP (1024U * 1024)
 #define CT_UP 0
 #define CT_DOWN 1
@@ -31,9 +33,9 @@ struct ct_station {
 struct ct_session {
 	struct ct_station *station;
 	struct ct_leg leg[2];
-	u32 id, rtt, changed;
+	u32 id, rtt, changed, last_turn;
 	u16 port, peer, local;
-	u8 mode, hardware;
+	u8 mode, hardware, turns;
 };
 
 struct ct_syn {
@@ -115,36 +117,80 @@ static void ct_sample(struct ct_rate *rate, u32 now, u32 delta)
 
 static u32 ct_air(const struct ct_station *station, unsigned int dir, u32 now, u32 limit)
 {
+	const struct ct_rate *self = &station->rate[dir];
 	const struct ct_rate *other = &station->rate[!dir];
-	u32 rate = station->rate[dir].estimate;
+	u32 own = self->estimate;
 	u32 budget;
 
-	if (!rate)
-		rate = 10000;
 	if (other->valid && now - other->last < CT_IDLE) {
-		rate += other->estimate;
-		budget = dir ? max(16384U, rate * 3) : max(24576U, rate * 5);
+		if (dir) {
+			if (!own) {
+				budget = 16384U;
+			} else if (own < 2000U) {
+				u32 idx = (other->idx + CT_BW_WIN - 1) % CT_BW_WIN;
+				u32 other_used = other->hist[idx];
+
+				if (own < 1200U)
+					other_used = min(other_used, 3500U);
+				budget = max(CT_MIXED_MIN, (own + other_used) * 5 / 2);
+			} else {
+				u32 total = own + other->estimate;
+
+				if (total >= 6000U)
+					budget = max(CT_MIXED_MIN, total * 11 / 4);
+				else
+					budget = max(CT_MIXED_MIN, total * 5 / 2);
+			}
+		} else {
+			u32 cold = other->estimate >= 2000U ? 8000U : 3000U;
+			u32 total = (own ? own : cold) + other->estimate;
+
+			if (total >= 6000U && (!other->estimate || other->estimate >= 2000U))
+				budget = max(24576U, total * 11 / 2);
+			else
+				budget = max(12288U, total * 5);
+		}
 	} else {
-		budget = max(20480U, rate * 15 / 2);
+		u32 rate = own ? own : 10000U;
+
+		budget = max(12288U, rate * 15 / 2);
 	}
 	return min(min(budget, 112U * 1024), limit * 1024);
 }
 
 static u32 ct_credit(const struct ct_session *session, unsigned int dir, u32 air, u32 active, u32 now)
 {
+	const struct ct_rate *down = &session->station->rate[CT_DOWN];
 	u32 rate = session->leg[dir].rate.estimate;
-	u32 share = max(air / active, 3072U);
+	u32 share;
+
+	/* Probe for upload capacity once the mixed queue has drained.
+	 * Four uploaders can otherwise get stuck at two segments each.
+	 */
+	if (dir == CT_UP && session->mode == CT_DUPLEX &&
+	    session->turns >= 2 && down->valid && now - down->last >= CT_IDLE &&
+	    now - down->last < CT_IDLE + CT_DRAIN)
+		air = max(air, 32768U);
+	share = max(air / active, 3072U);
 
 	if (session->rtt && now - session->changed < min(1000U, session->rtt * 12U))
 		rate = max(rate * 2, 10000U / active);
 	return share + min(rate * session->rtt, CT_WAN_CAP / active);
 }
 
-static u32 ct_window(struct ct_leg *leg, u32 ack, u32 bytes, u32 window)
+static u32 ct_window(struct ct_leg *leg, u32 ack, u32 bytes, u32 window, bool is_down)
 {
 	u32 quantum = 1U << leg->shift, target = max(1U, bytes >> leg->shift);
 
-	if (leg->credited && (s32)(leg->edge - ack) > 0)
+	if (!leg->credited) {
+		u32 cap = is_down ? 8192U : 49152U;
+		u32 init_bytes;
+
+		if (!is_down && leg->sustained)
+			cap = 0;
+		init_bytes = min(window * quantum, max(bytes, cap));
+		target = max(target, (init_bytes + quantum - 1) >> leg->shift);
+	} else if ((s32)(leg->edge - ack) > 0)
 		target = max(target, (leg->edge - ack + quantum - 1) >> leg->shift);
 	window = min(window, target);
 	if (ack == leg->ack) {
@@ -206,25 +252,48 @@ static unsigned int ct_next(const struct ct_session *session, u32 now)
 	unsigned int mode = session->mode;
 	bool up = ct_recent(&session->leg[CT_UP], now);
 	bool down = ct_recent(&session->leg[CT_DOWN], now);
+	unsigned int next = down ? CT_DOWN : CT_UP;
+	const struct ct_leg *idle = &session->leg[!next];
 
 	if (up && down)
 		return CT_DUPLEX;
-	if (up == down || now - session->changed < CT_DRAIN)
+	if (up == down || mode == next || now - session->changed < CT_DRAIN)
 		return mode;
-	if (mode == CT_DUPLEX && now - session->leg[up ? CT_DOWN : CT_UP].last < CT_DRAIN)
+	if (mode == CT_DUPLEX && now - idle->last < CT_DRAIN)
 		return mode;
-	return down ? CT_DOWN : CT_UP;
+	/* A hardware data path advertises the receiver's full window on
+	 * piggyback ACKs. Keep both windows controlled while a connection
+	 * repeatedly reverses. Small writes do not extend the bulk timer.
+	 */
+	if (session->turns >= 2 && idle->sustained && now - idle->bulk < CT_REPEAT &&
+	    (mode == CT_DUPLEX || now - session->last_turn < CT_REPEAT))
+		return CT_DUPLEX;
+	return next;
 }
 
 static void ct_turn(struct ct_session *session, unsigned int mode, u32 now)
 {
+	if (session->turns && now - session->last_turn >= CT_REPEAT)
+		session->turns = 0;
+	if (mode != CT_DUPLEX && mode != session->hardware) {
+		if (session->turns < 2)
+			session->turns++;
+		session->last_turn = now;
+	}
 	session->mode = mode;
 	session->changed = now;
 	if (mode != CT_DUPLEX) {
+		struct ct_leg *idle = &session->leg[!mode];
+
 		session->hardware = mode;
-		session->leg[!mode].credited = false;
-		session->leg[!mode].started = false;
-		session->leg[!mode].rate = (struct ct_rate){};
+		idle->credited = false;
+		idle->started = false;
+		idle->rate = (struct ct_rate){};
+		/* Stale bulk bytes from the previous direction would
+		 * otherwise lift the startup allowance above its cap.
+		 */
+		idle->bytes = 0;
+		idle->have_end = false;
 	}
 }
 

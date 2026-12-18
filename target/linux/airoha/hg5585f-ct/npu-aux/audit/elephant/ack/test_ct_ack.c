@@ -39,12 +39,12 @@ static void rate_steps(void)
 	now += 64;
 	ct_sample(rate, now, 14000 * 64);
 	assert(rate->estimate == 14000 && ct_air(&station, 0, now, 128) == 105000);
-	/* Very low sustained rate hits 20 KiB single-dir floor. */
+	/* Very low sustained rate hits 12 KiB single-dir floor. */
 	for (i = 0; i < CT_BW_WIN; i++) {
 		now += 64;
 		ct_sample(rate, now, 1000 * 64);
 	}
-	assert(rate->estimate == 1000 && ct_air(&station, 0, now, 128) == 20480);
+	assert(rate->estimate == 1000 && ct_air(&station, 0, now, 128) == 12288);
 	/* Idle pause (150..299 ms) preserves history without poisoning bucket. */
 	now += 200;
 	ct_sample(rate, now, 50000);
@@ -63,13 +63,38 @@ static void mixed_budget(void)
 	assert(ct_air(&station, 0, 100, 128) == 112 * 1024);
 	station.rate[0].estimate = 10000;
 	station.rate[1].estimate = 4250;
-	assert(ct_air(&station, 0, 100, 128) == 71250);
-	assert(ct_air(&station, 1, 100, 128) == 42750);
+	assert(ct_air(&station, 0, 100, 128) == 78375);
+	assert(ct_air(&station, 1, 100, 128) == 39187);
 	assert(ct_air(&station, 1, 100, 32) == 32768);
-	station.rate[0].estimate = 1500;
+	/* Cold-start mixed downlink starts at 16 KiB so high-PHY clears 9.6 Mbps. */
+	station.rate[0].estimate = 9000;
+	station.rate[1].estimate = 0;
+	assert(ct_air(&station, 1, 100, 48) == 16384);
+	/* Wrap the ring with an upload-only peak, then deliver a slower bucket. */
+	station.rate[0] = (struct ct_rate){ .valid = true, .idx = CT_BW_WIN - 1,
+		.count = CT_BW_WIN };
+	ct_sample(&station.rate[0], 64, 8000 * 64);
+	assert(!station.rate[0].idx);
 	station.rate[1].estimate = 1000;
-	assert(ct_air(&station, 0, 100, 128) == 24576);
-	assert(ct_air(&station, 1, 100, 128) == 16384);
+	assert(ct_air(&station, 1, 100, 48) == CT_MIXED_MIN);
+	station.rate[1].estimate = 1450;
+	assert(ct_air(&station, 1, 100, 48) == 23625);
+	ct_sample(&station.rate[0], 128, 3000 * 64);
+	assert(station.rate[0].estimate == 8000);
+	assert(ct_air(&station, 1, 128, 48) == CT_MIXED_MIN);
+	station.rate[1].estimate = 2100;
+	assert(ct_air(&station, 1, 128, 48) == 27775);
+	station.rate[0].last = 0;
+	/* Steady mixed traffic at 25.8 Mbps AP TX. */
+	station.rate[0].estimate = 3000;
+	station.rate[1].estimate = 1450;
+	assert(ct_air(&station, 1, 100, 48) == 11776);
+	assert(ct_air(&station, 0, 100, 96) == 22250);
+	/* Very low mixed hits 12 KiB up / 11.5 KiB down floors. */
+	station.rate[0].estimate = 1000;
+	station.rate[1].estimate = 1000;
+	assert(ct_air(&station, 0, 100, 128) == 12288);
+	assert(ct_air(&station, 1, 100, 128) == 11776);
 	station.rate[0].estimate = 10000;
 	assert(ct_air(&station, 0, 150, 128) == 75000);
 }
@@ -99,7 +124,8 @@ static void handshake(void)
 
 static void pipeline(void)
 {
-	struct ct_session flow = {};
+	struct ct_station station = {};
+	struct ct_session flow = { .station = &station };
 
 	flow.leg[0].rate.estimate = 10000;
 	assert(ct_credit(&flow, 0, 98304, 1, 1000) == 98304);
@@ -125,15 +151,15 @@ static void edges(void)
 	struct ct_leg leg = { .shift = 6, .ack = UINT32_MAX - 4095 };
 	u32 edge;
 
-	assert(ct_window(&leg, leg.ack, 131072, 65535) == 2048);
+	assert(ct_window(&leg, leg.ack, 131072, 65535, false) == 2048);
 	leg.ack += 1000;
-	assert(ct_window(&leg, leg.ack, 16384, 65535) == 2033);
+	assert(ct_window(&leg, leg.ack, 16384, 65535, false) == 2033);
 	leg.ack += 131072;
-	assert(ct_window(&leg, leg.ack, 16384, 65535) == 256);
+	assert(ct_window(&leg, leg.ack, 16384, 65535, false) == 256);
 	edge = leg.edge;
-	assert(ct_window(&leg, leg.ack - 20, 16384, 7) == 7 && edge == leg.edge);
-	assert(ct_window(&leg, leg.ack, 1000000, 0) == 0);
-	assert(ct_window(&leg, leg.ack, 1000000, 12) == 12);
+	assert(ct_window(&leg, leg.ack - 20, 16384, 7, false) == 7 && edge == leg.edge);
+	assert(ct_window(&leg, leg.ack, 1000000, 0, false) == 0);
+	assert(ct_window(&leg, leg.ack, 1000000, 12, false) == 12);
 }
 
 static void idle_reclaim(void)
@@ -160,7 +186,7 @@ static void duplicate_ack(void)
 	ct_advance(&entry, 0, 65, 64000);
 	ct_advance(&entry, 0, 66, 63000);
 	assert(entry.leg[0].rate.last == 64 && station.rate[0].estimate == 65000 / 64);
-	assert(entry.leg[0].bytes == 65000 && !entry.leg[0].sustained);
+	assert(entry.leg[0].bytes == CT_BULK && entry.leg[0].sustained);
 }
 
 static void overlap(void)
@@ -168,15 +194,32 @@ static void overlap(void)
 	struct ct_leg leg = {};
 	u32 base = UINT32_MAX - 4095;
 
-	ct_progress(&leg, 0, base + 32768, 32768);
-	ct_progress(&leg, 1, base + 32768, 32768);
-	ct_progress(&leg, 2, base + 35000, 3000);
-	ct_progress(&leg, 3, base + 66535, 30535);
-	assert(leg.bytes == 65535 && !leg.sustained);
-	ct_progress(&leg, 4, base + 66536, 1);
+	ct_progress(&leg, 0, base + 16384, 16384);
+	ct_progress(&leg, 1, base + 16384, 16384);
+	ct_progress(&leg, 2, base + 18000, 3000);
+	ct_progress(&leg, 3, base + CT_BULK - 1, CT_BULK - 18001);
+	assert(leg.bytes == CT_BULK - 1 && !leg.sustained);
+	ct_progress(&leg, 4, base + CT_BULK, 1);
 	assert(ct_recent(&leg, 4));
-	ct_progress(&leg, 155, base + 66549, 13);
+	ct_progress(&leg, 155, base + CT_BULK + 13, 13);
 	assert(leg.bytes == 13 && !ct_recent(&leg, 155));
+}
+
+static void restart_window(void)
+{
+	struct ct_leg leg = { .shift = 6 };
+	u32 share = CT_MIXED_MIN / 2;
+
+	assert(ct_window(&leg, 0, share, 65535, true) * 64 == 8192);
+	leg.ack = 8192;
+	assert(ct_window(&leg, leg.ack, share, 65535, true) * 64 >= 4 * 1460);
+	leg.credited = false;
+	assert(ct_window(&leg, leg.ack, 12288, 65535, false) * 64 == 49152);
+	leg.credited = false;
+	leg.sustained = true;
+	assert(ct_window(&leg, leg.ack, 12288, 65535, false) * 64 == 12288);
+	leg.credited = false;
+	assert(ct_window(&leg, leg.ack, 12288, 15, false) == 15);
 }
 
 static void duplex(void)
@@ -204,6 +247,93 @@ static void duplex(void)
 	assert(ct_next(&entry, 1800) == CT_UP);
 }
 
+static void repeated_turns(void)
+{
+	struct ct_session flow = {};
+	u32 t = UINT32_MAX - 6000;
+
+	/* The first round trip still gets both hardware directions. */
+	ct_progress(&flow.leg[CT_DOWN], t, CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t) == CT_DOWN);
+	ct_turn(&flow, CT_DOWN, t);
+	ct_progress(&flow.leg[CT_UP], t + 4000, CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t + 4000) == CT_UP);
+	ct_turn(&flow, CT_UP, t + 4000);
+	assert(flow.turns == 2);
+	/* A gap between data bursts may skip the simultaneous-bulk state. */
+	t += 8000;
+	ct_progress(&flow.leg[CT_DOWN], t, 2 * CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t) == CT_DUPLEX);
+	ct_turn(&flow, CT_DUPLEX, t);
+	assert(flow.turns == 2 && flow.hardware == CT_UP);
+	ct_progress(&flow.leg[CT_DOWN], t + 3999, 3 * CT_BULK, CT_BULK);
+	ct_progress(&flow.leg[CT_UP], t + 4000, 2 * CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t + 4000) == CT_DUPLEX);
+	/* A zero-length packet, retransmission and small write do not renew bulk. */
+	t += 3999;
+	ct_progress(&flow.leg[CT_DOWN], t + 3000, 3 * CT_BULK + 1, 0);
+	ct_progress(&flow.leg[CT_DOWN], t + 4000, 3 * CT_BULK, CT_BULK);
+	ct_progress(&flow.leg[CT_DOWN], t + 5000, 3 * CT_BULK + 32, 32);
+	assert(flow.leg[CT_DOWN].bulk == t);
+	ct_progress(&flow.leg[CT_UP], t + CT_REPEAT - 1, 3 * CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t + CT_REPEAT - 1) == CT_DUPLEX);
+	assert(ct_next(&flow, t + CT_REPEAT) == CT_UP);
+	ct_turn(&flow, CT_UP, t + CT_REPEAT);
+	assert(!flow.turns);
+}
+
+static void turn_resets_idle(void)
+{
+	struct ct_session flow = {};
+	struct ct_leg *idle = &flow.leg[CT_UP];
+
+	ct_progress(idle, 0, 10 * CT_BULK, CT_BULK);
+	ct_turn(&flow, CT_DOWN, 10);
+	assert(!idle->bytes && !idle->have_end);
+	/* The next upload starts below the old end: it must count again. */
+	ct_progress(idle, 20, 1000, 1000);
+	assert(idle->bytes == 1000 && idle->end == 1000);
+}
+
+static void sparse_turns(void)
+{
+	struct ct_session flow = {};
+	u32 t = UINT32_MAX - 1;
+
+	ct_turn(&flow, CT_DOWN, t);
+	ct_turn(&flow, CT_DUPLEX, t + 1000);
+	ct_turn(&flow, CT_DOWN, t + 1500);
+	assert(flow.turns == 1 && flow.last_turn == t);
+	ct_turn(&flow, CT_UP, t + CT_REPEAT);
+	assert(flow.turns == 1);
+	ct_turn(&flow, CT_DOWN, t + 2 * CT_REPEAT - 1);
+	assert(flow.turns == 2);
+	t = flow.last_turn + CT_REPEAT;
+	ct_progress(&flow.leg[CT_UP], t, CT_BULK, CT_BULK);
+	ct_progress(&flow.leg[CT_DOWN], t - 500, CT_BULK, CT_BULK);
+	assert(ct_next(&flow, t) == CT_UP);
+}
+
+static void upload_probe(void)
+{
+	struct ct_station station = {};
+	struct ct_session flow = { .station = &station, .mode = CT_DUPLEX, .turns = 2 };
+	u32 t = UINT32_MAX - 100;
+
+	station.rate[CT_DOWN] = (struct ct_rate){ .valid = true, .last = t };
+	assert(ct_credit(&flow, CT_UP, 16384, 4, t + 149) == 4096);
+	assert(ct_credit(&flow, CT_UP, 16384, 4, t + 150) == 8192);
+	assert(ct_credit(&flow, CT_UP, 16384, 8, t + 449) == 4096);
+	assert(ct_credit(&flow, CT_UP, 16384, 4, t + 450) == 4096);
+	assert(ct_credit(&flow, CT_UP, 65536, 4, t + 200) == 16384);
+	assert(ct_credit(&flow, CT_DOWN, 16384, 4, t + 200) == 4096);
+	flow.mode = CT_UP;
+	assert(ct_credit(&flow, CT_UP, 16384, 4, t + 200) == 4096);
+	flow.mode = CT_DUPLEX;
+	flow.turns = 1;
+	assert(ct_credit(&flow, CT_UP, 16384, 4, t + 200) == 4096);
+}
+
 static u16 checksum(u32 sum)
 {
 	while (sum >> 16)
@@ -226,7 +356,7 @@ static void piggyback(void)
 			sum += packet[index];
 		packet[14] = checksum(sum);
 		entry.leg[dir].shift = 6;
-		replacement = ct_window(&entry.leg[dir], 0, 49152 >> dir, old);
+		replacement = ct_window(&entry.leg[dir], 0, 49152 >> dir, old, dir == CT_DOWN);
 		assert(replacement < old);
 		packet[14] = checksum((u16)~packet[14] + (u16)~old + replacement);
 		packet[13] = replacement;
@@ -298,7 +428,8 @@ static void concurrent(void)
 int main(void)
 {
 	void (*tests[])(void) = { rate_steps, mixed_budget, handshake, pipeline, edges, duplicate_ack,
-				 idle_reclaim, overlap, duplex, piggyback, slots, concurrent };
+				 idle_reclaim, overlap, restart_window, duplex, repeated_turns,
+				 turn_resets_idle, sparse_turns, upload_probe, piggyback, slots, concurrent };
 	unsigned int index;
 
 	for (index = 0; index < sizeof(tests) / sizeof(tests[0]); index++)

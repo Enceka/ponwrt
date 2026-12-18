@@ -323,7 +323,8 @@ static unsigned int ct_ack_ingress(void *priv, struct sk_buff *skb, const struct
 		ct_down_air = air;
 		ct_down_rate = entry->station->rate[target].estimate;
 	}
-	replacement = htons(ct_window(&entry->leg[target], ack, bytes, ntohs(tcp->window)));
+	replacement = htons(ct_window(&entry->leg[target], ack, bytes, ntohs(tcp->window),
+				      target == CT_DOWN));
 	if (replacement != tcp->window) {
 		inet_proto_csum_replace2(&tcp->check, skb, tcp->window, replacement, false);
 		tcp->window = replacement;
