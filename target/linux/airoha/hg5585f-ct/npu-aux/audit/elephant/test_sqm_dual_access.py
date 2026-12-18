@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+import errno
 import json
 import select
 import socket
@@ -49,8 +50,32 @@ def uplink_window(first, last):
     return {qid: dict(zip(('tx', 'drop'), queue_delta(first, last, qid))) for qid in (1, 3, 7)}
 
 
+def simultaneous(listener, senders, stack):
+    for sender in senders:
+        sender.setblocking(False)
+        check(sender.connect_ex(listener.getsockname()) in (0, errno.EINPROGRESS), 'TCP connect failed')
+    for index, sender in enumerate(senders):
+        sender.settimeout(3)
+        check(select.select([], [sender], [], 3)[1] and not sender.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR),
+              'incomplete TCP handshake')
+        sender.sendall(bytes([index]))
+    # NAT can change the port and accept order. Pair by the one-byte label.
+    connections = {}
+    for _ in senders:
+        receiver, peer = listener.accept()
+        stack.enter_context(receiver)
+        receiver.settimeout(3)
+        label = receiver.recv(1)
+        check(label and label[0] < len(senders) and label[0] not in connections, 'invalid TCP label')
+        connections[label[0]] = (receiver, peer)
+    return connections
+
+
 @contextmanager
-def socket_upload(nic, lan, load, side, kib):
+def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=False):
+    check(count in (1, 2, 4, 8), 'unexpected TCP stream count')
+    check(not step or count > 1 and (kib is None or kib % count == 0), 'invalid step budget')
+    duration = 15 if step else 7
     with ExitStack() as stack:
         def channel(interface, address, port):
             sock = stack.enter_context(socket.socket())
@@ -61,72 +86,108 @@ def socket_upload(nic, lan, load, side, kib):
             return sock
 
         listener = channel('en4', WAN, load)
-        listener.listen(4)
+        listener.listen(count)
         pairs, local, public = [], [], []
-        for _ in range(4):
-            sender = channel(nic, lan, 0)
-            sender.connect((WAN, load))
-            receiver, peer = listener.accept()
-            stack.enter_context(receiver)
+        senders = [channel(nic, lan, 0) for _ in range(count)]
+        if step:
+            connections = simultaneous(listener, senders, stack)
+        for index, sender in enumerate(senders):
+            if step:
+                receiver, peer = connections[index]
+            else:
+                sender.connect((WAN, load))
+                receiver, peer = listener.accept()
+                stack.enter_context(receiver)
             check(peer[0] == NAT, 'unexpected WAN peer')
             receiver.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex('en4'))
-            receiver.settimeout(4)
+            receiver.settimeout(9 if step else 4)
             sender.setblocking(False)
             if side == 'send':
                 sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, kib * 1024)
             if side == 'receive':
-                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, kib * 1024)
+                request = kib // count if step and index else kib
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, request * 1024)
             local.append(dict(local_host=lan, local_port=sender.getsockname()[1], remote_host=WAN))
             public.append(dict(remote_host=peer[0], remote_port=peer[1], local_host=WAN, local_port=load))
             pairs.append((sender, receiver))
 
         def drain(receiver):
-            received = measured = 0
+            received = int(step)
+            measured = [0] * (3 if step else 1)
             while True:
                 data = receiver.recv(131072)
                 if not data:
                     return received, measured
                 received += len(data)
-                if time.monotonic() < end:
-                    measured = received
+                now = time.monotonic()
+                if now < end:
+                    measured[int((now - start) / 5) if step else 0] += len(data)
 
-        def upload(sender):
+        def upload(index, sender):
             data = bytes(131072)
-            submitted = 0
-            while time.monotonic() < end:
+            submitted = int(step)
+            until = end
+            if step and index:
+                time.sleep(max(0, start + 5 - time.monotonic()))
+                until = start + 10
+            while time.monotonic() < until:
                 if select.select([], [sender], [], .05)[1]:
+                    if time.monotonic() >= until:
+                        break
                     try:
                         submitted += sender.send(data)
                     except BlockingIOError:
                         continue
+            if step and index:
+                time.sleep(max(0, end - time.monotonic()))
             sender.shutdown(socket.SHUT_WR)
             return submitted
 
-        with ThreadPoolExecutor(8) as pool:
+        def resize():
+            for offset, size in ((5, kib // count), (10, kib)):
+                time.sleep(max(0, start + offset - time.monotonic()))
+                pairs[0][1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size * 1024)
+                check(time.monotonic() - start - offset < .1, 'late receiver resize')
+
+        with ThreadPoolExecutor(2 * count + 2) as pool:
             start = time.monotonic()
-            end = start + 7
-            jobs = [(pool.submit(drain, receiver), pool.submit(upload, sender)) for sender, receiver in pairs]
+            end = start + duration
+            adjustment = pool.submit(resize) if step and side == 'receive' else None
+            jobs = [(pool.submit(drain, rx), pool.submit(upload, i, tx)) for i, (tx, rx) in enumerate(pairs)]
+            if monitor:
+                trace = pool.submit(monitor, start, pairs, duration)
             buffers = []
 
             def running():
                 states = [tcp_state(*pair) for pair in pairs]
                 buffers.append([dict(sndbuf=state['sndbuf'], rcvbuf=state['rcvbuf'], pending=state['pending'],
+                                     scales=[state['send_scale'], state['peer_receive_scale']],
                                      send_window=state['send_window'], retransmit=state['tx']['retransmit_bytes'],
                                      unordered=state['rx']['out_of_order_bytes']) for state in states])
                 return all(not job.done() for group in jobs for job in group)
 
             report = dict(start=dict(connected=local))
             yield start, running, report, dict(start=dict(connected=public))
-            total = 0
+            totals = [0] * (3 if step else 1)
             counters = {}
             for (consumer, producer), (sender, receiver), stream in zip(jobs, pairs, local):
                 submitted = producer.result(timeout=5)
                 delivered, measured = consumer.result(timeout=5)
-                check(measured > 0, 'no TCP data during measurement')
+                check(measured[int(step)] > 0, 'no TCP data during measurement')
                 counters[stream['local_port']] = delivery(submitted, delivered, socket_counts(sender),
                                                           socket_counts(receiver))
-                total += measured
-            report['end'] = dict(sum_received=dict(bits_per_second=total * 8 / 7))
+                counters[stream['local_port']]['measured'] = measured if step else measured[0]
+                totals = [a + b for a, b in zip(totals, measured)]
+            if adjustment:
+                adjustment.result()
+            if monitor:
+                report['trace'] = trace.result()
+                print(json.dumps(dict(load=load, trace=report['trace'])), flush=True)
+            report['end'] = dict(sum_received=dict(bits_per_second=sum(totals) * 8 / duration))
+            if step:
+                report['phase_mbps'] = [round(v * 8 / 5e6, 3) for v in totals]
+            report['tcp_samples'] = buffers
+            report['retransmit_packets'] = sum(row['tx']['retransmit_packets'] for row in counters.values())
             print(json.dumps(dict(side=side, kib=kib, buffers=buffers, counters=counters)), flush=True)
 
 

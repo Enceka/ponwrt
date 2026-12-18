@@ -83,6 +83,7 @@ def tcp_state(sender, receiver):
     fields = ('flags', 'rto', 'mss', 'ssthresh', 'cwnd', 'send_window', 'pending',
               'local_rx_window', 'rtt', 'srtt', 'rttvar')
     return dict(zip(fields, struct.unpack_from('=11I', tx, 8)),
+                send_scale=tx[1], peer_receive_scale=rx[2],
                 peer_rx_window=struct.unpack_from('=I', rx, 36)[0],
                 sndbuf=sender.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
                 rcvbuf=receiver.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),

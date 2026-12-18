@@ -160,6 +160,8 @@ CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三
 
 默认保留客户端套接字的系统服务类型。`--probe-service best-effort`、`--probe-service responsive`、`--probe-service voice` 用于对照 macOS 客户端发送优先级，仅设置并读回 UDP 和 ICMP 两个探针的 `SO_NET_SERVICE_TYPE`。负载流、WAN 回显端、AP 设置及验收门槛保持不变。单独记录带 `probe_service` 的结果，默认场景仍需独立通过。
 
+2.4 GHz 默认服务的独立上下行探针、AP 本地 BE 参数交叉试验和接收窗口实测见 [WIFI_BE.md](WIFI_BE.md)。
+
 用 `python3 -B test_sqm_dual_access.py en0 47620` 在 Wi-Fi 上运行四条 TCP 上传，待恢复 idle 后用 `python3 -B test_sqm_dual_access.py en6 47622` 换有线上传。每轮同时从两个接口发出 20 Hz UDP 游戏和 ICMP 探针。使用连续两个空闲端口，起始值为 47600–47678。临时启用全端口 DPI，仅读取探针的系统服务类型并要求为 0。两对游戏流均须命中 2124，核对负载期间的绑定、代际和队列。时长降级的普通 IPv4 TCP 在已整形的 GDM1/GDM4 出口使用 Q1 和空计量器 127，WED 回程仍为 Q0 和计量器 64。
 
 使用 `--tcp-window` 可选 `8K`、`10K`、`11K`、`12K`、`13K`、`14K`、`16K` 或 `32K`，iperf3 的 `-w` 同时设置两端套接字缓冲区。单端对照用 `--buffer-side default`、`--buffer-side send --kib 12`、`--buffer-side receive --kib 12`。这三组使用相同的四条原生 TCP 上传流，只改变指定端的套接字设置。`--kib` 指定初始请求值，系统可能动态调整。读回第 1、4、6 秒的发送缓冲、接收缓冲、待确认量及对端通告窗口，核对四条流的双向硬件绑定和排空后的字节数。记录 7 秒内接收吞吐和两接口的 UDP/ICMP p95。上述对照均保留超标结果，仅用于诊断，默认服务仍按 10 ms 目标验收。

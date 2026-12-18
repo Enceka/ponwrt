@@ -2,6 +2,7 @@
 """Measure independently scheduled default-service Wi-Fi datagrams during a CT upload."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import select
 import socket
@@ -10,11 +11,12 @@ import threading
 import time
 
 from test_ifc_live import check, endpoint, remote
-from test_ifc_policy import NAT, WAN
+from test_ifc_policy import NAT, WAN, bindings
 from test_ifc_udp_policy import classify
 from test_sqm_datagrams import (SO_TIMESTAMP, first_arrival, inspect, probe_service, receive_delay,
                                 snapshot, wait_for_idle_game_table)
 from test_sqm_dual_access import socket_upload, uplink_window
+import test_sqm_flight as flight
 from test_sqm_load import CLIENTS, client_address, latency, profile, streams
 
 
@@ -72,8 +74,40 @@ def pump(client, server, peers, stop):
     return records, copies
 
 
-def run(uploader, port):
+def complete(result):
+    target = 300 if 'phases' in result else 140
+    if 'phases' in result and (len(result['phases']) != 3 or any(
+            set(phase['probes']) != {'up', 'down'} or
+            any(not 99 <= row['sent'] <= 101 or row['missing'] for row in phase['probes'].values())
+            for phase in result['phases'])):
+        return False
+    return (set(result['probes']) == {'up', 'down'} and not result['copies'] and
+            all(abs(row['sent'] - target) <= 1 and not row['missing'] for row in result['probes'].values()))
+
+
+def queue_window(before, after):
+    queues = uplink_window(before, after)
+    check(all(row['tx'] < 2**31 and row['drop'] < 2**31 for row in queues.values()) and queues[7]['tx'],
+          'queue counters reset or inactive during upload')
+    return queues
+
+
+def phase_stats(records, report, start, count):
+    phases = []
+    for index, mbps in enumerate(report['phase_mbps']):
+        begin = start + 5 * index
+        probes = {side: summarize(*data, begin, begin + 5) for side, data in records.items()}
+        rows = [r for r in report['trace'] if 5000 * index <= r['ms'] < 5000 * (index + 1)]
+        phases.append(dict(active=count if index == 1 else 1, mbps=mbps, probes=probes,
+                           flight=flight.summarize(rows)))
+    return phases
+
+
+def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count=4, trace=False, step=False):
+    offsets = (3, 4, 8, 9, 13, 14) if step else (1, 4, 6)
+    trace = trace or step
     before = profile()
+    side = 'receive' if receive_kib is not None else 'default'
     lan, origin = client_address('en0'), client_address(uploader)
     dest, load = port + 1000, port - 42000
     _, games, bulk = snapshot(dest, load)
@@ -101,32 +135,59 @@ def run(uploader, port):
             check(pair and not initial[2], 'expected protected game pair before upload')
             confirm()
             samples = []
-            with socket_upload(uploader, origin, load, 'default', None) as (start, running, report, back):
-                for offset in (1, 4, 6):
-                    time.sleep(max(0, start + offset - time.monotonic()))
-                    state = snapshot(dest, load)
-                    check(binding(state) == pair and running(), 'game binding changed or upload ended')
-                    if offset >= 4:
-                        samples.append(state[2])
-            first, last = [streams(rows, report, back, origin, load, uploader == 'en0', 4) for rows in samples]
+            with (experiment or nullcontext()) as observe:
+                # Writing a QDMA channel clears its counters, even on restore.
+                baseline = snapshot(dest, load)[0] if experiment is not None else initial[0]
+                with socket_upload(uploader, origin, load, side, receive_kib, count,
+                                   monitor=flight.measure if trace else None, step=step) as (start, running, report, back):
+                    for offset in offsets:
+                        time.sleep(max(0, start + offset - time.monotonic()))
+                        state = snapshot(dest, load)
+                        check(binding(state) == pair and running(), 'game binding changed or upload ended')
+                        if offset >= 4 or step:
+                            samples.append(state[2])
+                        if observe:
+                            observe(start, offset)
+                queues = queue_window(baseline, snapshot(dest, load)[0])
+            middle = samples[2:4] if step else samples
+            first, last = [streams(rows, report, back, origin, load, uploader == 'en0', count) for rows in middle]
             check(first == last, 'bulk binding changed')
-            queues = uplink_window(initial[0], snapshot(dest, load)[0])
+            if step:
+                src = report['start']['connected'][0]['local_port']
+                nat = back['start']['connected'][0]['remote_port']
+                check(all(bindings(rows, src, nat, load, origin) == first[src] for rows in samples),
+                      'primary binding changed between phases')
             time.sleep(2)
         finally:
             stop.set()
         records, copies = job.result()
-    stats = {side: summarize(*record, start, start + 7) for side, record in records.items()}
-    print(json.dumps(dict(upload=uploader, mbps=report['end']['sum_received']['bits_per_second'] / 1e6,
-                          probes=stats, copies=copies, queues=queues)), flush=True)
+    stats = {side: summarize(*record, start, start + (15 if step else 7)) for side, record in records.items()}
+    result = dict(upload=uploader, streams=count, mbps=report['end']['sum_received']['bits_per_second'] / 1e6,
+                  probes=stats, copies=copies, queues=queues)
+    if receive_kib is not None:
+        result['receive_kib'] = receive_kib
+    if trace:
+        result['flight'] = flight.summarize(report['trace'])
+    if step:
+        result['phases'] = phase_stats(records, report, start, count)
+    if experiment is not None or receive_kib is not None or trace:
+        result['retransmit_packets'] = report['retransmit_packets']
+        result['tcp'] = [dict(seconds=offset, rcvbuf=[row['rcvbuf'] for row in group],
+                              scales=[row['scales'] for row in group],
+                              send_window=[row['send_window'] for row in group])
+                         for offset, group in zip(offsets, report['tcp_samples'])]
+    print(json.dumps(result), flush=True)
     wait_for_idle_game_table(before[1])
     check(profile() == before, 'CT recovery')
-    check(not copies and all(139 <= row['sent'] <= 141 and not row['missing'] for row in stats.values()),
-          'incomplete or duplicate probe delivery')
+    if not batch:
+        check(complete(result), 'incomplete or duplicate probe delivery')
+    return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('uploader', choices=CLIENTS)
     parser.add_argument('port', type=int, choices=range(47600, 47680), metavar='47600..47679')
+    parser.add_argument('--receive-kib', type=int, choices=(8, 10, 12))
     args = parser.parse_args()
-    run(args.uploader, args.port)
+    run(args.uploader, args.port, receive_kib=args.receive_kib)
