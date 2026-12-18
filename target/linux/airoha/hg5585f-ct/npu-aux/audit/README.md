@@ -144,15 +144,15 @@ regions, rule match counters and stack; the SRAM lock is checked unchanged.
 ## Live CLI Usage
 
 ```sh
-python3 npu_audit_cli.py --host 192.168.5.1 start npu_audit.bin --dpi-mode 1
-python3 npu_audit_cli.py --host 192.168.5.1 status
-python3 npu_audit_cli.py --host 192.168.5.1 watch
-python3 npu_audit_cli.py --host 192.168.5.1 events
-python3 npu_audit_cli.py --host 192.168.5.1 alerts
-python3 npu_audit_cli.py --host 192.168.5.1 clients
-python3 npu_audit_cli.py --host 192.168.5.1 rules watchlist.json
-python3 npu_audit_cli.py --host 192.168.5.1 hits
-python3 npu_audit_cli.py --host 192.168.5.1 stop
+python3 npu_audit_cli.py --host 10.10.10.1 start npu_audit.bin --dpi-mode 1
+python3 npu_audit_cli.py --host 10.10.10.1 status
+python3 npu_audit_cli.py --host 10.10.10.1 watch
+python3 npu_audit_cli.py --host 10.10.10.1 events
+python3 npu_audit_cli.py --host 10.10.10.1 alerts
+python3 npu_audit_cli.py --host 10.10.10.1 clients
+python3 npu_audit_cli.py --host 10.10.10.1 rules watchlist.json
+python3 npu_audit_cli.py --host 10.10.10.1 hits
+python3 npu_audit_cli.py --host 10.10.10.1 stop
 ```
 
 `start` stops all three cores, reloads the payload, starts Core 5 with a clean

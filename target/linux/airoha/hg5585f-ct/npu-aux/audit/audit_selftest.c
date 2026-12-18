@@ -276,7 +276,7 @@ static void test_quic_packets(void)
 	assert(memcmp(tag, quic + 1184, 16) == 0);
 	for (int v2 = 0; v2 < 2; v2++) for (uint32_t pn_len = 1; pn_len <= 4; pn_len++) {
 		uint32_t size = build_quic(quic, v2, pn_len, pn_len & 1U, 0);
-		build_eth_ipv4_udp(packet, &packet_len, 0xc0a80578U, 0x01010101U, 52000, 443, quic, size);
+		build_eth_ipv4_udp(packet, &packet_len, 0x0a0a0a0aU, 0x01010101U, 52000, 443, quic, size);
 		assert(parse_packet(packet, packet_len, &parsed));
 		assert(parsed.l7_type == NPU_AUDIT_L7_QUIC_SNI);
 		assert(parsed.flags == NPU_AUDIT_L7_FLAG_SNI_DECRYPTED);
@@ -420,7 +420,7 @@ int main(int argc, char **argv)
 
 	/* 1. TLS ClientHello SNI (plain Ethernet) */
 	l7len = build_tls_client_hello(l7, "Api.Example.COM");
-	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0xc0a80578U, 0x01010101U, 54321, 443, l7, l7len);
+	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0x0a0a0a0aU, 0x01010101U, 54321, 443, l7, l7len);
 	assert(parse_packet(pkt, plen, &res) == 1);
 	assert(res.ip_ver == 4 && res.proto_l4 == 6);
 	assert(res.l7_type == NPU_AUDIT_L7_TLS_SNI);
@@ -429,7 +429,7 @@ int main(int argc, char **argv)
 
 	/* 2. TLS ClientHello SNI with MTK 4B DSA + 802.1Q VLAN tag */
 	uint8_t dsa_vlan[8] = {0x00, 0x04, 0x00, 0x00, 0x81, 0x00, 0x00, 0x0a};
-	build_eth_ipv4_tcp(pkt, &plen, dsa_vlan, 8, 0xc0a80578U, 0x08080808U, 55000, 443, l7, l7len);
+	build_eth_ipv4_tcp(pkt, &plen, dsa_vlan, 8, 0x0a0a0a0aU, 0x08080808U, 55000, 443, l7, l7len);
 	assert(parse_packet(pkt, plen, &res) == 1);
 	assert(res.l7_type == NPU_AUDIT_L7_TLS_SNI);
 	assert(strcmp(res.host, "api.example.com") == 0);
@@ -439,7 +439,7 @@ int main(int argc, char **argv)
 	const char *http = "GET /index.html HTTP/1.1\x0d\x0a"
 			   "User-Agent: test\x0d\x0a"
 			   "Host: My.Router.Local:8080\x0d\x0a\x0d\x0a";
-	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0xc0a80578U, 0xc0a806e7U, 51234, 80,
+	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0x0a0a0a0aU, 0x0a0a1402U, 51234, 80,
 			   (const uint8_t *)http, (uint32_t)strlen(http));
 	assert(parse_packet(pkt, plen, &res) == 1);
 	assert(res.l7_type == NPU_AUDIT_L7_HTTP_HOST);
@@ -452,7 +452,7 @@ int main(int argc, char **argv)
 		0x03, 'w', 'w', 'w', 0x07, 'o', 'p', 'e', 'n', 'w', 'r', 't', 0x03, 'o', 'r', 'g', 0x00,
 		0x00, 0x01, 0x00, 0x01
 	};
-	build_eth_ipv4_udp(pkt, &plen, 0xc0a80578U, 0x08080808U, 49152, 53, dns, sizeof(dns));
+	build_eth_ipv4_udp(pkt, &plen, 0x0a0a0a0aU, 0x08080808U, 49152, 53, dns, sizeof(dns));
 	assert(parse_packet(pkt, plen, &res) == 1);
 	assert(res.l7_type == NPU_AUDIT_L7_DNS_QUERY);
 	assert(res.aux_u16 == 1);
@@ -466,7 +466,7 @@ int main(int argc, char **argv)
 	quic[1] = 0x00; quic[2] = 0x00; quic[3] = 0x00; quic[4] = 0x01; /* QUIC v1 */
 	quic[5] = 8; /* dcid len */
 	quic[14] = 8; /* scid len */
-	build_eth_ipv4_udp(pkt, &plen, 0xc0a80578U, 0x01010101U, 52000, 443, quic, sizeof(quic));
+	build_eth_ipv4_udp(pkt, &plen, 0x0a0a0a0aU, 0x01010101U, 52000, 443, quic, sizeof(quic));
 	assert(parse_packet(pkt, plen, &res) == 1);
 	assert(res.l7_type == NPU_AUDIT_L7_QUIC_INIT);
 	assert(strcmp(res.host, "quic-v1") == 0);
@@ -478,7 +478,7 @@ int main(int argc, char **argv)
 	uint8_t bad_tls[64];
 	memset(bad_tls, 0xff, sizeof(bad_tls));
 	bad_tls[0] = 0x16; bad_tls[1] = 0x03; bad_tls[2] = 0x01; bad_tls[5] = 0x01;
-	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0xc0a80578U, 0x01010101U, 1234, 443, bad_tls, sizeof(bad_tls));
+	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0x0a0a0a0aU, 0x01010101U, 1234, 443, bad_tls, sizeof(bad_tls));
 	for (uint32_t cut = 0; cut <= plen; cut++)
 		parse_packet(pkt, cut, &res);
 	puts("PASS 6: Truncation & malformed fuzzing OK");
@@ -498,7 +498,7 @@ int main(int argc, char **argv)
 	test_core6();
 	test_oaf_wildcards();
 	uint8_t signature[] = {0x33, 0x66, 0x00, 0x0a};
-	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0xc0a80578U, 0x01010101U, 1234, 7000, signature, sizeof(signature));
+	build_eth_ipv4_tcp(pkt, &plen, NULL, 0, 0x0a0a0a0aU, 0x01010101U, 1234, 7000, signature, sizeof(signature));
 	assert(parse_packet(pkt, plen, &res) == 1 && res.l7_type == NPU_AUDIT_L7_NONE);
 	assert(res.payload_head_len == sizeof(signature) && !memcmp(res.payload_head, signature, sizeof(signature)));
 	puts("PASS 12: TCP payload signature bytes limited to L4 payload");

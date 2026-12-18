@@ -35,7 +35,7 @@ def check(binary, mode, encapsulation, masked=True):
                    (2, 2): [0x123456], (3, 0): [0, 0, 0, 0]})
     before = {key: values[:] for key, values in tables.items()}
     foe = [0] * 20
-    foe[:4] = [0x6100054b, 0xc0a80578, 0xc0a806e7, (55302 << 16) | 53535]
+    foe[:4] = [0x6100054b, 0x0a0a0a0a, 0x0a0a1402, (55302 << 16) | 53535]
     foe[10] = 0x7f0000
     foe_before = foe[:]
     for number, desc_base in enumerate([0x99957000, 0x99b1d000]):
@@ -92,7 +92,7 @@ def check(binary, mode, encapsulation, masked=True):
             injected = True
             dns = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + b'\x0cnpu-dpi-test\x07example\x03com\x00\x00\x01\x00\x01'
             packet = b'\x00' * 12 + encapsulation
-            packet += b'\x45\x00' + struct.pack('!H', 28 + len(dns)) + b'\x00\x00\x00\x00\x40\x11\x00\x00\xc0\xa8\x05\x64\xc0\xa8\x05\x01'
+            packet += b'\x45\x00' + struct.pack('!H', 28 + len(dns)) + b'\x00\x00\x00\x00\x40\x11\x00\x00\x0a\x0a\x0a\x0b\x0a\x0a\x0a\x01'
             packet += struct.pack('!HHHH', 54321, 53, 8 + len(dns), 0) + dns
             machine.mem_write(0x429d3040, packet)
             put(0x59957044, 0x80000000 | len(packet))

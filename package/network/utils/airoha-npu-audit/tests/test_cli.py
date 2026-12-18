@@ -33,16 +33,16 @@ def main():
         struct.pack_into('<16I', memory, 0, 0x4e505541, 3, 0, 8, 20, 30, 128, 5000,
                          2, 2, 10, 20, 30, 40, 0, 0)
         struct.pack_into('<16I', memory, 0x100, 2, 0, 512, 0, 1, 0, 128, 0, 1, 64, 0, 1, 0, 128, 0, 0)
-        struct.pack_into('<12I', memory, 0x200, 0xc0a80578, 22, 22, 22, 1, 10, 0, 1, 0, 0, 0, 0)
-        struct.pack_into('<10I6I', memory, 0x1000, 1, 10, 1, 17, 0xc0a80578, 22, 20, 0xc0a806e7, 8443, 22, *([0] * 6))
+        struct.pack_into('<12I', memory, 0x200, 0x0a0a0a0a, 22, 22, 22, 1, 10, 0, 1, 0, 0, 0, 0)
+        struct.pack_into('<10I6I', memory, 0x1000, 1, 10, 1, 17, 0x0a0a0a0a, 22, 20, 0x0a0a1402, 8443, 22, *([0] * 6))
         special = b'quote" slash\\ control\x01\n\t\x7f\xff'
         event = [1, 10, 0, 123, 27, 4, 17, 6, 1200, 4, 1, 1,
-                 0xc0a80578, 0, 0, 0, 0xc0a806e7, 0, 0, 0, 45000, 8443, 0, len(special), special]
+                 0x0a0a0a0a, 0, 0, 0, 0x0a0a1402, 0, 0, 0, 45000, 8443, 0, len(special), special]
         struct.pack_into('<IIHHBBBBHBBI4I4IHHHH96s', memory, 0x4000, *event)
         event[0], event[9], event[12:16], event[16:20] = 2, 6, [0x20010db8, 0, 0, 1], [0x20010db8, 0, 0, 2]
         struct.pack_into('<IIHHBBBBHBBI4I4IHHHH96s', memory, 0x40a0, *event)
         struct.pack_into('<16I', memory, 0x4f000, 2, 10, 20, 0, 0, 0, 2, 1, 10, 0, *([0] * 6))
-        struct.pack_into('<8I80s', memory, 0x54000, 1, 10, 0, 3, 0xc0a80578, 1, 0xc0a806e7, 8443, special)
+        struct.pack_into('<8I80s', memory, 0x54000, 1, 10, 0, 3, 0x0a0a0a0a, 1, 0x0a0a1402, 8443, special)
         memory[0x58000] = 70
         struct.pack_into('<H', memory, 0x58040, 1)
         (aux / 'shm').write_bytes(memory)
@@ -55,7 +55,7 @@ def main():
         assert data['running'] and data['available']
         assert data['events'][0]['seq'] == 2 and data['events'][1]['seq'] == 1
         assert data['events'][0]['src_ip'] == '2001:db8::1'
-        assert data['events'][1]['src_ip'] == '192.168.5.120'
+        assert data['events'][1]['src_ip'] == '10.10.10.10'
         assert data['events'][0]['host'] == special.decode('latin1')
         assert data['events'][0]['dpi_cleared'] is True
         assert data['events'][0]['sni_decrypted'] is True
@@ -69,13 +69,13 @@ def main():
         assert 'RUNNING' in run('status')
         rules = root / 'rules'
         rules.write_text('# watchlist\nsuffix high *.AuDiT.Test\nexact 1 login.audit.test\n'
-                         'ip med 192.168.6.231/24\nport 3 8443\nip low 0.0.0.0/0\n')
+                         'ip med 10.10.20.2/24\nport 3 8443\nip low 0.0.0.0/0\n')
         run('rules-load', str(rules))
         updated = (aux / 'shm').read_bytes()
         assert struct.unpack_from('<II', updated, 0x4f010) == (2, 5)
         assert struct.unpack_from('<8I88s', updated, 0x50000)[:4] == (1, 1, 3, 0)
         assert updated[0x50020:0x5002a] == b'audit.test'
-        assert struct.unpack_from('<II', updated, 0x50000 + 240 + 16) == (0xc0a80600, 0xffffff00)
+        assert struct.unpack_from('<II', updated, 0x50000 + 240 + 16) == (0x0a0a1400, 0xffffff00)
         assert struct.unpack_from('<I', updated, 0x50000 + 360 + 12)[0] == 8443
         assert struct.unpack_from('<II', updated, 0x50000 + 480 + 16) == (0, 0)
         assert updated[0x50258:0x51e00] == bytes(0x51e00 - 0x50258)
@@ -125,7 +125,7 @@ def test_oaf(root, shm, run):
         file.seek(0xC2190)
         file.write(struct.pack('<HHIII', 0, 0, 1, 1200, 0))
         file.seek(0xC2590)
-        file.write(struct.pack('<IHHIIIHHII', 0xc0a80578, 0, 0, 1, 1200, 0xc0a80578, 65535, 65535, 1, 30))
+        file.write(struct.pack('<IHHIIIHHII', 0x0a0a0a0a, 0, 0, 1, 1200, 0x0a0a0a0a, 65535, 65535, 1, 30))
     data = json.loads(run('snapshot'))
     assert data['events'][0]['app_id'] == 0
     assert data['events'][1]['app_name'] == '示例' and data['events'][1]['cat_name'] == '游戏'

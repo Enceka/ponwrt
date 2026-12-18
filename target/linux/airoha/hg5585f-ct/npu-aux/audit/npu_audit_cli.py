@@ -503,7 +503,7 @@ def cmd_events(tgt, args):
 
 def main():
     p = argparse.ArgumentParser(description='AN7581 Pure-NPU Traffic Behavior Auditor CLI')
-    p.add_argument('--host', default='192.168.5.1', help='Router SSH host')
+    p.add_argument('--host', default='10.10.10.1', help='Router SSH host')
     p.add_argument('--local', action='store_true', help='Run locally on the router')
     sub = p.add_subparsers(dest='cmd', required=True)
 

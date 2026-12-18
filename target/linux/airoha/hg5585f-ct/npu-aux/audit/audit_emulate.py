@@ -22,7 +22,7 @@ def build_tls_packet(sni=b'tls.example.com'):
     hs = b'\x01' + len(hs_body).to_bytes(3, 'big') + hs_body
     tls = b'\x16\x03\x01' + struct.pack('>H', len(hs)) + hs
     tcp = struct.pack('>HHIIBBHHH', 54321, 443, 1, 0, 0x50, 0x18, 65535, 0, 0) + tls
-    ip = struct.pack('>BBHHHBBHII', 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0, 0xC0A80578, 0x01010101)
+    ip = struct.pack('>BBHHHBBHII', 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0, 0x0A0A0A0A, 0x01010101)
     return b'\x00' * 12 + b'\x08\x00' + ip + tcp
 
 
@@ -31,7 +31,7 @@ def build_rfc_quic_packet():
     source = vectors.split('rfc9001_packet_hex[] =', 1)[1].split(';', 1)[0]
     payload = bytes.fromhex(''.join(re.findall(r'"([0-9a-f]+)"', source)))
     udp = struct.pack('>HHHH', 54321, 443, 8 + len(payload), 0) + payload
-    ip = struct.pack('>BBHHHBBHII', 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, 0xC0A80578, 0x01010101)
+    ip = struct.pack('>BBHHHBBHII', 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, 0x0A0A0A0A, 0x01010101)
     return b'\0' * 12 + b'\x08\x00' + ip + udp
 
 
@@ -66,7 +66,7 @@ def emulate_core5(binary_path, quic=False, upgrade=False):
     # Inject a bound FOE SRAM slot 0x100 with AIROHA_FOE_DPI set
     foe_sram = [0] * 20
     foe_sram[0] = (2 << 28) | 0x100
-    foe_sram[1] = 0xC0A80578
+    foe_sram[1] = 0x0A0A0A0A
     foe_sram[2] = 0x01010101
     foe_sram[3] = (54321 << 16) | 443
     foe_sram[10] = 0x80
@@ -173,7 +173,7 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False,
     lock = bytes.fromhex('123456789abcdef00123456789abcdef')
     machine.mem_write(base + OFF_LOCK, lock)
     write32(base + OFF_RINGS + 32, 1)
-    write32(base + OFF_CLIENTS, 0xC0A80578)
+    write32(base + OFF_CLIENTS, 0x0A0A0A0A)
     machine.mem_write(base + OFF_RULES, encode_rules([
         {'type': 'DOMAIN_SUFFIX', 'domain': '*.example.com', 'severity': 'MED'},
         {'type': 'DST_PORT', 'port': 443, 'severity': 'LOW'},
@@ -182,7 +182,7 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False,
     producer = 515 if overrun else 1
     start = producer - 512 if overrun else 0
     event = struct.pack(L7_FMT, start + 1, 17, 0, 1, 0, 0, 17, 6, 1200, 4, 1, 1,
-                        0xC0A80578, 0, 0, 0, 0x01010101, 0, 0, 0, 54321, 443, 1,
+                        0x0A0A0A0A, 0, 0, 0, 0x01010101, 0, 0, 0, 54321, 443, 1,
                         len(b'api.example.com'), b'api.example.com', b'')
     machine.mem_write(base + OFF_L7 + (start % 512) * 160, event)
     pattern = b'example.com'
@@ -195,7 +195,7 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False,
     write32(base + OFF_RINGS, producer)
     alert_producer = 131 if overrun else 1
     alert_start = alert_producer - 128 if overrun else 0
-    alert = struct.pack('<16I', alert_start + 1, 17, 1, 0, 0xC0A80578, 22, 20, 0, 443, 1, *([0] * 6))
+    alert = struct.pack('<16I', alert_start + 1, 17, 1, 0, 0x0A0A0A0A, 22, 20, 0, 443, 1, *([0] * 6))
     machine.mem_write(base + OFF_ALERTS + (alert_start % 128) * 64, alert)
     write32(base + OFF_RINGS + 16, alert_producer)
     allowed = [
@@ -249,7 +249,7 @@ def emulate_core6(binary_path, overrun=False, missing_header=False, decay=False,
         assert decoded['core6']['core6_state'] == 3
         assert decoded['rings']['rule_hit_write_idx'] == 2
         assert decoded['rule_hits'][0]['host'] == 'api.example.com'
-        assert decoded['rule_hits'][0]['client_ip'] == '192.168.5.120'
+        assert decoded['rule_hits'][0]['client_ip'] == '10.10.10.10'
         assert decoded['rules'][0]['match_count'] == 1
         assert decoded['risk']['score'][0] == (63 if decay else 65)
         assert decoded['risk']['watch_hits'][0] == 2

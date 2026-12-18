@@ -169,8 +169,8 @@ static int foe_table(uint32_t hash, uint32_t write, volatile uint32_t *words)
 static int test_flow(volatile uint32_t *words)
 {
     return ((words[0] >> 28) & 3) == 2 && !(words[0] & 0x0e000000) &&
-           (words[0] & 0x40000000) && words[1] == 0xc0a80578 &&
-           words[2] == 0xc0a806e7 && (words[3] & 0xffff) == 53535 &&
+           (words[0] & 0x40000000) && words[1] == 0x0a0a0a0a &&
+           words[2] == 0x0a0a1402 && (words[3] & 0xffff) == 53535 &&
            (words[3] >> 16) >= 55302 && (words[3] >> 16) <= 55309;
 }
 

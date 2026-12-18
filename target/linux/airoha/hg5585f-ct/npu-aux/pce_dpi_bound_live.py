@@ -10,7 +10,7 @@ from pce_dpi_decode import decode
 
 
 def ssh(command):
-    return subprocess.run(['ssh', 'root@192.168.5.1', command], check=True,
+    return subprocess.run(['ssh', 'root@10.10.10.1', command], check=True,
                           capture_output=True).stdout
 
 
@@ -49,7 +49,7 @@ def trial(output, source_port):
     stop = threading.Event()
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex('en4'))
-    server.bind(('192.168.6.231', 53535))
+    server.bind(('10.10.20.2', 53535))
     server.settimeout(.1)
     peers = set()
 
@@ -68,14 +68,14 @@ def trial(output, source_port):
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             client.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex('en6'))
-            client.bind(('192.168.5.120', source_port))
+            client.bind(('10.10.10.10', source_port))
             client.settimeout(.3)
 
             def query(count):
                 replies = 0
                 for index in range(count):
                     packet = b'npu-pce-dpi-bound-test' + index.to_bytes(2, 'big')
-                    client.sendto(packet, ('192.168.6.231', 53535))
+                    client.sendto(packet, ('10.10.20.2', 53535))
                     try:
                         response, peer = client.recvfrom(4096)
                         if response == packet:
@@ -88,7 +88,7 @@ def trial(output, source_port):
             result['warmup_replies'] = query(120)
             entries = ssh('cat /sys/kernel/debug/ppe/bind').decode()
             (output / 'bound-foe-before.txt').write_text(entries)
-            target = f'BND IPv4 5T orig=192.168.5.120:{source_port}->192.168.6.231:53535'
+            target = f'BND IPv4 5T orig=10.10.10.10:{source_port}->10.10.20.2:53535'
             matching = [line for line in entries.splitlines() if target in line]
             assert len(matching) == 1, entries
             index = int(matching[0].split()[0], 16)

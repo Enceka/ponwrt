@@ -17,10 +17,10 @@ The router remained on the running AMP firmware throughout. No image was
 flashed, no core was reset, and no router reboot was performed. The host
 repository remained on `exp/npu-idle-cores` at `2455a236cf`.
 
-The Mac management interface was Wi-Fi `en0`, `192.168.5.100`. Actual GDM4
-ingress tests used `IP_BOUND_IF` on `en6`, `192.168.5.120`, connected to `lan1`.
-The WAN echo server used `en4`, `192.168.6.231:53535`. It observed NAT source
-`192.168.6.220`, establishing the routed LAN-to-WAN path. Existing nftables
+The Mac management interface was Wi-Fi `en0`, `10.10.10.11`. Actual GDM4
+ingress tests used `IP_BOUND_IF` on `en6`, `10.10.10.10`, connected to `lan1`.
+The WAN echo server used `en4`, `10.10.20.2:53535`. It observed NAT source
+`10.10.20.1`, establishing the routed LAN-to-WAN path. Existing nftables
 redirects UDP/53 to local dnsmasq, including queries addressed to an external
 DNS server; UDP/53535 was used for the bound forwarding tests.
 
@@ -43,7 +43,7 @@ Example true-copy event from the second flow:
 
 ```text
 QDMA0 RX16, CRSN=27 (0x1b), SPORT=24 (GDM4), length=66
-IPv4 UDP 192.168.5.120:55306 -> 192.168.6.231:53535
+IPv4 UDP 10.10.10.10:55306 -> 10.10.20.2:53535
 payload prefix: npu-pce-dpi-bound-test
 ```
 
@@ -215,7 +215,7 @@ The payload only runs on hart 5. `run 5` selects plain IFC DPI for UDP/53;
 | bits 31:16 | Existing PPE SRAM slot for the FOE experiment |
 
 FOE modifications require a bound IPv4 UDP entry matching
-`192.168.5.120:55302..55309 -> 192.168.6.231:53535`. The probe saves and verifies
+`10.10.10.10:55302..55309 -> 10.10.20.2:53535`. The probe saves and verifies
 the entry, sets word 10 bit 7, and restores that bit on stop while preserving
 the current entry's other words. The final SHM records contain both snapshots.
 
