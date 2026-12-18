@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,11 +13,17 @@ from tdma_enqueue_lock import TRAMPOLINE, TRAMPOLINE_OFFSET, jump
 LOCKED_SHA256 = 'c2ac0920cf8ba5cf9a3168335ab0557d04cf83afc5090b40afaff207c3140339'
 ENTRY = TRAMPOLINE_OFFSET + len(TRAMPOLINE)
 COUNTERS = 0x3f500
+ABI = COUNTERS + 0x3c
+MAGIC = 0x31595254  # TRY1
+GENERATIONS = COUNTERS + 0x40
 END = 0x40000
 
 
 def build():
-    prefix = os.environ.get('RV32_TOOLCHAIN', 'riscv64-unknown-elf-')
+    prefix = os.environ.get('RV32_TOOLCHAIN')
+    if not prefix:
+        fallback = Path('/workdir/an7581-rv32-toolchain/root/usr/bin/riscv64-unknown-elf-gcc')
+        prefix = str(fallback)[:-3] if fallback.is_file() else 'riscv64-unknown-elf-'
     with tempfile.TemporaryDirectory() as directory:
         elf = Path(directory) / 'retry.elf'
         binary = elf.with_suffix('.bin')
@@ -38,6 +45,8 @@ def candidate(image, code):
     if not code or ENTRY + len(code) > COUNTERS:
         raise ValueError('retry code outside reserved space')
     patched = bytearray(image + code).ljust(END, b'\0')
+    struct.pack_into('<II', patched, COUNTERS, 2, 0xffffffff)
+    struct.pack_into('<I', patched, ABI, MAGIC)
     call = TRAMPOLINE_OFFSET + 0x54
     patched[call:call + 4] = jump(call, ENTRY, 1)
     return bytes(patched)
@@ -49,6 +58,5 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     result = candidate(args.firmware.read_bytes(), build())
-    with args.output.open('xb') as output:
-        output.write(result)
+    args.output.write_bytes(result)
     print(hashlib.sha256(result).hexdigest(), args.output)

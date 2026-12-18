@@ -4,14 +4,14 @@ from pathlib import Path
 import struct
 import unittest
 
-from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV32, UC_HOOK_CODE
+from unicorn import Uc, UC_ARCH_RISCV, UC_MODE_RISCV32, UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn.riscv_const import (UC_RISCV_REG_A0, UC_RISCV_REG_A1, UC_RISCV_REG_A2,
                                  UC_RISCV_REG_A3, UC_RISCV_REG_RA, UC_RISCV_REG_SP)
 
 from pipeline_order import fix_order
 from tdma_enqueue_lock import serialize_enqueue, TRAMPOLINE_OFFSET
 from tdma_length_guard import guard
-from tdma_retry import build, candidate, COUNTERS, END, ENTRY
+from tdma_retry import ABI, GENERATIONS, MAGIC, build, candidate, COUNTERS, END, ENTRY
 
 
 BASE = 0x84000000
@@ -36,10 +36,15 @@ class EnqueueTest(unittest.TestCase):
         machine.mem_write(BASE + TRAMPOLINE_OFFSET, self.image[TRAMPOLINE_OFFSET:])
         machine.mem_map(0x4403f000, 4096)
         machine.mem_write(STATS, struct.pack('<II', 2, 10000))
+        self.generation(3, 2)
+        self.generation(67, 2)
         machine.mem_map(0x54000000, 3000 * 2048)
         for offset in (0x476e, 0x47d6, 0xa82e):
             machine.mem_write(BASE + offset, bytes.fromhex('67800000'))
             machine.hook_add(UC_HOOK_CODE, self.stub, begin=BASE + offset, end=BASE + offset)
+
+    def generation(self, station, value):
+        self.machine.mem_write(0x44000000 + GENERATIONS + 2 * station, struct.pack('<H', value))
 
     def stub(self, machine, address, size, data):
         args = tuple(machine.reg_read(reg) for reg in ARGS)
@@ -90,26 +95,49 @@ class EnqueueTest(unittest.TestCase):
 
     def test_image(self):
         self.assertEqual(len(self.image), END)
-        self.assertEqual(self.image[COUNTERS:], bytes(END - COUNTERS))
+        self.assertEqual(struct.unpack('<II', self.image[COUNTERS:COUNTERS + 8]), (2, 0xffffffff))
+        self.assertEqual(self.image[COUNTERS + 8:ABI], bytes(ABI - (COUNTERS + 8)))
+        self.assertEqual(self.image[ABI:GENERATIONS], struct.pack('<I', MAGIC))
+        self.assertEqual(self.image[GENERATIONS:], bytes(END - GENERATIONS))
         self.assertEqual(self.locked[:TRAMPOLINE_OFFSET], self.image[:TRAMPOLINE_OFFSET])
         for source, code in [(self.image, self.code), (self.locked, b''),
                              (self.locked, bytes(COUNTERS - ENTRY + 1))]:
             with self.assertRaises(ValueError):
                 candidate(source, code)
 
-    def test_lab_scope(self):
-        self.machine.mem_write(STATS, struct.pack('<II', 0, 6))
-        self.packet(1)
+    def test_production_and_budget_modes(self):
+        # Unlimited production mode (remaining == 0xffffffff) never decrements.
+        self.machine.mem_write(STATS, struct.pack('<II', 2, 0xffffffff))
+        self.packet(1, retry=False)
+        self.packet(2, drop=True)
+        self.assertEqual(struct.unpack('<II', self.machine.mem_read(STATS, 8)), (2, 0xffffffff))
+        # Finite budget & mode 0/1/2 compatibility preserved.
+        self.machine.mem_write(STATS, struct.pack('<7I', 0, 5, 0, 0, 0, 0, 0))
+        self.packet(10, sn=200)
         self.machine.mem_write(STATS, struct.pack('<I', 1))
-        self.packet(2)
-        self.packet(3)
+        self.packet(11, sn=200)
+        self.packet(12, sn=200)
         self.machine.mem_write(STATS, struct.pack('<I', 2))
-        self.packet(4, changes={27: 0})
-        self.packet(5, drop=True)
-        self.packet(6, status=-1, sn=100)
-        self.packet(7, sn=100)
-        self.packet(8, sn=100)
-        self.assertEqual(struct.unpack('<7I', self.machine.mem_read(STATS, 28)), (2, 0, 6, 5, 2, 1, 1))
+        self.packet(13, sn=200, drop=True)
+        self.packet(14, status=-1, sn=201)
+        self.packet(15, sn=201)
+        self.packet(16, sn=201)
+        self.assertEqual(struct.unpack('<7I', self.machine.mem_read(STATS, 28)), (2, 0, 5, 5, 2, 1, 1))
+
+    def test_general_protocols(self):
+        # General IPv4 UDP (e.g. QUIC 443), IPv4 TCP (port 5201), and IPv6 traffic.
+        quic = int.from_bytes(struct.pack('!HH', 51234, 443), 'little')
+        self.packet(10, retry=False, sn=300, changes={27: quic})
+        self.packet(11, drop=True, sn=300, changes={27: quic})
+        tcp = int.from_bytes(struct.pack('!HH', 54321, 5201), 'little')
+        self.packet(20, retry=False, sn=301, changes={24: 0x0640, 27: tcp})
+        self.packet(21, drop=True, sn=301, changes={24: 0x0640, 27: tcp})
+        # IPv6 (EtherType 0x86dd, version 6)
+        self.packet(30, retry=False, sn=302, length=128, changes={21: 0xdd860000, 22: 0x60, 24: 0x1140, 27: tcp})
+        self.packet(31, drop=True, sn=302, length=128, changes={21: 0xdd860000, 22: 0x60, 24: 0x1140, 27: tcp})
+        # Short IPv6 (< 54 bytes) passes through safely.
+        self.packet(32, retry=False, sn=303, length=48, changes={21: 0xdd860000, 22: 0x60})
+        self.packet(33, sn=303, length=48, changes={21: 0xdd860000, 22: 0x60})
 
     def test_guards(self):
         for slot in (0, 2999, 3000, 65535):
@@ -129,6 +157,131 @@ class EnqueueTest(unittest.TestCase):
         self.packet(40, 2)
         self.packet(40, 1)
 
+    def test_bypass_failure_accounting(self):
+        for i, change in enumerate((dict(changes={24: 0x0140}), dict(ring=1), dict(offset=66),
+                                    dict(changes={2: 0x806000}))):
+            self.packet(i, status=-1, **change)
+        self.assertEqual(struct.unpack('<5I', self.machine.mem_read(STATS + 8, 20)), (4, 0, 0, 0, 4))
+
+    def test_missing_middle(self):
+        # The next valid middle has identical header words. It must never
+        # publish its success for a bypassed, failed subframe.
+        for sn, change in enumerate((dict(offset=66), dict(ring=1), dict(changes={2: 0x806000})), 100):
+            self.packet(10, 3, retry=False, sn=sn)
+            self.packet(10, 2, retry=False, status=-1, sn=sn, **change)
+            self.packet(10, 2, retry=False, sn=sn)
+            self.packet(10, 1, retry=False, sn=sn)
+            self.packet(20, 3, drop=True, sn=sn)
+            self.packet(20, 2, sn=sn)
+            self.packet(20, 2, sn=sn)
+            self.packet(20, 1, sn=sn)
+            for fmt in (3, 2, 2, 1):
+                self.packet(30, fmt, drop=True, sn=sn)
+
+    def test_interleaved_aggregates(self):
+        self.packet(10, 3, retry=False)
+        self.packet(10, 3, retry=False, station=67)
+        self.packet(10, 2, retry=False)
+        self.packet(10, 1, retry=False, station=67)
+        for station in (3, 67):
+            self.packet(20, 3, drop=True, station=station)
+            self.packet(20, 2, station=station)
+            self.packet(20, 1, station=station)
+
+    def test_retry_gap_and_recovery(self):
+        for fmt in (3, 2, 2, 1):
+            self.packet(10, fmt, retry=False)
+        self.packet(20, 3, drop=True)
+        self.packet(20, 2, changes={2: 0x806000})
+        self.packet(20, 2)
+        self.packet(20, 1)
+        for fmt in (3, 2, 2, 1):
+            self.packet(30, fmt, drop=True)
+
+    def test_history_collision(self):
+        self.packet(10, sn=908, retry=False)
+        self.packet(11, sn=964, retry=False)
+        self.packet(12, sn=908, drop=True)
+        self.packet(13, sn=964, drop=True)
+        self.packet(14, sn=1020, retry=False)
+        self.packet(15, sn=964, drop=True)
+        self.packet(16, sn=908)
+
+    def test_station_generation(self):
+        self.packet(1, retry=False)
+        self.packet(2, station=67, retry=False)
+        self.generation(3, 3)
+        self.packet(3)
+        self.packet(4)
+        self.generation(3, 4)
+        self.packet(5)
+        self.packet(6, drop=True)
+        self.packet(7, station=67, drop=True)
+        for generation in (0, 65535):
+            self.generation(3, generation)
+            self.packet(8)
+            self.packet(9)
+        self.generation(150, 65534)
+        self.packet(10, station=150)
+        self.packet(11, station=150, drop=True)
+        self.packet(12, station=151)
+        self.packet(13, station=151)
+
+    def test_rekey_before_suppression(self):
+        reads = []
+
+        def change_key(machine, access, address, size, value, data):
+            reads.append(address)
+            if len(reads) == 2:
+                self.generation(3, 3)
+
+        word = 0x44000000 + GENERATIONS + 2 * 3
+        self.machine.hook_add(UC_HOOK_MEM_READ, change_key, begin=word, end=word + 1)
+        self.packet(1, retry=False)
+        self.assertEqual(reads, [word])
+        reads.clear()
+        self.packet(2)
+        self.assertEqual(reads, [word, word])
+        self.generation(3, 4)
+        self.packet(3)
+        self.packet(4, drop=True)
+
+    def test_rekey_inside_aggregate(self):
+        self.packet(10, 3, retry=False)
+        self.packet(10, 1, retry=False)
+        self.packet(11, 3, drop=True)
+        self.generation(3, 4)
+        self.packet(11, 1)
+        self.packet(12, 3)
+        self.packet(12, 1)
+        self.packet(13, 3, drop=True)
+        self.packet(13, 1, drop=True)
+
+    def test_aggregate_shape(self):
+        self.packet(10, retry=False)
+        self.packet(11, 3)
+        self.packet(11, 1)
+        self.packet(12, 3, drop=True)
+        self.packet(12, 2)
+        self.packet(12, 1)
+        self.packet(13)
+
+    def test_subframe_identity(self):
+        ports = int.from_bytes(struct.pack('!HH', 47661, 48661), 'little')
+        self.packet(10, retry=False)
+        self.packet(11, changes={27: ports})
+        self.packet(12, changes={27: ports}, drop=True)
+        self.packet(13, changes={27: ports}, length=294)
+        self.packet(14, changes={27: ports, 25: 1}, length=294)
+        self.packet(15, changes={27: ports, 25: 1, 26: 1}, length=294)
+
+    def test_slot_alias(self):
+        self.packet(10, retry=False)
+        self.packet(11, pool=0x54000800)
+        self.packet(12, pool=0x14000000)
+        self.packet(13, offset=78, changes={0: 0x1000016f})
+        self.packet(14, pool=0x54000000, drop=True)
+
     def test_clock_and_identity(self):
         self.packet(0xfffffff0, retry=False)
         self.packet(2, drop=True)
@@ -143,10 +296,22 @@ class EnqueueTest(unittest.TestCase):
         self.packet(100008, pn=0x20203040507)
         self.packet(100009, pn=0x20203040507, drop=True)
 
+    def test_power_management_transition(self):
+        for fmt in (3, 2, 2, 1):
+            self.packet(10, fmt, changes={6: 0xd188})
+        for fmt in (3, 2, 2, 1):
+            self.packet(20, fmt, drop=True)
+        self.packet(30, changes={6: 0xc188})
+        self.packet(40, changes={6: 0xd988}, drop=True)
+        self.packet(50, changes={6: 0xd188})
+        self.packet(60, changes={6: 0xdd88})
+        self.packet(70, changes={6: 0x9988})
+        self.packet(80, changes={6: 0xd988}, pn=123)
+
     def test_bypass(self):
         for index, value in [(0, 367), (1, 0x80045803), (2, 0x80006000), (3, 0x20000),
-                             (6, 0xcd88), (8, 1), (21, 0xdd860000), (22, 0x46),
-                             (23, 0x00201234), (24, 0x640), (28, 0)]:
+                             (6, 0xcd88), (8, 1), (21, 0x06080000), (22, 0x46),
+                             (23, 0x00201234), (24, 0x0140)]:
             with self.subTest(index=index):
                 self.packet(1, retry=False)
                 self.packet(2, changes={index: value})
@@ -157,7 +322,7 @@ class EnqueueTest(unittest.TestCase):
 
     def test_mixed_aggregate(self):
         for stamp in (2602237658, 2602239096):
-            self.packet(stamp, 3, changes={24: 0x640})
+            self.packet(stamp, 3, changes={24: 0x0140})
             for fmt in (2, 2, 1):
                 self.packet(stamp, fmt, drop=stamp == 2602239096)
         for stamp in (100, 200):
