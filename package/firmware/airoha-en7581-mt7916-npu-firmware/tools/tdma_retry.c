@@ -31,7 +31,7 @@ struct decision {
 };
 
 static inline struct decision inspect_rx(struct reception *history,
-					volatile const uint32_t *rx, unsigned length,
+					volatile const uint32_t *rx, unsigned length, unsigned ring,
 					uint32_t *previous, uint32_t *volatile *continuation)
 {
 	struct decision pass = { 0 };
@@ -41,7 +41,7 @@ static inline struct decision inspect_rx(struct reception *history,
 
 	if (length < 42 || length > SLOT_BYTES - FRAME_OFFSET ||
 	    (rx[0] & 0xf800ffff) != (0x10000000 | (length + FRAME_OFFSET)) ||
-	    (rx[1] & 0x9ffff800) != 0x80047800 ||
+	    (rx[1] & 0x9ffff800) != (0x80047800 | (ring << 28)) ||
 	    (rx[2] & 0xbfa0e000) != 0x6000 ||
 	    (rx[3] & 0x64030000) != 0x10000)
 		return pass;
@@ -65,7 +65,7 @@ static inline struct decision inspect_rx(struct reception *history,
 		return pass;
 
 	high |= (seq & 0xfff0) | (seq >> 16);
-	pair = &history[2 * (((seq >> 4) ^ station ^ (seq >> 16)) % (HISTORY_SIZE / 2))];
+	pair = &history[2 * (((seq >> 4) ^ station ^ (seq >> 16) ^ ring) % (HISTORY_SIZE / 2))];
 	for (entry = pair; entry < pair + 2; entry++)
 		if (entry->pn_low == low && entry->pn_high_seq_tid == high &&
 		    entry->station == station && entry->generation == generation)
@@ -106,10 +106,10 @@ static inline struct decision inspect_rx(struct reception *history,
 		*continuation = pass.slot + 1;
 	{
 		uint32_t eth = rx[21] >> 16;
+		uint8_t protocol = rx[24] >> 8;
 		int is_v4 = (eth == 8u && (rx[22] & 255u) == 0x45u &&
 			     !(rx[23] & 0xff3f0000u) &&
-			     ((rx[24] & 0xff00u) == 0x1100u ||
-			      (rx[24] & 0xff00u) == 0x0600u));
+			     (protocol == 1 || protocol == 17 || protocol == 6));
 		int is_v6 = (eth == 0xdd86u && (rx[22] & 0xf0u) == 0x60u &&
 			     length >= 54u);
 
@@ -182,10 +182,10 @@ int retry_enqueue(unsigned id, unsigned length, unsigned addr, unsigned ring)
 		stats->last_length = rx[0] & 65535;
 		stats->last_groups = rx[1] & 0xf800;
 	}
-	if (ring || (addr != base + FRAME_OFFSET &&
+	if (ring > 1 || (addr != base + FRAME_OFFSET &&
 		     addr != base - 0x40000000u + FRAME_OFFSET))
 		goto enqueue;
-	result = inspect_rx(history, rx, length, previous, &stats->continuation);
+	result = inspect_rx(history, rx, length, ring, previous, &stats->continuation);
 	if (result.slot) {
 		stats->eligible++;
 		if (result.duplicate) {

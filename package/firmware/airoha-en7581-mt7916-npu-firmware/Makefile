@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airoha-en7581-mt7916-npu-firmware
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_CONFIG_DEPENDS:=CONFIG_AIROHA_MT7916_TDMA_LENGTH_GUARD
 PKG_CONFIG_DEPENDS+=CONFIG_AIROHA_MT7916_PIPELINE_ORDER
@@ -48,12 +48,12 @@ define Package/airoha-en7581-mt7916-npu-firmware/config
 		  Reject invalid buffer IDs and descriptor lengths. The trampoline
 		  occupies reserved instruction memory above the per-core stacks.
 	config AIROHA_MT7916_TDMA_RETRY_DEDUP
-		bool "Suppress duplicate protected Wi-Fi RX retries before TDMA0"
+		bool "Suppress duplicate protected Wi-Fi RX retries on both TDMA rings"
 		depends on AIROHA_MT7916_TDMA_ENQUEUE_LOCK
 		default y
 		help
-		  Drop duplicate protected QoS RX retries (IPv4 TCP/UDP and IPv6)
-		  inside the TDMA0 enqueue trampoline, gated by per-WCID key
+		  Drop duplicate protected QoS RX retries (IPv4 TCP/UDP/ICMP and IPv6)
+		  inside the TDMA enqueue trampoline, gated by per-WCID key
 		  generations maintained by mt7915e.
 endef
 

@@ -1,4 +1,4 @@
-"""Build the optional CT TDMA0 RX retry experiment outside the package build."""
+"""Build the protected RX retry filter for the two CT TDMA rings."""
 import argparse
 import hashlib
 import os

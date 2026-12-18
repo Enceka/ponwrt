@@ -21,6 +21,30 @@ class DeliveryTest(unittest.TestCase):
             live.verify_delivery(2, Counter([0, 1]), dict(eligible=3, matches=1, drops=0))
 
 
+class ProductionTest(unittest.TestCase):
+    def test_delivery_with_background_traffic(self):
+        from test_tdma_delivery import verify_production
+        stats = dict(inspected=50, eligible=40, probes=7, matches=3, drops=3, failures=0)
+        verify_production(3, Counter([0, 1, 2]), stats)
+        for packets in ([0, 0, 2], [0, 1, 2, 2], [0, 1, 3]):
+            with self.assertRaises(RuntimeError):
+                verify_production(3, Counter(packets), stats)
+        for key, value in [('inspected', 39), ('eligible', 2), ('probes', 2), ('drops', 2), ('failures', 1)]:
+            with self.assertRaises(RuntimeError):
+                verify_production(3, Counter([0, 1, 2]), dict(stats, **{key: value}))
+
+    @patch('test_tdma_delivery.remote')
+    def test_read_only_counters(self, remote):
+        from test_tdma_delivery import production_counters
+        remote.return_value = '2 0xffffffff 10 9 1 1 0 4'
+        self.assertEqual(production_counters()['probes'], 4)
+        self.assertNotIn('32 0', remote.call_args.args[0])
+        for invalid in ('1 0xffffffff', '2 100', '0 0'):
+            remote.return_value = invalid + ' 10 9 1 1 0 4'
+            with self.assertRaises(RuntimeError):
+                production_counters()
+
+
 class ControlTest(unittest.TestCase):
     def setUp(self):
         self.commands = []

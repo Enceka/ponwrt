@@ -139,6 +139,15 @@ class EnqueueTest(unittest.TestCase):
         self.packet(32, retry=False, sn=303, length=48, changes={21: 0xdd860000, 22: 0x60})
         self.packet(33, sn=303, length=48, changes={21: 0xdd860000, 22: 0x60})
 
+    def test_icmp_retries(self):
+        for ring in (0, 1):
+            echo = {1: 0x80047803 | ring << 28, 24: 0x0140, 27: 8, 28: 0x0100abcd}
+            self.packet(10, ring=ring, length=90, retry=False, changes=echo)
+            self.packet(11, ring=ring, length=90, changes=echo, drop=True)
+            self.packet(12, ring=ring, length=90, changes={**echo, 28: 0x0200abcd})
+            self.packet(13, ring=ring, length=90, changes={**echo, 23: 0x00201234})
+            self.packet(14, ring=ring, length=90, changes={**echo, 23: 0x00201234})
+
     def test_guards(self):
         for slot in (0, 2999, 3000, 65535):
             for length in (0, 1, 41, 1975, 2047, 2048):
@@ -149,6 +158,29 @@ class EnqueueTest(unittest.TestCase):
         self.packet(14, drop=True, slot=2999)
         self.packet(15, drop=True, pool=0x54000000)
 
+    def test_second_band_retries(self):
+        band1 = dict(ring=1, changes={1: 0x90047803})
+        self.packet(1, retry=False)
+        self.packet(2, **band1)
+        self.packet(3, drop=True)
+        self.packet(4, drop=True, **band1)
+        self.packet(5, ring=1)
+        self.packet(6, changes={1: 0x90047803})
+        self.packet(7, ring=2, changes={1: 0xa0047803})
+        self.generation(3, 3)
+        self.packet(8, **band1)
+        self.generation(3, 4)
+        self.packet(9, **band1)
+        self.packet(10, drop=True, **band1)
+        self.assertEqual(struct.unpack('<5I', self.machine.mem_read(STATS + 8, 20)), (10, 6, 3, 3, 0))
+
+    def test_second_band_aggregate(self):
+        for stamp in (1, 2, 3):
+            for index, fmt in enumerate((3, 2, 2, 1)):
+                self.packet(stamp, fmt, ring=1, changes={1: 0x90047803},
+                            status=-1 if stamp == 1 and index == 1 else 0,
+                            drop=stamp == 3 or (stamp == 2 and index != 1))
+
     def test_partial_enqueue(self):
         for stamp in (10, 20, 30):
             for index, fmt in enumerate((3, 2, 2, 1)):
@@ -158,7 +190,7 @@ class EnqueueTest(unittest.TestCase):
         self.packet(40, 1)
 
     def test_bypass_failure_accounting(self):
-        for i, change in enumerate((dict(changes={24: 0x0140}), dict(ring=1), dict(offset=66),
+        for i, change in enumerate((dict(changes={24: 0x2f40}), dict(ring=1), dict(offset=66),
                                     dict(changes={2: 0x806000}))):
             self.packet(i, status=-1, **change)
         self.assertEqual(struct.unpack('<5I', self.machine.mem_read(STATS + 8, 20)), (4, 0, 0, 0, 4))
@@ -311,7 +343,7 @@ class EnqueueTest(unittest.TestCase):
     def test_bypass(self):
         for index, value in [(0, 367), (1, 0x80045803), (2, 0x80006000), (3, 0x20000),
                              (6, 0xcd88), (8, 1), (21, 0x06080000), (22, 0x46),
-                             (23, 0x00201234), (24, 0x0140)]:
+                             (23, 0x00201234), (24, 0x2f40)]:
             with self.subTest(index=index):
                 self.packet(1, retry=False)
                 self.packet(2, changes={index: value})
@@ -321,8 +353,12 @@ class EnqueueTest(unittest.TestCase):
         self.packet(6, changes={28: 0xabcd0000})
 
     def test_mixed_aggregate(self):
+        for stamp in (1, 2):
+            for fmt, proto in ((3, 0x0640), (2, 0x0140), (1, 0x1140)):
+                self.packet(stamp, fmt, sn=777, ring=1, retry=stamp == 2,
+                            changes={1: 0x90047803, 24: proto}, drop=stamp == 2)
         for stamp in (2602237658, 2602239096):
-            self.packet(stamp, 3, changes={24: 0x0140})
+            self.packet(stamp, 3, changes={24: 0x2f40})
             for fmt in (2, 2, 1):
                 self.packet(stamp, fmt, drop=stamp == 2602239096)
         for stamp in (100, 200):

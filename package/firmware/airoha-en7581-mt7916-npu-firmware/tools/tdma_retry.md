@@ -1,10 +1,18 @@
-# HG5585F CT TDMA0 retry experiment
+# HG5585F CT protected RX retry filter
+
+The firmware package builds the filter when `CONFIG_AIROHA_MT7916_TDMA_RETRY_DEDUP` is enabled. The production image starts with mode 2 and an unlimited budget (`0xffffffff`). The 98K firmware delivers 2.4 GHz through ring 0 and 5 GHz through ring 1. The RXD1 band bit must match the ring. Unknown rings and inconsistent descriptors bypass suppression. Including the ring in the hash selects different sets for identical identities on the two bands. With 28 sets, toggling the low bit before taking the remainder always changes the set.
+
+The per-WCID generation, protected QoS, sequence, TID, PN, timestamp, subframe position and successful enqueue checks apply to both bands. Eligible IPv4 packets include ICMP, TCP and UDP. IPv4 fragments bypass suppression. Use `python3 -B -m unittest test_tdma_retry` to execute the compiled RV32 trampoline. The tests cover ring mismatches, cross-band isolation, key transitions, mixed protocols and partial A-MSDU delivery. The binary must fit between `ENTRY` and `COUNTERS`.
+
+For a live check with the production filter running, use `test_tdma_delivery.py` in `target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant`. The historical experiments below used different packet filters and runtime controls.
+
+## Original TDMA0 experiment
 
 The 2.4 GHz HE20 AP delivered some protected QoS retries twice under a four-stream TCP upload. Both copies were present in completed TDMA0 descriptors before PPE forwarding. The host RX test alone misses hardware-bound traffic.
 
 This standalone experiment runs inside the existing lock 10 trampoline. It uses the buffer ID to access uncached RX data. On CT the enqueue pointer uses the `0x54` alias and the completed descriptor uses the `0x94` physical address. A 293-byte probe started 74 bytes into a 2048-byte slot with RXD length 367 and groups `0x7800`.
 
-Use `RV32_TOOLCHAIN` for the prefix of a GNU RV32-capable toolchain. Run `python3 -B -m unittest test_tdma_retry` with Unicorn installed. For a split build, save the bytes returned by `tdma_retry.build()` on the compiler host and set `TDMA_RETRY_CODE` to that file on the test host. The emulator executes the lock trampoline and candidate with stubbed lock, unlock and enqueue calls. `python3 -B tdma_retry.py LOCKED_IMAGE OUTPUT` requires the exact package output with all three standard options enabled. The regular package build never invokes this generator.
+Use `RV32_TOOLCHAIN` for the prefix of a GNU RV32-capable toolchain. Run `python3 -B -m unittest test_tdma_retry` with Unicorn installed. For a split build, save the bytes returned by `tdma_retry.build()` on the compiler host and set `TDMA_RETRY_CODE` to that file on the test host. The emulator executes the lock trampoline and candidate with stubbed lock, unlock and enqueue calls. `python3 -B tdma_retry.py LOCKED_IMAGE OUTPUT` expects the image after the length guard, pipeline ordering and enqueue lock passes. The package runs this step when retry suppression is enabled.
 
 The lab image boots disabled. The software state at offset `0x3f500` in that image contains 32-bit words for mode, remaining calls, inspected calls, eligible probes, matches, drops, enqueue failures, 293-byte observations and the last observed ring, offset, address high byte, RX length and groups. Mode 1 observes and mode 2 suppresses matches until the call budget runs out. Restrict use to an isolated CT with the matching image. The accepted UDP source ports are 47600 through 47679 with destination equal to source plus 1000.
 
