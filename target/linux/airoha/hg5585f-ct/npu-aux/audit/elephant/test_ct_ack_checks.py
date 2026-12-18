@@ -5,9 +5,59 @@ from unittest.mock import patch
 import test_ct_ack as ack
 from test_sqm_load import NAT, WAN, streams
 from test_sqm_oneway import mixed_paths
+from test_sqm_reversals import association, verify_paths
 
 
 class ReplyPathTest(unittest.TestCase):
+    def test_bidirectional_reversal_paths(self):
+        up = dict(pse=1, qid=1, meter=127, channel=2)
+        down = dict(pse=3, qid=0, meter=64, channel=9)
+        pair = dict(up=up, down=down)
+        rows = [[pair] * 4 for _ in range(7)]
+        verify_paths(rows, 2, hardware=True, band='5')
+        with self.assertRaises(RuntimeError):
+            verify_paths(rows, 2, hardware=True, band='2.4')
+        with self.assertRaises(RuntimeError):
+            verify_paths(rows, 2)
+        for wrong in [dict(up=up), dict(down=down), dict(pair, up=dict(up, qid=3)),
+                      dict(pair, down=dict(down, channel=8))]:
+            with self.assertRaises(RuntimeError):
+                verify_paths([[wrong] * 4] * 7, 2, hardware=True, band='5')
+        rows[3][2] = dict(pair, down=dict(down, gen=2))
+        with self.assertRaises(RuntimeError):
+            verify_paths(rows, 2, hardware=True)
+
+    @patch('test_sqm_reversals.remote')
+    @patch('test_sqm_reversals.subprocess.check_output')
+    def test_reversal_association(self, ifconfig, remote):
+        mac = '02:12:34:56:78:90'
+        ifconfig.return_value = 'ether ' + mac + '\n'
+        remote.return_value = 'authorized:\tyes\n'
+        for band, interface in [('2.4', 'phy0-ap0'), ('5', 'phy1-ap0')]:
+            self.assertEqual(association(band), mac)
+            remote.assert_called_with(f'iw dev {interface} station get {mac}')
+        remote.return_value = 'authorized:\tno\n'
+        with self.assertRaises(RuntimeError):
+            association('5')
+
+    def test_same_socket_reversal_paths(self):
+        up = {'up': dict(pse=1, qid=1, meter=127, gen=1)}
+        down = {'down': dict(pse=3, qid=0, meter=64, gen=2)}
+        steady = [up, up]
+        all_up, mixed, held = steady + [up, up], steady + [down, down], steady + [{}, {}]
+        rows = [all_up, mixed, all_up, held, held, held, all_up]
+        verify_paths(rows, 2)
+        for phase, wrong in [(0, held), (1, all_up), (2, held), (3, mixed),
+                             (4, all_up), (5, [{}, up, up, {}]), (6, held),
+                             (6, steady + [up, {'up': dict(up['up'], qid=3)}]),
+                             (5, [up, {'up': dict(up['up'], gen=2)}, {}, {}])]:
+            trial = rows.copy()
+            trial[phase] = wrong
+            with self.assertRaises(RuntimeError):
+                verify_paths(trial, 2)
+        with self.assertRaises(RuntimeError):
+            verify_paths(rows[:-1], 2)
+
     def test_adaptive_thresholds(self):
         stats = [dict(samples=4, up_rate=8000, up_air=64000, down_rate=3200, down_air=32000)
                  for _ in range(6)]
@@ -91,6 +141,19 @@ class ReplyPathTest(unittest.TestCase):
 
         self.assertEqual(set(verify([up], True)[41000]), {'up'})
         self.assertEqual(set(verify([up, down])[41000]), {'up', 'down'})
+        server['start']['connected'][0]['remote_port'] = 51001
+        translated = down.replace(f'{NAT}:41000', f'{NAT}:51001')
+        rows = streams([translated], report, server, lan, 5600, True, 1, download_only=True)
+        self.assertEqual(set(rows[41000]), {'down'})
+        with self.assertRaises(RuntimeError):
+            streams([down], report, server, lan, 5600, True, 1, download_only=True)
+        for invalid in (translated.replace(f'{lan}:41000', f'{lan}:41001'),
+                        translated.replace(f'{NAT}:51001', f'{NAT}:invalid')):
+            with self.assertRaisesRegex(RuntimeError, 'invalid NAT mapping'):
+                streams([invalid], report, server, lan, 5600, True, 1, download_only=True)
+        with self.assertRaisesRegex(RuntimeError, 'conflicting offload directions'):
+            streams([translated], report, server, lan, 5600, True, 1, software_reply=True, download_only=True)
+        server['start']['connected'][0]['remote_port'] = 41000
         for rows, sw in [([up], False), ([up, down], True), ([], True),
                          ([up.replace('1100', '1300')], True)]:
             with self.assertRaises(RuntimeError):

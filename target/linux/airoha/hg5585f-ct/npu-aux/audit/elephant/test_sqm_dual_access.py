@@ -51,6 +51,10 @@ def uplink_window(first, last):
 
 
 def simultaneous(listener, senders, stack):
+    # All connects precede the first accept. On Darwin a backlog of four
+    # left the last two WAN peers with frozen TSvals and stalled recovery
+    # after a single lost segment. Leave room for the full burst (up to 8).
+    listener.listen(32)
     for sender in senders:
         sender.setblocking(False)
         check(sender.connect_ex(listener.getsockname()) in (0, errno.EINPROGRESS), 'TCP connect failed')
@@ -94,11 +98,12 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
             return sock
 
         listener = channel('en4', WAN, load)
-        listener.listen(count)
         pairs, local, public = [], [], []
         senders = [channel(nic, lan, 0) for _ in range(count)]
         if step:
             connections = simultaneous(listener, senders, stack)
+        else:
+            listener.listen(count)
         for index, sender in enumerate(senders):
             if step:
                 receiver, peer = connections[index]

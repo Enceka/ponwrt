@@ -78,10 +78,16 @@ def policy(state, base, game, wifi):
             (rows['down']['qid'], rows['down']['meter']) == ((0, 127 if game else 70) if wifi else (q, 127)))
 
 
-def streams(lines, report, server, lan, port, wifi, count, *, software_reply=False):
+def streams(lines, report, server, lan, port, wifi, count, *, software_reply=False, download_only=False,
+            down_meter=64):
     local = report['start']['connected']
     public = server['start']['connected']
-    directions = ('up',) if software_reply else ('up', 'down')
+    check(not (software_reply and download_only), 'conflicting offload directions')
+    directions = ('up', 'down')
+    if software_reply:
+        directions = ('up',)
+    elif download_only:
+        directions = ('down',)
     check(len(local) == len(public) == count and len(lines) == len(directions) * count,
           ('incomplete TCP pairs', len(lines), count, directions))
     ports = {s['remote_port'] for s in public if s['remote_host'] == NAT and s['local_host'] == WAN}
@@ -89,15 +95,23 @@ def streams(lines, report, server, lan, port, wifi, count, *, software_reply=Fal
     for stream in local:
         check(stream['local_host'] == lan and stream['remote_host'] == WAN, stream)
         src = stream['local_port']
-        prefix = f'orig={lan}:{src}->{WAN}:{port} new={NAT}:'
-        translated, = [int(line.split(prefix)[1].split('->')[0]) for line in lines if prefix in line]
+        if download_only:
+            prefix = f'orig={WAN}:{port}->{NAT}:'
+            suffix = f' new={WAN}:{port}->{lan}:{src} '
+            matches = [line.split(prefix, 1)[1].split()[0] for line in lines
+                       if prefix in line and suffix in line]
+        else:
+            prefix = f'orig={lan}:{src}->{WAN}:{port} new={NAT}:'
+            matches = [line.split(prefix, 1)[1].split('->', 1)[0] for line in lines if prefix in line]
+        check(len(matches) == 1 and matches[0].isdigit(), ('invalid NAT mapping', src, matches))
+        translated = int(matches[0])
         check(translated in ports, 'missing WAN peer')
         ports.remove(translated)
         rows = bindings(lines, src, translated, port, lan)
         check(set(rows) == set(directions), ('unexpected binding directions', rows))
         for side in directions:
             row = rows[side]
-            expected = (1, 1, 127) if side == 'up' else (3, 0, 64) if wifi else (9, 1, 127)
+            expected = (1, 1, 127) if side == 'up' else (3, 0, down_meter) if wifi else (9, 1, 127)
             check((row['pse'], row['qid'], row['meter']) == expected, (side, row))
         pairs[src] = rows
     return pairs

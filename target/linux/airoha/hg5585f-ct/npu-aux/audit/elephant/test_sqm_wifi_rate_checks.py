@@ -8,6 +8,7 @@ import test_sqm_flight as flight
 import test_sqm_dual_access as upload
 import test_sqm_oneway as probes
 import test_sqm_wifi_rate as wifi
+import test_sqm_reversals as reversals
 
 
 class MeasurementTest(unittest.TestCase):
@@ -103,6 +104,7 @@ class FlightTest(unittest.TestCase):
                 listener.accept.side_effect = [(a, 100), (b, 101)]
                 if second == b'\x00':
                     result = upload.simultaneous(listener, senders, stack)
+                    listener.listen.assert_called_once_with(32)
                     self.assertEqual(result, {0: (b, 101), 1: (a, 100)})
                 else:
                     with self.assertRaises(RuntimeError):
@@ -110,6 +112,33 @@ class FlightTest(unittest.TestCase):
 
 
 class ScopeTest(unittest.TestCase):
+    def test_reversal_loss_scope(self):
+        peer = (reversals.NAT, 50123)
+        rule = reversals.loss_rule(6243, peer)
+        self.assertIn('hook ingress device "lan4"', rule)
+        self.assertIn(f'ip saddr {reversals.WAN} ip daddr {peer[0]} tcp sport 6243 tcp dport 50123 '
+                      'ip length 1500 numgen inc mod 1000000000 0 counter drop', rule)
+        self.assertIn("trap 'nft delete table netdev ct_reversal_loss || exit 1' EXIT", rule)
+        for load, addr in [(6199, peer), (6300, peer), (6243, (reversals.WAN, 50123)),
+                           (6243, (peer[0], 22)), (6243, (peer[0], '50123'))]:
+            with self.assertRaises(RuntimeError):
+                reversals.loss_rule(load, addr)
+
+    @patch.object(reversals, 'remote')
+    @patch.object(reversals, 'socket_counts')
+    @patch('builtins.print')
+    def test_reversal_recovery(self, _, counters, remote):
+        sender = Mock()
+        sender.getpeername.return_value = (reversals.NAT, 50123)
+        for drops, delta in [(0, 1448), (2, 1448), (1, 0), (1, 1448)]:
+            remote.return_value = f'counter packets {drops} bytes {drops * 1500} drop'
+            counters.side_effect = [dict(retransmit_bytes=n) for n in (1448, 1448 + delta)]
+            if drops == 1 and delta:
+                reversals.check_recovery(sender, 6243)
+            else:
+                with self.assertRaises(RuntimeError):
+                    reversals.check_recovery(sender, 6243)
+
     def test_first_tuple_and_retries(self):
         rule = wifi.syn_control('10.10.10.20', 5630, keep_first=True)
         self.assertLess(rule.index('tcp sport @first return'), rule.index('ip saddr @seen counter'))
