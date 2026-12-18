@@ -5,7 +5,8 @@ PKG_VERSION:=3
 PKG_RELEASE:=34
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Enceka <enceka@yeah.net>
-PKG_FILE_DEPENDS:=$(TOPDIR)/target/linux/airoha/hg5585f-ct/npu-aux/audit/npu_audit_abi.h
+NPU_AUDIT_ABI:=$(TOPDIR)/target/linux/airoha/an7581/npu-aux/audit/npu_audit_abi.h
+PKG_FILE_DEPENDS:=$(NPU_AUDIT_ABI)
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -29,7 +30,7 @@ endef
 
 define Build/Prepare
 	$(call Build/Prepare/Default)
-	$(CP) $(TOPDIR)/target/linux/airoha/hg5585f-ct/npu-aux/audit/npu_audit_abi.h $(PKG_BUILD_DIR)/
+	$(CP) $(NPU_AUDIT_ABI) $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

@@ -12,7 +12,7 @@ import zlib
 def main():
     package = Path(__file__).resolve().parents[1]
     abi = Path(os.environ['AUDIT_ABI_DIR']) if 'AUDIT_ABI_DIR' in os.environ else (
-        package.parents[3] / 'target/linux/airoha/hg5585f-ct/npu-aux/audit')
+        package.parents[3] / 'target/linux/airoha/an7581/npu-aux/audit')
     with tempfile.TemporaryDirectory(prefix='audit-cli-') as directory:
         root = Path(directory)
         aux = root / 'airoha_npu_aux'

@@ -4,7 +4,7 @@ The firmware package builds the filter when `CONFIG_AIROHA_MT7916_TDMA_RETRY_DED
 
 The per-WCID generation, protected QoS, sequence, TID, PN, timestamp, subframe position and successful enqueue checks apply to both bands. Eligible IPv4 packets include ICMP, TCP and UDP. IPv4 fragments bypass suppression. Use `python3 -B -m unittest test_tdma_retry` to execute the compiled RV32 trampoline. The tests cover ring mismatches, cross-band isolation, key transitions, mixed protocols and partial A-MSDU delivery. The binary must fit between `ENTRY` and `COUNTERS`.
 
-For a live check with the production filter running, use `test_tdma_delivery.py` in `target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant`. The historical experiments below used different packet filters and runtime controls.
+For a live check with the production filter running, use `test_tdma_delivery.py` in `target/linux/airoha/an7581/npu-aux/tests/sqm`. The historical experiments below used different packet filters and runtime controls.
 
 ## Original TDMA0 experiment
 
@@ -20,7 +20,7 @@ The candidate checks the address against both known aliases of the exact slot at
 
 ## Station and key transitions
 
-Pair this image with `144-mt7915-98k-tdma-retry-epoch.patch` in the CT audit `wed-txs` directory, applied directly after mt76 patch 141. The driver checks the 98K mapping, band 0 and the TRY1 tag at offset `0x3f53c`. The driver owns one little-endian halfword at `0x3f540 + 2 * WCID` for each WCID from 1 to 150. Zero or an odd generation bypasses matching. The unmodified driver leaves the table zero. Do not edit the table from userspace.
+Pair this image with `144-mt7915-98k-tdma-retry-epoch.patch` in the `target/linux/airoha/an7581/npu-aux/experiments/wed-txs` directory, applied directly after mt76 patch 141. The driver checks the 98K mapping, band 0 and the TRY1 tag at offset `0x3f53c`. The driver owns one little-endian halfword at `0x3f540 + 2 * WCID` for each WCID from 1 to 150. Zero or an odd generation bypasses matching. The unmodified driver leaves the table zero. Do not edit the table from userspace.
 
 The driver pauses matching on slot allocation, deauthorization, removal, NPU stop/start and before a pairwise key change. An authorized station with a successfully installed pairwise key gets a new positive even generation. Failed installation and key removal leave the slot paused. After 65534 the next pause saturates at 65535 until firmware reload. This preserves the existing 98K BA windows. RV32 reads the generation again on a matching Retry before deciding to drop. The second read limits races with the driver. Outstanding descriptors carry no generation, so test draining across key changes on hardware before expanding scope.
 
@@ -39,7 +39,7 @@ The test FIT used the CT r44 kernel, DTB and root filesystem. The only file chan
 | TRY1 RV32 | `b7f01aec1633b89e4e5f9653684db9140cca522b3ac4079af4324cd6775790ff` |
 | TRY1 mt7915e | `4872507b3b417df9e62fb547ea50f9c13e94e49f036122f14235aba6f2805ef1` |
 
-The CT booted with TRY1 disabled, WED attached and the 98K direct fast pipeline enabled. WCID 3 started at generation 2. Use the CT audit `elephant` directory and the target OpenWrt cross compiler. Check the actual station slot before substituting the WCID. Run each command separately with one station on phy0, en6 management, en0 Wi-Fi and en4 WAN. The direct receiver runs from a temporary file on the CT. Omitting `--sink` selects the WAN path and checks the two hardware rows around the load.
+The CT booted with TRY1 disabled, WED attached and the 98K direct fast pipeline enabled. WCID 3 started at generation 2. Use the `target/linux/airoha/an7581/npu-aux/tests/sqm` directory and the target OpenWrt cross compiler. Check the actual station slot before substituting the WCID. Run each command separately with one station on phy0, en6 management, en0 Wi-Fi and en4 WAN. The direct receiver runs from a temporary file on the CT. Omitting `--sink` selects the WAN path and checks the two hardware rows around the load.
 
 ```sh
 "$CC" -O2 -Wall -Wextra -Werror tdma_rx_sink.c -o /tmp/tdma_rx_sink
@@ -71,7 +71,7 @@ After rollback the six reference hashes for network, wireless, history, audit co
 
 ### PTK and BA controls, 2026-12-15
 
-Run in the CT audit `elephant` directory. Except for `control` and `ba-stop`, each case reloads phy0 twice and disconnects its clients. The board script checks the original defaults, temporarily requests a 12-second PTK interval, filters hostapd events for en0 and restores the original interval and logging on exit. Use wired management. Check the current WCID before the TRY1 cases.
+Run in the `target/linux/airoha/an7581/npu-aux/tests/sqm` directory. Except for `control` and `ba-stop`, each case reloads phy0 twice and disconnects its clients. The board script checks the original defaults, temporarily requests a 12-second PTK interval, filters hostapd events for en0 and restores the original interval and logging on exit. Use wired management. Check the current WCID before the TRY1 cases.
 
 ```sh
 "$CC" -Os -Wall -Wextra -Werror ct_ptk_interval.c -o /tmp/ct_ptk_interval

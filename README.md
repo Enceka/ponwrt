@@ -35,7 +35,7 @@ The authors and contributors are not responsible for device damage, network serv
 
 The `exp/npu-sqm` branch pairs the MT7916 receive firmware with hardware
 traffic shaping and per-station TCP windows. For the four Wi-Fi profiles,
-see the [build notes and HG5585F-CT measurements](target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant/README.md#ct-双频调窗回归).
+see the [build notes and HG5585F-CT measurements](target/linux/airoha/an7581/npu-aux/tests/sqm/README.md#ct-双频调窗回归).
 The [LuCI dashboard](https://github.com/Enceka/luci-app-airoha-npu/tree/exp/npu-sqm)
 uses the same branch name.
 

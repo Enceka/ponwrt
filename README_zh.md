@@ -6,7 +6,7 @@ PonWrt 基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)，增加
 
 ## AN7581 硬件 SQM
 
-`exp/npu-sqm` 分支集成了 MT7916 双频接收去重、硬件流量整形和按站点调节 TCP 窗口的功能。四款无线机型的构建注意事项和 HG5585F-CT 实测结果见[双频调窗回归](target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant/README.md#ct-双频调窗回归)。[LuCI 管理页面](https://github.com/Enceka/luci-app-airoha-npu/tree/exp/npu-sqm) 使用同名分支。
+`exp/npu-sqm` 分支集成了 MT7916 双频接收去重、硬件流量整形和按站点调节 TCP 窗口的功能。四款无线机型的构建注意事项和 HG5585F-CT 实测结果见[双频调窗回归](target/linux/airoha/an7581/npu-aux/tests/sqm/README.md#ct-双频调窗回归)。[LuCI 管理页面](https://github.com/Enceka/luci-app-airoha-npu/tree/exp/npu-sqm) 使用同名分支。
 
 ## ⚠️ 免责声明
 

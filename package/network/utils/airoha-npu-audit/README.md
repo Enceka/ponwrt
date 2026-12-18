@@ -2,7 +2,7 @@
 
 `airoha-npu-audit` controls the ABI v4 auditor on auxiliary cores 4/5/6.
 The native CLI and packaged RV32 firmware share the header in
-`target/linux/airoha/hg5585f-ct/npu-aux/audit/npu_audit_abi.h`.
+`target/linux/airoha/an7581/npu-aux/audit/npu_audit_abi.h`.
 The firmware requires the auxiliary NPU, reserved RX16 and PPE DPI kernel
 patches. Status gracefully reports unavailable on kernels without them.
 
@@ -121,7 +121,7 @@ SQM restores the bank's original settings, which may include active WRED.
 ### Routed UDP check on macOS
 
 Connect separate interfaces to the LAN and WAN networks. From the
-`target/linux/airoha/hg5585f-ct/npu-aux/audit` directory, substitute the
+`target/linux/airoha/an7581/npu-aux/tests/sqm` directory, substitute the
 interface names and addresses for the test network. Use the router's WAN
 IPv4 address for `--nat`.
 
