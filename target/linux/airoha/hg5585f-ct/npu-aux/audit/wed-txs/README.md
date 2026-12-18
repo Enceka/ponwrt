@@ -1,5 +1,17 @@
 # AN7581 / MT7916 台架验证
 
+## CT PTK0 原地换钥
+
+`exp/npu-sqm` 已在 mt76 包中包含 144、145，在 hostapd 包中包含 886。此目录的同名副本用于复现早期 `ptkfix` 试验，请勿重复应用。mt76 和 hostapd 通过 nl80211 vendor 命令 `0x000ce7/0x50544b01` 协作，使用现有的控制端口接收路径。
+
+只有已安装 PTK0 的 WPA2-PSK/CCMP-128 站点在发送 M3 时启用。请求依次携带 6 字节站点地址、16 字节待用 TK 和 32 字节 SHA256。摘要覆盖由新 KCK 和当次 M3 Replay Counter 生成的完整 99 字节 EAPOL-Key M4。仅发送站点地址即撤销窗口。驱动在成功投递、撤销、密钥变更、撤销授权、站点删除或一秒期限到达时清零。新 TK 只用于候选 M4 接收，WTBL 和 WCID 代际仍由标准安装路径更新。
+
+MT7916 返回的失败帧为 26 字节 QoS 头和 107 字节载荷，硬件已剥离 CCMP MIC。对符合描述符和地址约束的单播 TID 6 帧，在副本上用现用 TK 撤销 CTR，再按需使用待用 TK。两条路径都要求 LLC/SNAP、EAPOL 头及完整摘要匹配。原 skb 保持 monitor-only，独立控制端口消息经 hostapd 进行标准 Replay Counter 和 EAPOL-Key MIC 校验。Extended Key ID 需要双 PTK 槽和独立 TX 切换支持，本组合保留原能力声明。
+
+在 `../elephant` 运行 `python3 -B -m unittest test_ptk0_m4 test_ct_ptk_checks`。测试使用系统 C 编译器和 OpenSSL，可用 `OPENSSL_PREFIX` 指定安装目录。满载验收以稳定关联期间的连续换钥为准，逐次核对单个 M3、握手完成、WCID 代际严格增加 2，单独记录测试前后恢复配置所需的 BSS 重载。
+
+`144-mt7915-98k-tdma-retry-epoch.patch` 让驱动按 WCID 发布授权和成对密钥代次，保留 98K BA 重排窗口。早期 TRY1 实验有测试端口和预算限制。当前固件默认在两条 TDMA 环上启用去重，验证入口见[双频接收去重](../elephant/README.md#ct-双频接收去重)。
+
 `143-mt7915-98k-host-retry.patch` 是独立的 98K 主机接收实验，可在 mt76 的 141 之后单独应用。每个站点使用 256 项记录，保存 PN、无线序号和 TID。只有 Retry 且记录相同时才丢弃。A-MSDU 到达末片后才登记。运行 `python3 -B test_rx_retry.py` 验证单帧、聚合帧、站点隔离、序号回绕与槽位复用。实机用 `../elephant/test_wifi_rx_duplicate.py`，同时观察 `mt76/npu_rx` 的设备累计 `rx_retry_drops`，该计数包含背景流量。
 
 CT 实验 r14 两轮直连 35,033 个探针全部收齐且无重复，硬件绑定 UDP 仍有 9 个重复。硬件分流可能使主机只收到部分子帧。实验补丁保留在此目录，生产包继续使用默认驱动。下文的 r8 和 142 仅用于 TXS 观测。
