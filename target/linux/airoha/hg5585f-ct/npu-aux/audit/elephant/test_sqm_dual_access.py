@@ -72,9 +72,17 @@ def simultaneous(listener, senders, stack):
 
 
 @contextmanager
-def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=False):
+def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=False,
+                  reverse=None, download_kib=None, resume=False, downloads=1):
     check(count in (1, 2, 4, 8), 'unexpected TCP stream count')
     check(not step or count > 1 and (kib is None or kib % count == 0), 'invalid step budget')
+    check(reverse is None or (step and side == 'default' and reverse in (0, 10, 20, 40)),
+          'invalid mixed load')
+    mixed = reverse is not None
+    check(downloads == 1 or (mixed and 1 < downloads < count), 'invalid number of downloads')
+    first_download = count - downloads
+    check(not resume or mixed, 'resume requires a reversing socket')
+    check(download_kib is None or (mixed and 8 <= download_kib <= 256), 'invalid download buffer')
     duration = 15 if step else 7
     with ExitStack() as stack:
         def channel(interface, address, port):
@@ -100,8 +108,10 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
                 stack.enter_context(receiver)
             check(peer[0] == NAT, 'unexpected WAN peer')
             receiver.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex('en4'))
-            receiver.settimeout(9 if step else 4)
+            receiver.settimeout(13 if mixed else 9 if step else 4)
             sender.setblocking(False)
+            if download_kib and index >= first_download:
+                sender.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, download_kib * 1024)
             if side == 'send':
                 sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, kib * 1024)
             if side == 'receive':
@@ -126,22 +136,66 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
         def upload(index, sender):
             data = bytes(131072)
             submitted = int(step)
-            until = end
-            if step and index:
-                time.sleep(max(0, start + 5 - time.monotonic()))
-                until = start + 10
-            while time.monotonic() < until:
-                if select.select([], [sender], [], .05)[1]:
-                    if time.monotonic() >= until:
-                        break
-                    try:
-                        submitted += sender.send(data)
-                    except BlockingIOError:
-                        continue
+            spans = [(start, end)]
+            if mixed and index >= first_download:
+                spans = [(start, start + 5)]
+                if resume:
+                    spans.append((start + 10, end))
+            elif not mixed and step and index:
+                spans = [(start + 5, start + 10)]
+            for begin, until in spans:
+                time.sleep(max(0, begin - time.monotonic()))
+                while time.monotonic() < until:
+                    if select.select([], [sender], [], .05)[1]:
+                        if time.monotonic() >= until:
+                            break
+                        try:
+                            submitted += sender.send(data)
+                        except BlockingIOError:
+                            continue
             if step and index:
                 time.sleep(max(0, end - time.monotonic()))
             sender.shutdown(socket.SHUT_WR)
             return submitted
+
+        def download(index):
+            rx, tx = pairs[index]
+            submitted = received = measured = 0
+            data = bytes(4096 if reverse else 65536)
+            begin = start + 5
+            time.sleep(max(0, begin - time.monotonic()))
+            while time.monotonic() < begin + 5:
+                ready, writable, _ = select.select([rx], [tx], [], .05)
+                if time.monotonic() >= begin + 5:
+                    break
+                if writable and (not reverse or submitted <= (time.monotonic() - begin) * reverse * 125000):
+                    try:
+                        submitted += tx.send(data, socket.MSG_DONTWAIT)
+                    except BlockingIOError:
+                        pass
+                if ready:
+                    chunk = rx.recv(131072)
+                    check(chunk, 'early download EOF')
+                    received += len(chunk)
+                    if time.monotonic() < begin + 5:
+                        measured += len(chunk)
+                elif reverse:
+                    time.sleep(.0005)
+            def progress():
+                print(json.dumps(dict(stream=index, download_s=round(time.monotonic() - begin, 4),
+                                      submitted=submitted, received=received,
+                                      **tcp_state(tx, rx))), flush=True)
+
+            progress()
+            while received < submitted:
+                if time.monotonic() >= start + 14:
+                    progress()
+                    raise RuntimeError('download drain timeout')
+                if select.select([rx], [], [], .1)[0]:
+                    chunk = rx.recv(131072)
+                    check(chunk, 'early drain EOF')
+                    received += len(chunk)
+            return submitted, received, round(measured * 8 / 5e6, 3)
 
         def resize():
             for offset, size in ((5, kib // count), (10, kib)):
@@ -149,17 +203,23 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
                 pairs[0][1].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size * 1024)
                 check(time.monotonic() - start - offset < .1, 'late receiver resize')
 
-        with ThreadPoolExecutor(2 * count + 2) as pool:
+        with ThreadPoolExecutor(2 * count + downloads + 1) as pool:
             start = time.monotonic()
             end = start + duration
             adjustment = pool.submit(resize) if step and side == 'receive' else None
             jobs = [(pool.submit(drain, rx), pool.submit(upload, i, tx)) for i, (tx, rx) in enumerate(pairs)]
+            if mixed:
+                reverse_jobs = {i: pool.submit(download, i) for i in range(first_download, count)}
             if monitor:
                 trace = pool.submit(monitor, start, pairs, duration)
             buffers = []
+            windows = {i: [] for i in range(first_download, count)}
 
             def running():
                 states = [tcp_state(*pair) for pair in pairs]
+                if mixed:
+                    for i, samples in windows.items():
+                        samples.append(tcp_state(*reversed(pairs[i]))['send_window'])
                 buffers.append([dict(sndbuf=state['sndbuf'], rcvbuf=state['rcvbuf'], pending=state['pending'],
                                      scales=[state['send_scale'], state['peer_receive_scale']],
                                      send_window=state['send_window'], retransmit=state['tx']['retransmit_bytes'],
@@ -173,7 +233,7 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
             for (consumer, producer), (sender, receiver), stream in zip(jobs, pairs, local):
                 submitted = producer.result(timeout=5)
                 delivered, measured = consumer.result(timeout=5)
-                check(measured[int(step)] > 0, 'no TCP data during measurement')
+                check(measured[int(step and not mixed)] > 0, 'no TCP data during measurement')
                 counters[stream['local_port']] = delivery(submitted, delivered, socket_counts(sender),
                                                           socket_counts(receiver))
                 counters[stream['local_port']]['measured'] = measured if step else measured[0]
@@ -186,6 +246,23 @@ def socket_upload(nic, lan, load, side, kib, count=4, *, monitor=None, step=Fals
             report['end'] = dict(sum_received=dict(bits_per_second=sum(totals) * 8 / duration))
             if step:
                 report['phase_mbps'] = [round(v * 8 / 5e6, 3) for v in totals]
+            if mixed:
+                records = []
+                for i, job in reverse_jobs.items():
+                    sent, received, mbps = job.result()
+                    tx, rx = socket_counts(pairs[i][1]), socket_counts(pairs[i][0])
+                    check(mbps > 0, ('no download during measurement', i))
+                    records.append(dict(stream=i, mbps=mbps, receive_kib=download_kib,
+                                        window=windows[i], **delivery(sent, received, tx, rx)))
+                    if resume:
+                        resumed = counters[local[i]['local_port']]['measured'][2]
+                        check(resumed >= 65536, ('no bulk data after resuming upload', i))
+                        records[-1]['resumed_mbps'] = round(resumed * 8 / 5e6, 3)
+                if resume:
+                    report['resumed_mbps'] = round(sum(r['resumed_mbps'] for r in records), 3)
+                report['downloads'] = records
+                if len(records) == 1:
+                    report['download'] = records[0]
             report['tcp_samples'] = buffers
             report['retransmit_packets'] = sum(row['tx']['retransmit_packets'] for row in counters.values())
             print(json.dumps(dict(side=side, kib=kib, buffers=buffers, counters=counters)), flush=True)

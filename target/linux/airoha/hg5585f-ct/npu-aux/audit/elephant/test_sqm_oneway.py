@@ -98,12 +98,48 @@ def phase_stats(records, report, start, count):
         begin = start + 5 * index
         probes = {side: summarize(*data, begin, begin + 5) for side, data in records.items()}
         rows = [r for r in report['trace'] if 5000 * index <= r['ms'] < 5000 * (index + 1)]
-        phases.append(dict(active=count if index == 1 else 1, mbps=mbps, probes=probes,
+        if 'downloads' in report:
+            idle = index == 1 or (index == 2 and 'resumed_mbps' not in report)
+            active = count - (len(report['downloads']) if idle else 0)
+        else:
+            active = count if index == 1 else 1
+        phases.append(dict(active=active, mbps=mbps, probes=probes,
                            flight=flight.summarize(rows)))
     return phases
 
 
-def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count=4, trace=False, step=False):
+def mixed_paths(samples, report, back, origin, load, software, reply_only=False, resume=False,
+                downloads=1):
+    local, public = [r['start']['connected'] for r in (report, back)]
+    check(len(samples) == 6 and len(local) == len(public) >= 2, 'incomplete mixed samples')
+    check(0 < downloads < len(local), 'mixed stream count')
+    history = []
+    for i, lines in enumerate(samples):
+        rows = [bindings(lines, src['local_port'], dst['remote_port'], load, origin)
+                for src, dst in zip(local, public)]
+        print(json.dumps(dict(sample=i, bulk=rows)), flush=True)
+        check(sum(map(len, rows)) == len(lines), 'extra mixed bindings')
+        for j, pair in enumerate(rows):
+            switched = j >= len(rows) - downloads and i >= 2 and (not resume or i < 4)
+            want = {'up', 'down'} if switched or not software else {'up'}
+            if switched and reply_only:
+                want = {'down'}
+            # Only idle sockets may lose their FOE bindings after 10 s.
+            if switched and i >= 4 and not pair:
+                continue
+            check(set(pair) == want, ('mixed directions', i, j, pair))
+            for side, row in pair.items():
+                expected = (1, 1, 127) if side == 'up' else (3, 0, 64)
+                check((row['pse'], row['qid'], row['meter']) == expected, (i, j, side, row))
+                if i and side in history[-1][j]:
+                    check(history[-1][j][side] == row, ('mixed binding changed', i, j, side))
+        history.append(rows)
+    return history
+
+
+def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count=4, trace=False, step=False,
+        software_reply=False, reverse=None, download_kib=None, reply_only=False, resume=False,
+        downloads=1):
     offsets = (3, 4, 8, 9, 13, 14) if step else (1, 4, 6)
     trace = trace or step
     before = profile()
@@ -139,7 +175,9 @@ def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count
                 # Writing a QDMA channel clears its counters, even on restore.
                 baseline = snapshot(dest, load)[0] if experiment is not None else initial[0]
                 with socket_upload(uploader, origin, load, side, receive_kib, count,
-                                   monitor=flight.measure if trace else None, step=step) as (start, running, report, back):
+                                   monitor=flight.measure if trace else None, step=step,
+                                   reverse=reverse, download_kib=download_kib,
+                                   resume=resume, downloads=downloads) as (start, running, report, back):
                     for offset in offsets:
                         time.sleep(max(0, start + offset - time.monotonic()))
                         state = snapshot(dest, load)
@@ -149,10 +187,14 @@ def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count
                         if observe:
                             observe(start, offset)
                 queues = queue_window(baseline, snapshot(dest, load)[0])
-            middle = samples[2:4] if step else samples
-            first, last = [streams(rows, report, back, origin, load, uploader == 'en0', count) for rows in middle]
-            check(first == last, 'bulk binding changed')
-            if step:
+            if reverse is not None:
+                mixed_paths(samples, report, back, origin, load, software_reply, reply_only, resume, downloads)
+            else:
+                middle = samples[2:4] if step else samples
+                first, last = [streams(rows, report, back, origin, load, uploader == 'en0', count,
+                                       software_reply=software_reply) for rows in middle]
+                check(first == last, 'bulk binding changed')
+            if step and reverse is None:
                 src = report['start']['connected'][0]['local_port']
                 nat = back['start']['connected'][0]['remote_port']
                 check(all(bindings(rows, src, nat, load, origin) == first[src] for rows in samples),
@@ -170,6 +212,13 @@ def run(uploader, port, *, experiment=None, receive_kib=None, batch=False, count
         result['flight'] = flight.summarize(report['trace'])
     if step:
         result['phases'] = phase_stats(records, report, start, count)
+    if reverse is not None:
+        if downloads == 1:
+            result['download'] = report['download']
+        result['downloads'] = report['downloads']
+        result['reverse'] = reverse
+        if resume:
+            result['resumed_mbps'] = report['resumed_mbps']
     if experiment is not None or receive_kib is not None or trace:
         result['retransmit_packets'] = report['retransmit_packets']
         result['tcp'] = [dict(seconds=offset, rcvbuf=[row['rcvbuf'] for row in group],

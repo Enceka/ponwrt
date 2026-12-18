@@ -78,10 +78,12 @@ def policy(state, base, game, wifi):
             (rows['down']['qid'], rows['down']['meter']) == ((0, 127 if game else 70) if wifi else (q, 127)))
 
 
-def streams(lines, report, server, lan, port, wifi, count):
+def streams(lines, report, server, lan, port, wifi, count, *, software_reply=False):
     local = report['start']['connected']
     public = server['start']['connected']
-    check(len(local) == len(public) == count and len(lines) == 2 * count, 'incomplete TCP pairs')
+    directions = ('up',) if software_reply else ('up', 'down')
+    check(len(local) == len(public) == count and len(lines) == len(directions) * count,
+          ('incomplete TCP pairs', len(lines), count, directions))
     ports = {s['remote_port'] for s in public if s['remote_host'] == NAT and s['local_host'] == WAN}
     pairs = {}
     for stream in local:
@@ -92,7 +94,8 @@ def streams(lines, report, server, lan, port, wifi, count):
         check(translated in ports, 'missing WAN peer')
         ports.remove(translated)
         rows = bindings(lines, src, translated, port, lan)
-        for side in ('up', 'down'):
+        check(set(rows) == set(directions), ('unexpected binding directions', rows))
+        for side in directions:
             row = rows[side]
             expected = (1, 1, 127) if side == 'up' else (3, 0, 64) if wifi else (9, 1, 127)
             check((row['pse'], row['qid'], row['meter']) == expected, (side, row))
