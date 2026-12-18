@@ -4,6 +4,10 @@
 
 PonWrt 基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)，增加了对 Airoha AN7581 和 AN7583 PON 设备的支持。
 
+## AN7581 硬件 SQM
+
+`exp/npu-sqm` 分支集成了 MT7916 双频接收去重、硬件流量整形和按站点调节 TCP 窗口的功能。四款无线机型的构建注意事项和 HG5585F-CT 实测结果见[双频调窗回归](target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant/README.md#ct-双频调窗回归)。[LuCI 管理页面](https://github.com/Enceka/luci-app-airoha-npu/tree/exp/npu-sqm) 使用同名分支。
+
 ## ⚠️ 免责声明
 
 PonWrt 是一个用于研究和开发的开源光猫固件项目。
@@ -49,7 +53,7 @@ sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bis
 sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
 
 #  拉取源码
-git clone https://github.com/pbs05/ponwrt.git
+git clone -b exp/npu-sqm https://github.com/Enceka/ponwrt.git
 cd ponwrt
 
 #  更新并安装 feeds（软件包源）

@@ -31,6 +31,14 @@ The authors and contributors are not responsible for device damage, network serv
 | AN7581 | H3C HM2004-DU | `h3c_hm2004-du` | `factory` |
 | AN7583 | Nokia XG-040G-MF | `nokia_xg-040g-mf`, `nokia_xg-040g-mf-ubi` | `bosa`, `ri` |
 
+## AN7581 hardware SQM
+
+The `exp/npu-sqm` branch pairs the MT7916 receive firmware with hardware
+traffic shaping and per-station TCP windows. For the four Wi-Fi profiles,
+see the [build notes and HG5585F-CT measurements](target/linux/airoha/hg5585f-ct/npu-aux/audit/elephant/README.md#ct-双频调窗回归).
+The [LuCI dashboard](https://github.com/Enceka/luci-app-airoha-npu/tree/exp/npu-sqm)
+uses the same branch name.
+
 ## Build
 
 ```sh
@@ -51,7 +59,7 @@ sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_en
 
 
 #  Clone the source code
-git clone https://github.com/pbs05/ponwrt.git
+git clone -b exp/npu-sqm https://github.com/Enceka/ponwrt.git
 cd ponwrt
 
 

@@ -1,8 +1,10 @@
 # AN7581 IFC 逐流计量实验
 
-此目录不参与默认固件构建。台架只使用 HG5585F-CT 的 CPU 初始化版本、独立有线管理和自有 IPv4 UDP 流。生产环境先解决表项所有权和重绑问题，见下文。
+本目录包含审计固件使用的策略头文件和独立台架工具。下文按实验阶段记录 IFC 计量和重绑过程。当前固件的构建依赖、实测结果和复测命令见[双频调窗回归](#ct-双频调窗回归)。
 
 ## 复现
+
+文档、测试脚本和 IFC 调试补丁统一使用示例地址。LAN 侧路由器、管理端和无线测试端分别为 `10.10.10.1`、`10.10.10.10` 和 `10.10.10.20`，WAN 侧路由器和测试对端为 `10.10.20.1` 和 `10.10.20.2`。实机复测前请在隔离台架上对齐地址和接口。使用固定匹配条件的 `ifc_test` 时，还要确认运行内核中的地址与脚本一致。
 
 1. 用 OpenWrt AArch64 musl 工具链以 `-Os -Wall -Wextra -Werror` 编译 `ifc_lab.c`。确认无其他 IFC 用户、无遗留有效规则、FE IFC 全局关闭、目标板型一致。默认执行仅提交读表命令，连续读两次计数。进程锁仅协调本工具实例。请在隔离台架运行。
 2. 在 LAN 侧 10.10.10.10 分别绑定 UDP 47601、47602、47603，WAN 侧 10.10.20.2:47611 回显；路由器 WAN 为 10.10.20.1。核对 NAT 保留源端口。用 `--measure` 测上行，用 `--down` 测下行。每次使用 TCAM 50、51 和 MIB 30、31，开启约 36 秒。程序退出时恢复全局设置并读回比对双 bank 和动作页，要求 `result=0`。计数器单调累加，不清零。避免强制终止或与其他配置程序并行。
@@ -162,6 +164,55 @@ CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三
 
 2.4 GHz 默认服务的独立上下行探针、AP 本地 BE 参数交叉试验和接收窗口实测见 [WIFI_BE.md](WIFI_BE.md)。
 
+### CT 双频调窗回归
+
+#### dualrx10 构建与验证范围
+
+四机型归档包的版本串为 `r0-sqm-1db4a28-dualrx10-6208099`。`1db4a28` 是整理提交前的基线，构建时还包含双频接收和下载调窗改动。对应软件包为 mt76 r11、MT7916 NPU 固件 r6、`airoha-npu-audit` 3-r34 和 LuCI 1.4.0-r19（`6208099`）。内核补丁 999-49 调用 999-52 提供的接口，构建时保留两者。Core 4 通过 SQM 统计区偏移 188 的保留字发布 `wifi_download_gen`，值为零时内核沿用常规窗口。
+
+HG5585F-CT、HG5585F-CU、HM2004-DU、ZN515XG-D 的升级和恢复镜像均已离线核验 FIT 校验值、机型、设备树和包清单。ZN515XG-D 的恢复镜像首次构建超出 16 MiB 一个 128 KiB 块。归档时单独用 LZMA `-lc1 -lp2 -pb2 -d24 -fb64` 重压内核，核对解压内容后重新生成 FIT，保留 `mem8192` 和 `mem16384` 两种配置。重新构建时应检查按 128 KiB 对齐后的大小，这一步仍需单独执行。
+
+实机数据来自 HG5585F-CT 的 dualrx10 测试版，5 GHz 信道 36、160 MHz，使用有线 WAN 对端。其余三款仅做镜像检查。
+
+| 场景 | 2026-12-18 实测 |
+| --- | --- |
+| 四流纯下载，三轮各 25 秒，含起步 | TCP 平均 279.95 Mbps，距 285 Mbps 目标约 5 Mbps。另一次对照中 TCP 为 280.25 Mbps，WAN GDM1 实收 294.70 Mbps |
+| 五轮同连接游戏切换 | 游戏期间 191.83–203.77 Mbps，退出后恢复至 281.44–283.10 Mbps |
+| 五轮切换和五轮游戏冷启动 | UDP 与 ICMP 合计 2,600 个探针全到，最高往返 p95 分别为 8.975 和 8.958 ms |
+| 六轮换向并指定丢弃一个 TCP 段 | 重传 1,448 字节，内容摘要一致，双向 2,400 个探针无缺失、无重复 |
+
+#### 复测步骤
+
+使用 `en0` 连接待测 AP，`en4` 接 WAN 对端，`en6` 管理 CT。保持 SQM 100/300 Mbps、自动降级 2 秒，关闭 IFC auto 和 ECN 保留。每次选择空闲端口，串行运行。切换频段后先确认当前关联，测试会在负载前后按 `en0` 的实际 MAC 检查授权及 IP。
+
+```sh
+python3 -B test_sqm_reversals.py 48201 --band 2.4 --cycles 6
+python3 -B test_sqm_reversals.py 48207 --band 5 --cycles 6
+python3 -B test_sqm_reversals.py 48208 --band 5 --cycles 6 --loss
+python3 -B test_sqm_datagrams.py en0 down 47655 --cold --adaptive --rx-timing --probe-service default
+python3 -B test_sqm_datagrams.py en0 up 47656 --cold --adaptive --rx-timing --probe-service default
+python3 -B test_sqm_download_switch.py 47622 --download-only
+python3 -B test_sqm_download_switch.py 47623
+```
+
+连续换向时，两条连接保持上传，另两条每 4 秒反转一次。首轮核对单向硬件绑定，重复换向期间检查两条反转连接退出硬件，末段连续上传 12 秒检查四条流均回到 Q1。CT 上行通道为 2，2.4 GHz 和 5 GHz 下行通道分别为 8 和 9。逐阶段要求上下行探针 p95 均小于 10 ms，检查交付、重复、Q7 丢弃及各方向 TCP SHA256。`--loss` 在第二次下载时通过临时 nft 规则丢弃第四条连接的一个满长 IPv4 数据包，要求命中一次并检测到重传。`test_sqm_datagrams.py` 单独检查 UDP 和 ICMP 往返延迟，`--adaptive` 要求只有 TCP 数据方向存在硬件绑定。
+
+在 macOS 上，`test_sqm_datagrams.py --probe-service default` 将处理 UDP 客户端、WAN 回显和 ICMP 的收发线程设为 `QOS_CLASS_USER_INTERACTIVE`，减少 CPU 繁忙时的应用收包等待。脚本读回线程调度等级，并在收发前后核对三个套接字的 `SO_NET_SERVICE_TYPE` 和 `IP_TOS` 均为 0。加 `--inherit-thread-qos` 可沿用原调度作对照。JSON 的 `thread_qos` 分别为 `interactive` 和 `inherited`。两组都按完整往返时间验收。
+
+`nf_flow_table` 默认在两个频段启用调窗。`wifi_ack_down_kib` 和 `wifi_ack_5g_down_kib` 分别限制 2.4 GHz 与 5 GHz 的站点下载预算，默认 48 和 144 KiB。2.4 GHz 下载空闲 300 ms 后重新起步，在前六个 64 ms 采样桶填满前使用最近一个完整上传样本，前两个样本收齐前将上传贡献限制在 3500 B/ms。
+
+CT 5 GHz 纯下载可将站点预算放宽到 `wifi_ack_5g_idle_kib`，默认 240 KiB。Core 4 在 WAN bank 0、PSE 1、上下行均已配置、自动降级开启、`bulk_pct_idle` 至少 98、上行低于 75%、无内存压力且处于 idle 或 congestion 时发布配置代次。内核每站最多每 4 ms 检查一次代次及计量器状态，仅在非双工且站点无近期上传时放宽。旧审计固件或 `wifi_ack_5g_idle_kib=0` 保持原调窗预算。Core 4 将符合条件的通道 9 普通 TCP 降级流切到共享下载计量器 68。识别到游戏后恢复普通下载计量器 64 和 144 KiB 预算。上行、显式策略和 2.4 GHz 保留原逻辑。
+
+`test_sqm_download_switch.py` 要求 5 GHz 默认配置。四条 TCP 下载持续 24 秒，分别在第 4、9、20 秒核对通道 9、硬件绑定槽位和代次。`--download-only` 全程要求计量器 68，输出含起步的接收平均值和发送端重传次数。默认模式第 6 至 13 秒运行游戏探针，要求计量器按 68 → 64 → 68 切换，输出 0–6、7–13、18–24 秒的下载均值。游戏前 6.5 秒从第一个探针开始计算，要求 UDP 与 ICMP 各自零丢包且 p95 低于 10 ms。脚本采用 250、150、250 Mbps 作为三个阶段的回归下限，纯下载下限为 250 Mbps。评估 285 Mbps 性能目标时使用实测均值。
+
+`analyze_probe_timing.py` 按序号统计 `receive_wait_ms`，UDP 累计回显端和客户端从套接字时间戳到应用读取的等待，ICMP 统计客户端等待。`rtt_minus_receive_wait_ms` 按包相减后再求分位数，仍包含发送、回显和调度开销。两项仅用于定位异常。验收保留启动阶段和全部等待，要求 UDP 与 ICMP 零丢包且各自往返 p95 小于 10 ms。
+
+5 GHz 终端发起的连接，首次持续下载且上行从未达到大流门槛时，登记满 48 ms 即可切换至下行硬件转发和上行软件调窗。双工判断优先，后续换向沿用原有等待时间。CT 重启后先让一条 TCP 流转发至 WAN，等 `/sys/kernel/debug/ppe/config` 显示 `ppe_initialized: 1` 且 `airoha-npu-audit sqm-status --json` 报告运行中，再测新的冷启动端口。用默认服务测量时不提升探针优先级。mt76 补丁 146 让 98K 从 NPU0/1 交还的已转换 Ethernet 子帧单独上送，避免 PPE 转走 A-MSDU 尾帧后主机等待下一帧。
+
+补丁 999-50 仅在 CT 给路由器本机接收、由桥转发路径识别到 WDMA 队列 1 的直连 IPv4 TCP 新连接设置 96 KiB 初始窗口上限。保留显式路由窗口和监听套接字的接收缓冲或窗口设置。SYN cookie 和未协商窗口缩放的连接跳过。用 `python3 -B test_wifi_rx_duplicate.py phy1-ap0 47600` 逐序号核对 12 轮直连上传。对照时可将 `/sys/module/tcp_minisocks/parameters/ct_wifi_rwin` 临时设为 `N`，完成后恢复 `Y`，每次新建连接。
+
+对照双向硬件卸载时，临时将 `/sys/module/nf_flow_table/parameters/wifi_ack_all_bands` 设为 `0`，在 5 GHz 新建连接运行 `python3 -B test_sqm_reversals.py 48209 --band 5 --cycles 4 --hardware`，结束恢复原值。该开关在流表登记时读取，已有连接保留原路径。硬件对照模式与 `--loss` 互斥。
+
 用 `python3 -B test_sqm_dual_access.py en0 47620` 在 Wi-Fi 上运行四条 TCP 上传，待恢复 idle 后用 `python3 -B test_sqm_dual_access.py en6 47622` 换有线上传。每轮同时从两个接口发出 20 Hz UDP 游戏和 ICMP 探针。使用连续两个空闲端口，起始值为 47600–47678。临时启用全端口 DPI，仅读取探针的系统服务类型并要求为 0。两对游戏流均须命中 2124，核对负载期间的绑定、代际和队列。时长降级的普通 IPv4 TCP 在已整形的 GDM1/GDM4 出口使用 Q1 和空计量器 127，WED 回程仍为 Q0 和计量器 64。
 
 使用 `--tcp-window` 可选 `8K`、`10K`、`11K`、`12K`、`13K`、`14K`、`16K` 或 `32K`，iperf3 的 `-w` 同时设置两端套接字缓冲区。单端对照用 `--buffer-side default`、`--buffer-side send --kib 12`、`--buffer-side receive --kib 12`。这三组使用相同的四条原生 TCP 上传流，只改变指定端的套接字设置。`--kib` 指定初始请求值，系统可能动态调整。读回第 1、4、6 秒的发送缓冲、接收缓冲、待确认量及对端通告窗口，核对四条流的双向硬件绑定和排空后的字节数。记录 7 秒内接收吞吐和两接口的 UDP/ICMP p95。上述对照均保留超标结果，仅用于诊断，默认服务仍按 10 ms 目标验收。
@@ -171,6 +222,34 @@ CT `999-25` 和审计 3-r23 为未绑定的 IPv4 UDP 提供游戏保护。前三
 排查无线接收重复时，在隔离台架运行 `python3 -B test_wifi_rx_duplicate.py phy0-ap0 47634`。选择 `en0` 当前关联的 AP 接口。CT 需要 `tcpdump` 和 `iperf3`，有线管理走 `en6`。四条 TCP 上传直接终止在 CT 的 LAN 地址，默认 12 轮，每轮 3 秒，可用 `--rounds 3` 缩短。客户端按 3 ms 间隔发送带序号的 ICMP，停止后继续接收 1 秒。该高频探针专用于复现重复包，游戏延迟仍用 20 Hz 测试。
 
 `send_errors` 单列本机发送缓冲耗尽的序号。`missing_at_ap`、`missing_response`、`missing_at_client` 依次统计成功发送后缺少 AP 入站记录、AP 出站记录、客户端回包的序号数。`duplicates` 列出重复序号在 AP 上的请求和应答，每条为微秒时间戳和 IPv4 ID。出现重复、缺失或发送失败时测试以非零状态退出。
+
+在 macOS 上将 `en0` 关联到 CT 的 5 GHz AP，使用 CoreWLAN 在直连上传期间主动扫描一次。扫描会暂时离开工作信道，单独核对交付和重复，延迟按实际等待记录。与 20 Hz 游戏测试分开运行。
+
+```sh
+swiftc scan_en0.swift -o /tmp/scan_en0
+python3 -B test_wifi_rx_duplicate.py phy1-ap0 47654 --rounds 4 --scanner /tmp/scan_en0 --scan-delay 1.6
+```
+
+`--scan-delay` 可取 1 至 2.3 秒。扫描须在负载结束前完成，用时范围为 0.5 至 12 秒。若命中系统缓存导致扫描过短，间隔一段时间再换空闲端口重测。`scan_ms` 是扫描调用耗时。`echo_recovered` 是本轮驱动成功提交重试的次数，累计值在 `/sys/module/mt7915e/parameters/echo_recovered`。重试经原无线设备直接发送，交付和重复以客户端序号核对，AP 抓包同时检查上层请求与应答。
+
+mt76 补丁 148 只在 CT 的 5 GHz AP 上按站点生效。BE 队列 20 ms 内达到 32 帧后启用 1 秒保护。睡眠事件暂存发送队列最多 250 ms，唤醒后默认等待 80 ms，再交给 mt76 恢复调度。后续事件可在忙碌期内更新期限，连续扫描时等待会累积。`/sys/module/mt7915e/parameters/wake_guard` 单位为毫秒，设为 0 可关闭保护，生效上限为 100。
+
+补丁 149 只处理上述站点上 CT 内核生成、帧长不超过 512 字节的无分片、无 IP 选项的 IPv4 ICMP Echo Reply。睡眠后等 40 ms，核对睡眠前后一个时钟节拍内完成 DMA 且仍缺少发送状态的帧。确认设备、目的地址、站点授权和代次后，每批最多重试 64 帧，每帧至多一次。迟到的发送状态可能导致重复，复测要保留客户端重复检查。补丁 999-51 将 CT 每个 CPU 的 ICMP 控制套接字发送记账上限提高到原来的四倍，按需占用内存。
+
+### CT 双频接收去重
+
+`test_tdma_delivery.py` 适用于已开启常驻去重的 CT 98K 固件。它只读取去重控制字和计数器，核对运行模式 2 和不限次预算，检查测试机在负载前后仍关联指定频段。用目标工具链编译本地接收器，分别测试 CT 终止的 UDP 和转发到 WAN 的硬件绑定 UDP。将频段参数换成 `2.4` 可复测环 0。每轮使用不同的空闲端口。
+
+单频回归也要覆盖双频运行后关闭次射频的顺序。先确认测试机在 `phy0-ap0`，通过有线管理口停用 5 GHz，复测 2.4 GHz 换向、直连和硬件转发。确认上行通道 2、下行通道 8 均有绑定，`inspected` 和 `eligible` 随流量增长。结束恢复双频并复查通道 9。mt76 补丁 147 在 98K 主射频仍运行时保持全局 `RX_HDR_TRANS` 开启，避免 `MAC_INIT_CTRL` 关闭次射频时连带中断主射频的 TDMA 交付。
+
+```sh
+"$CC" -Os -Wall -Wextra -Werror tdma_rx_sink.c -o /tmp/tdma_rx_sink
+python3 -B -m unittest test_tdma_retry_accounting
+python3 -B test_tdma_delivery.py 5 47670 --sink /tmp/tdma_rx_sink
+python3 -B test_tdma_delivery.py 5 47671
+```
+
+测试期间并发四条 TCP 上传。接收端逐个核对 UDP 序号，每个序号必须正好出现一次。固件计数覆盖所有站点及 TCP 流量，按差值检查接收量、匹配与拦截数量一致、入队失败为零。各轮输出吞吐和异常序号。该检查独立于 20 Hz 游戏探针延迟测试。
 
 ### CT 隔离 PPPoE 重拨
 
