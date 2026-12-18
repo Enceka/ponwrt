@@ -970,6 +970,13 @@ static inline uint32_t sqm_binding_word10(uint32_t data, uint32_t ib1, uint32_t 
 	uint32_t w10 = sqm_compute_word10(data, pse, wan, override, dl_kbps, cls, policy, wed_skipped);
 	uint32_t chan = (w10 & AIROHA_FOE_CHAN_MASK) >> AIROHA_FOE_CHAN_SHIFT;
 
+	if (sqm_wifi_download(ib1, pse, chan, cls, policy) && ifc_plain_binding(ib1, ib2, data)) {
+		volatile const struct npu_sqm_stats *stats = (void *)(NPU_AUDIT_SHM_UNCACHED + NPU_AUDIT_OFF_SQM_STATS);
+		uint32_t gen = stats->wifi_download_gen;
+
+		if (gen && gen == cfg->gen && cfg->enabled && !stats->game_active && !stats->meter_pending)
+			return (w10 & ~AIROHA_FOE_SHAPER_MASK) | (NPU_SQM_METER_DL_CEIL << AIROHA_FOE_SHAPER_SHIFT);
+	}
 	if (pse == FE_PSE_PORT_GDM3 && chan == 8U && wan == 1U && dl_kbps && !policy &&
 	    (cls == NPU_SQM_CLASS_Q3 || cls == NPU_SQM_CLASS_BULK) &&
 	    !(ib1 & ((7U << 25) | (1U << 30))) && ifc_plain_binding(ib1, ib2, data) &&
@@ -2672,6 +2679,7 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 
 		/* Transition from enabled -> disabled: restore all modified FOE and meters */
 		if (!sqm_en && was_sqm_en) {
+			sqm_stats->wifi_download_gen = 0U;
 			activity->gen = 0;
 			sqm_restore_all_foe(foe_dram_base, sram_lock, wan_pse, wan_ch_ov, wan_ch_orig, sqm_stats, foe_mark);
 			sqm_disable_all_meters(&sqm_cfg->meter_lock, sqm_stats);
@@ -3204,11 +3212,13 @@ static uint32_t run_core4(uint32_t arg, volatile struct airoha_npu_aux_slot *slo
 			}
 			cur_mode = next_mode;
 			sqm_stats->mode_state = next_mode;
+			sqm_stats->wifi_download_gen = sqm_wifi_download_gen(&cfg_copy, next_mode, tx_kbps, lmgr0, lmgr1);
 			mem_fence();
 		}
 	}
 
 	if (was_sqm_en) {
+		sqm_stats->wifi_download_gen = 0U;
 		sqm_restore_all_foe(foe_dram_base, sram_lock, sqm_cfg->wan_pse_port,
 				    sqm_cfg->wan_chan_override, sqm_cfg->wan_chan_orig,
 				    sqm_stats, foe_mark);

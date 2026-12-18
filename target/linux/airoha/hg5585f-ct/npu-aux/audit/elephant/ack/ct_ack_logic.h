@@ -27,6 +27,7 @@ struct ct_leg {
 
 struct ct_station {
 	u32 addr;
+	bool band5;
 	struct ct_rate rate[2];
 };
 
@@ -124,13 +125,15 @@ static u32 ct_air(const struct ct_station *station, unsigned int dir, u32 now, u
 
 	if (other->valid && now - other->last < CT_IDLE) {
 		if (dir) {
+			if (!station->band5 && now - self->last >= CT_DRAIN)
+				own = 0;
 			if (!own) {
 				budget = 16384U;
-			} else if (own < 2000U) {
+			} else if (own < 2000U || (!station->band5 && self->count < CT_BW_WIN)) {
 				u32 idx = (other->idx + CT_BW_WIN - 1) % CT_BW_WIN;
 				u32 other_used = other->hist[idx];
 
-				if (own < 1200U)
+				if (own < 1200U || (!station->band5 && self->count < 2))
 					other_used = min(other_used, 3500U);
 				budget = max(CT_MIXED_MIN, (own + other_used) * 5 / 2);
 			} else {
@@ -155,6 +158,8 @@ static u32 ct_air(const struct ct_station *station, unsigned int dir, u32 now, u
 
 		budget = max(12288U, rate * 15 / 2);
 	}
+	if (dir == CT_DOWN && station->band5)
+		return min(budget, limit * 1024);
 	return min(min(budget, 112U * 1024), limit * 1024);
 }
 
@@ -257,6 +262,9 @@ static unsigned int ct_next(const struct ct_session *session, u32 now)
 
 	if (up && down)
 		return CT_DUPLEX;
+	if (down && mode == CT_UP && !session->turns && !session->leg[CT_UP].sustained &&
+	    session->station && session->station->band5 && now - session->changed >= 48U)
+		return CT_DOWN;
 	if (up == down || mode == next || now - session->changed < CT_DRAIN)
 		return mode;
 	if (mode == CT_DUPLEX && now - idle->last < CT_DRAIN)
@@ -289,9 +297,6 @@ static void ct_turn(struct ct_session *session, unsigned int mode, u32 now)
 		idle->credited = false;
 		idle->started = false;
 		idle->rate = (struct ct_rate){};
-		/* Stale bulk bytes from the previous direction would
-		 * otherwise lift the startup allowance above its cap.
-		 */
 		idle->bytes = 0;
 		idle->have_end = false;
 	}

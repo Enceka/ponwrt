@@ -4,6 +4,31 @@
 #include "../npu_audit_abi.h"
 #include "gate.h"
 
+static void test_wifi_download(void)
+{
+	struct npu_sqm_cfg cfg = { .gen = 7, .enabled = 1, .auto_demote_en = 1, .wan_pse_port = 1,
+		.ul_kbps = 100000, .dl_kbps = 300000, .bulk_pct_idle = 98 };
+	assert(sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192) == 7);
+	assert(sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_CONGESTION, 74999, 512, 512) == 7);
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_CONGESTION, 75000, 512, 512));
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_GAME, 0, 8192, 8192));
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_RTT, 0, 8192, 8192));
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 511, 8192));
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 511));
+	cfg.bulk_pct_idle = 95;
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
+	cfg.bulk_pct_idle = 98;
+	cfg.auto_demote_en = 0;
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
+	assert(sqm_wifi_download(0x20000000, 3, 9, NPU_SQM_CLASS_BULK, 0));
+	assert(sqm_wifi_download(0x2a000000, 3, 9, NPU_SQM_CLASS_BULK, 0));
+	assert(!sqm_wifi_download(0x60000000, 3, 9, NPU_SQM_CLASS_BULK, 0));
+	assert(!sqm_wifi_download(0x20000000, 3, 8, NPU_SQM_CLASS_BULK, 0));
+	assert(!sqm_wifi_download(0x20000000, 9, 9, NPU_SQM_CLASS_BULK, 0));
+	assert(!sqm_wifi_download(0x20000000, 3, 9, NPU_SQM_CLASS_BULK, 1));
+	assert(!sqm_wifi_download(0x20000000, 3, 9, NPU_SQM_CLASS_BT, 0));
+}
+
 static void test_game_directions(void)
 {
 	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 100000, .dl_kbps = 300000 };
@@ -107,6 +132,7 @@ int main(void)
 {
 	test_small_drain();
 	test_game_directions();
+	test_wifi_download();
 	struct npu_ifc_observer b = { .magic = NPU_IFC_UDP, .direction = 1, .slot = 17, .sip = 1,
 		.dip = 2, .ports = 3, .gen_hi = 1 };
 	struct npu_sqm_cfg cfg = { .enabled = 1, .gen = 7, .ul_kbps = 20000, .dl_kbps = 300000 };

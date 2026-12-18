@@ -543,7 +543,8 @@ struct npu_sqm_stats {
 	uint32_t meter_pending;
 	uint32_t dl_bucket_kib;
 	uint32_t ul_bucket_kib;
-	uint32_t reserved[17];
+	uint32_t wifi_download_gen;
+	uint32_t reserved[16];
 };
 
 /* Offset 0xE1000 (2048 * 40 = 81920 bytes) */
@@ -666,6 +667,7 @@ _Static_assert(NPU_AUDIT_OFF_OAF_APP_COUNTS + NPU_OAF_MAX_APPS * sizeof(struct n
 _Static_assert(sizeof(struct npu_sqm_cfg) == 128, "sqm cfg size");
 _Static_assert(sizeof(struct npu_audit_bakery_lock) == 32, "bakery lock size");
 _Static_assert(sizeof(struct npu_sqm_stats) == 256, "sqm stats size");
+_Static_assert(__builtin_offsetof(struct npu_sqm_stats, wifi_download_gen) == 188, "wifi download generation");
 _Static_assert(sizeof(struct npu_sqm_flow_pol) == 40, "sqm flow pol size");
 _Static_assert(sizeof(struct npu_audit_prebind_hdr) == 64, "prebind hdr size");
 _Static_assert(sizeof(struct npu_audit_prebind_slot) == 1536, "prebind slot size");

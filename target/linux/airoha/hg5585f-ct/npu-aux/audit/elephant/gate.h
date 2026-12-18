@@ -3,6 +3,27 @@
 #define AN7581_IFC_GATE_H
 #include "elephant.h"
 
+static inline uint32_t sqm_wifi_download_gen(const struct npu_sqm_cfg *cfg, uint32_t mode,
+		uint32_t tx_kbps, uint32_t free0, uint32_t free1)
+{
+	if (!cfg->enabled || !cfg->auto_demote_en || cfg->wan_pse_port != 1U || cfg->wan_bank ||
+	    cfg->bulk_pct_idle < 98U || !cfg->dl_kbps || !cfg->ul_kbps ||
+	    (mode != NPU_SQM_MODE_IDLE && mode != NPU_SQM_MODE_CONGESTION) ||
+	    tx_kbps >= cfg->ul_kbps - cfg->ul_kbps / 4U ||
+	    (free0 && free0 < 512U) || (free1 && free1 < 512U))
+		return 0U;
+	return cfg->gen;
+}
+
+static inline int sqm_wifi_download(uint32_t ib1, uint32_t pse, uint32_t chan,
+		uint32_t cls, int policy)
+{
+	uint32_t type = (ib1 >> 25) & 63U;
+
+	return !policy && pse == 3U && chan == 9U && cls == NPU_SQM_CLASS_BULK &&
+	       (type == 16U || type == 21U);
+}
+
 static inline int ifc_plain_binding(uint32_t ib1, uint32_t ib2, uint32_t data)
 {
 	return !(ib1 & 0x004f0000U) && !(ib2 >> 24) && !(data & 128U);

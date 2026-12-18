@@ -58,7 +58,7 @@ static void rate_steps(void)
 static void mixed_budget(void)
 {
 	struct ct_station station = { .rate = { { .estimate = 18000, .valid = true },
-		{ .estimate = 10625, .valid = true } } };
+		{ .estimate = 10625, .valid = true, .count = CT_BW_WIN } } };
 
 	assert(ct_air(&station, 0, 100, 128) == 112 * 1024);
 	station.rate[0].estimate = 10000;
@@ -144,6 +144,65 @@ static void pipeline(void)
 	/* Per-flow floor keeps at least 2 MSS even with 8 streams at low air budget. */
 	flow.rtt = 0;
 	assert(ct_credit(&flow, 0, 16384, 8, 1000) == 3072);
+}
+
+static void mixed_ramp(void)
+{
+	struct ct_station station = {};
+	struct ct_rate *up = &station.rate[CT_UP];
+	struct ct_rate *down = &station.rate[CT_DOWN];
+
+	*up = (struct ct_rate){ .valid = true, .estimate = 12000, .last = 299,
+		.idx = 0, .hist = { [CT_BW_WIN - 1] = 8000 } };
+	*down = (struct ct_rate){ .valid = true, .estimate = 4000, .count = 1 };
+	assert(ct_air(&station, CT_DOWN, 299, 48) == 18750);
+	down->count = 2;
+	assert(ct_air(&station, CT_DOWN, 299, 48) == 30000);
+	down->count = CT_BW_WIN;
+	assert(ct_air(&station, CT_DOWN, 299, 48) == 44000);
+	assert(ct_air(&station, CT_DOWN, 300, 48) == 16384);
+	station.band5 = true;
+	down->count = 1;
+	assert(ct_air(&station, CT_DOWN, 300, 192) == 44000);
+}
+
+static void band_budget(void)
+{
+	struct ct_station station = {};
+
+	station.rate[CT_DOWN].estimate = 37500;
+	assert(ct_air(&station, CT_DOWN, 100, 48) == 48 * 1024);
+	assert(ct_air(&station, CT_DOWN, 100, 192) == 112 * 1024);
+	station.band5 = true;
+	assert(ct_air(&station, CT_DOWN, 100, 128) == 128 * 1024);
+	assert(ct_air(&station, CT_DOWN, 100, 144) == 144 * 1024);
+	assert(ct_air(&station, CT_DOWN, 100, 192) == 192 * 1024);
+	station.rate[CT_DOWN].estimate = 20000;
+	assert(ct_air(&station, CT_DOWN, 100, 192) == 150000);
+	station.rate[CT_DOWN].estimate = 1000;
+	assert(ct_air(&station, CT_DOWN, 100, 192) == 12288);
+	station.rate[CT_UP].estimate = 30000;
+	assert(ct_air(&station, CT_UP, 100, 192) == 112 * 1024);
+	station.rate[CT_UP].valid = true;
+	assert(ct_air(&station, CT_DOWN, 100, 192) == CT_MIXED_MIN);
+}
+
+static void first_download(void)
+{
+	struct ct_station station = {};
+	struct ct_session flow = { .station = &station, .changed = 100 };
+
+	ct_progress(&flow.leg[CT_DOWN], 135, CT_BULK, CT_BULK);
+	assert(ct_next(&flow, 148) == CT_UP);
+	station.band5 = true;
+	assert(ct_next(&flow, 147) == CT_UP);
+	assert(ct_next(&flow, 148) == CT_DOWN);
+	flow.turns = 1;
+	assert(ct_next(&flow, 148) == CT_UP);
+	flow.turns = 0;
+	flow.leg[CT_UP].sustained = true;
+	assert(ct_next(&flow, 148) == CT_DUPLEX);
+	assert(ct_next(&flow, 200) == CT_UP);
 }
 
 static void edges(void)
@@ -427,8 +486,8 @@ static void concurrent(void)
 
 int main(void)
 {
-	void (*tests[])(void) = { rate_steps, mixed_budget, handshake, pipeline, edges, duplicate_ack,
-				 idle_reclaim, overlap, restart_window, duplex, repeated_turns,
+	void (*tests[])(void) = { rate_steps, mixed_budget, mixed_ramp, band_budget, handshake, pipeline, edges, duplicate_ack,
+				 first_download, idle_reclaim, overlap, restart_window, duplex, repeated_turns,
 				 turn_resets_idle, sparse_turns, upload_probe, piggyback, slots, concurrent };
 	unsigned int index;
 
