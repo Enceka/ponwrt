@@ -32,6 +32,9 @@ def count_edges(sent, failed, replies, records):
     return dict(sent=len(sent), send_errors=sorted(failed), failed_seen=sorted(failed & incoming.keys()),
                 missing_at_ap=len(sent - incoming.keys()), missing_response=len(sent - outgoing.keys()),
                 missing_at_client=len(sent - replies.keys()), duplicates=duplicates,
+                missing_request_seq=sorted(sent - incoming.keys()),
+                missing_response_seq=sorted(sent - outgoing.keys()),
+                missing_client_seq=sorted(sent - replies.keys()),
                 extra_replies=sum(count - 1 for count in replies.values() if count > 1))
 
 
@@ -70,7 +73,24 @@ def pump(client, token, stop):
     return sent, failed, replies
 
 
-def run(iface, token, rounds):
+def scan_window(scanner, delay, stop):
+    check(not stop.wait(delay), 'upload stopped before scan')
+    duration = float(subprocess.check_output([scanner], text=True, timeout=12))
+    check(not stop.is_set(), 'scan ended after load')
+    return duration
+
+
+def scan_summary(duration, before, after):
+    check(.5 <= duration <= 12, ('short or cached scan', duration))
+    check(after >= before, 'driver counter reset')
+    return dict(scan_ms=round(duration * 1000, 3), echo_recovered=after-before)
+
+
+def run(iface, token, rounds, scanner=None, delay=1.6):
+    if scanner:
+        check(iface == 'phy1-ap0' and 1 <= delay <= 2.3, 'scan requires 5 GHz and 1..2.3 s delay')
+        counter = 'cat /sys/module/mt7915e/parameters/echo_recovered'
+        recovered = int(remote(counter))
     before = profile()
     lan = client_address('en0')
     neighbor = remote(f'ip neigh show {lan} dev br-lan').split()
@@ -82,7 +102,7 @@ def run(iface, token, rounds):
                f"'icmp and host {lan} and host {AP} and icmp[4:2]={token} and icmp[8:4]=0x63742d73'")
     stop = threading.Event()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as client, \
-            ThreadPoolExecutor(2) as pool:
+            ThreadPoolExecutor(3) as pool:
         client.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex('en0'))
         client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
         client.bind((lan, 0))
@@ -92,6 +112,8 @@ def run(iface, token, rounds):
         time.sleep(.6)
         job = pool.submit(pump, client, token, stop)
         try:
+            if scanner:
+                scan = pool.submit(scan_window, scanner, delay, stop)
             for port in range(5700, 5700 + rounds):
                 with subprocess.Popen(ct_ssh(f'timeout 9 iperf3 -s -1 -B {AP} -p {port} -J'),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
@@ -112,6 +134,8 @@ def run(iface, token, rounds):
         records = events(captured.stdout, lan, token, peer=AP, include_id=True)
         stats = count_edges(*job.result(), records)
     print(json.dumps(stats), flush=True)
+    if scanner:
+        print(json.dumps(scan_summary(scan.result(), recovered, int(remote(counter)))), flush=True)
     check(profile() == before, 'CT profile changed')
     check(stats['sent'] > 0 and not any(value for key, value in stats.items() if key != 'sent'),
           'Wi-Fi echo lost, duplicated or failed to send')
@@ -122,5 +146,7 @@ if __name__ == '__main__':
     parser.add_argument('iface', choices=('phy0-ap0', 'phy1-ap0'))
     parser.add_argument('token', type=int, choices=range(47600, 47680), metavar='47600..47679')
     parser.add_argument('--rounds', type=int, choices=range(1, 13), default=12)
+    parser.add_argument('--scanner', help='path to compiled scan_en0.swift on the Mac')
+    parser.add_argument('--scan-delay', type=float, default=1.6)
     args = parser.parse_args()
-    run(args.iface, args.token, args.rounds)
+    run(args.iface, args.token, args.rounds, args.scanner, args.scan_delay)
