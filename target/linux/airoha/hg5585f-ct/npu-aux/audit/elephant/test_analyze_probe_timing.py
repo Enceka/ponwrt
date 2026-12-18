@@ -4,7 +4,7 @@ import unittest
 
 from analyze_probe_timing import align, bound_delays, summary
 from capture_probe_timing import WAN, events
-from test_wifi_rx_duplicate import AP, count_edges
+from test_wifi_rx_duplicate import AP, count_edges, scan_summary
 
 
 def event(edge, stamp, proto='udp', seq=135):
@@ -12,6 +12,13 @@ def event(edge, stamp, proto='udp', seq=135):
 
 
 class ProbeCaptureTest(unittest.TestCase):
+    def test_scan_and_driver_delta(self):
+        self.assertEqual(scan_summary(1.245, 7, 9), dict(scan_ms=1245, echo_recovered=2))
+        self.assertEqual(scan_summary(1.2, 9, 9)['echo_recovered'], 0)
+        for args in ((.01, 7, 9), (1.2, 7, 0), (float('nan'), 0, 0)):
+            with self.assertRaises(RuntimeError):
+                scan_summary(*args)
+
     header = struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 64, 1)
     lan = '10.10.10.11'
 
@@ -59,6 +66,9 @@ class ProbeCaptureTest(unittest.TestCase):
         self.assertEqual(stats['send_errors'], [137])
         self.assertEqual(stats['missing_at_ap'], 1)
         self.assertEqual(stats['missing_response'], 1)
+        self.assertEqual(stats['missing_request_seq'], [136])
+        self.assertEqual(stats['missing_response_seq'], [136])
+        self.assertEqual(stats['missing_client_seq'], [136])
         self.assertEqual(stats['missing_at_client'], 1)
 
     def test_direct_loss_after_ap_and_failed_send(self):
@@ -92,10 +102,24 @@ class ProbeTimingTest(unittest.TestCase):
     def test_no_capture_and_partial_window(self):
         udp, icmp, lost = align(self.run_data)
         self.assertNotIn('ap', udp)
+        self.assertNotIn('receive_wait_ms', udp)
+        self.assertNotIn('rtt_minus_receive_wait_ms', lost)
+        self.assertEqual(icmp['rtt_minus_receive_wait_ms'], 269.574)
         report = summary([icmp, lost])
         self.assertEqual(report['lost'], 1)
         self.assertEqual(report['slow_seq'], [135])
         self.assertEqual(report['rtt_ms']['p95'], 270.696)
+
+    def test_waits_are_paired_before_percentiles(self):
+        timeline = dict(port=47666, probe_timeline=[
+            dict(seq=1, udp_start_ms=0, udp_rtt_ms=21, udp_wait_ms=5, server_wait_ms=10),
+            dict(seq=2, udp_start_ms=50, udp_rtt_ms=9, udp_wait_ms=.5, server_wait_ms=.5),
+        ])
+        report = summary(list(align(timeline)))
+        self.assertEqual(report['slow_seq'], [1])
+        self.assertEqual(report['rtt_ms']['p95'], 21)
+        self.assertEqual(report['receive_wait_ms']['p95'], 15)
+        self.assertEqual(report['rtt_minus_receive_wait_ms']['p95'], 8)
 
     def test_clock_bounds_across_protocols(self):
         timeline = dict(port=47666, probe_timeline=[

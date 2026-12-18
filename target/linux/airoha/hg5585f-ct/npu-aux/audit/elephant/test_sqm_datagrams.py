@@ -2,11 +2,13 @@
 """HG5585F-CT only. Measure a local UDP game echo and ICMP during four TCP streams."""
 import argparse
 from contextlib import contextmanager
+import ctypes
 import json
 import re
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -21,6 +23,22 @@ SO_TIMESTAMP = getattr(socket, 'SO_TIMESTAMP', 0x0400)
 SCM_TIMESTAMP = getattr(socket, 'SCM_TIMESTAMP', 0x02)
 SO_NET_SERVICE_TYPE = getattr(socket, 'SO_NET_SERVICE_TYPE', 0x1116)
 PROBE_SERVICES = {'best-effort': 0, 'responsive': 5, 'voice': 4}
+QOS_CLASS_USER_INTERACTIVE = 0x21
+
+
+def schedule_probe_thread():
+    lib = ctypes.CDLL(None)
+    error = lib.pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+    check(not error and lib.qos_class_self() == QOS_CLASS_USER_INTERACTIVE,
+          ('probe thread scheduling failed', error))
+
+
+def check_default_channels(*channels):
+    for channel in channels:
+        check(channel.getsockopt(socket.SOL_SOCKET, SO_NET_SERVICE_TYPE) == 0,
+              'unexpected default service type')
+        check(channel.getsockopt(socket.IPPROTO_IP, socket.IP_TOS) == 0,
+              'unexpected default IP TOS')
 
 
 def receive_delay(control, now):
@@ -103,7 +121,8 @@ def first_arrival(records, index, stamp, kind, copies):
 
 
 @contextmanager
-def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, service=None, copies=None):
+def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, service=None, copies=None,
+           *, interactive=False):
     sent = {'udp': {}, 'icmp': {}}
     replies = {'udp': {}, 'icmp': {}}
     seen, peers, errors = {}, [], []
@@ -124,6 +143,9 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
 
         def pump():
             try:
+                if interactive:
+                    schedule_probe_thread()
+                    check_default_channels(client, server, icmp)
                 deadline = time.monotonic()
                 seq = 0
                 while not stop.is_set():
@@ -174,6 +196,8 @@ def probes(nic, lan, port, dest, warmup, delays=None, alternate_order=False, ser
                             continue
                         if delays is not None:
                             delays[kind][i] = receive_delay(control, received)
+                if interactive:
+                    check_default_channels(client, server, icmp)
             except Exception as exc:
                 errors.append(exc)
 
@@ -244,7 +268,10 @@ def inspect(lan, port, dest, peer, gen, cold, state, *, game_flows=2):
     return rows
 
 
-def run(nic, direction, port, warmup, rx_timing=False, alternate_order=False, service=None):
+def run(nic, direction, port, warmup, rx_timing=False, alternate_order=False, service=None, *, adaptive=False,
+        inherited=False):
+    check(not adaptive or nic == 'en0', 'adaptive ACK requires Wi-Fi')
+    interactive = sys.platform == 'darwin' and service == 'default' and not inherited
     lan = client_address(nic)
     dest, load = port + 1000, port - 42000
     before = profile()
@@ -255,7 +282,8 @@ def run(nic, direction, port, warmup, rx_timing=False, alternate_order=False, se
         check(len(rates) == 2 and all(line.endswith(' l3=30') for line in rates), 'unexpected bind threshold')
         wait_for_idle_game_table(before[1])
     with classify(port, 2124, 1, server=dest, lan=lan) as confirm, \
-            probes(nic, lan, port, dest, warmup, delays, alternate_order, service) as (sent, replies, seen, peers):
+            probes(nic, lan, port, dest, warmup, delays, alternate_order, service,
+                   interactive=interactive) as (sent, replies, seen, peers):
         for _ in range(12):
             time.sleep(.35)
             if peers:
@@ -291,7 +319,9 @@ def run(nic, direction, port, warmup, rx_timing=False, alternate_order=False, se
         time.sleep(.25)
         if cold:
             confirm()
-    first, second = [streams(lines, report, back, lan, load, nic == 'en0', 4) for lines in snapshots]
+    first, second = [streams(lines, report, back, lan, load, nic == 'en0', 4,
+                             software_reply=adaptive and direction == 'up',
+                             download_only=adaptive and direction == 'down') for lines in snapshots]
     check(first == second, 'bulk identity changed')
     mbps = report['end']['sum_received']['bits_per_second']/1e6
     record = dict(nic=nic, lan=lan, direction=direction, port=port, warmup=warmup, mbps=round(mbps, 3), bulk=first)
@@ -299,6 +329,7 @@ def run(nic, direction, port, warmup, rx_timing=False, alternate_order=False, se
         record['alternate_order'] = True
     if service is not None:
         record['probe_service'] = service
+    record['thread_qos'] = 'interactive' if interactive else 'inherited'
     for kind in ('udp', 'icmp'):
         ids = [i for i, ts in sent[kind].items() if start <= ts < start + 6.5]
         samples = [(sent[kind][i], replies[kind][i]) for i in ids if i in replies[kind]]
@@ -353,10 +384,12 @@ if __name__ == '__main__':
     parser.add_argument('direction', choices=('up', 'down'))
     parser.add_argument('port', type=int, choices=range(47600, 47680), metavar='47600..47679')
     parser.add_argument('--cold', action='store_true', help='start at 20 Hz without a binding burst')
+    parser.add_argument('--adaptive', action='store_true', help='require only TCP data in hardware')
     parser.add_argument('--rx-timing', action='store_true', help='log paired probe times and Darwin socket delays')
     parser.add_argument('--alternate-order', action='store_true', help='send ICMP before UDP on odd sequences')
-    parser.add_argument('--probe-service', choices=PROBE_SERVICES,
+    parser.add_argument('--inherit-thread-qos', action='store_true', help='compare with inherited CPU scheduling')
+    parser.add_argument('--probe-service', choices=('default', *PROBE_SERVICES),
                         help='compare Darwin service types on the two client probe sockets only')
     args = parser.parse_args()
     run(args.nic, args.direction, args.port, 0 if args.cold else 200, args.rx_timing, args.alternate_order,
-        args.probe_service)
+        args.probe_service, adaptive=args.adaptive, inherited=args.inherit_thread_qos)

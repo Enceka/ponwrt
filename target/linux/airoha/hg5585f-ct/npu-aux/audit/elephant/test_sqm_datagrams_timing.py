@@ -4,7 +4,8 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, call, patch
 
-from test_sqm_datagrams import (NAT, WAN, first_arrival, order_latency, probe_service, probe_timeline,
+from test_sqm_datagrams import (NAT, WAN, check_default_channels, schedule_probe_thread,
+                                first_arrival, order_latency, probe_service, probe_timeline,
                                 probes, send_pair, snapshot)
 from test_sqm_dual_access import delivery, summarize, uplink_window
 from test_sqm_oneway import pump, summarize as summarize_oneway
@@ -33,6 +34,32 @@ class ProbeTosTests(unittest.TestCase):
 
 
 class ProbeTimelineTests(unittest.TestCase):
+    def test_cpu_scheduling_readback(self):
+        with patch('ctypes.CDLL') as library:
+            lib = library.return_value
+            lib.pthread_set_qos_class_self_np.return_value = 0
+            lib.qos_class_self.return_value = 33
+            schedule_probe_thread()
+            lib.pthread_set_qos_class_self_np.assert_called_once_with(33, 0)
+            for error, actual in ((0, 21), (1, 33)):
+                lib.pthread_set_qos_class_self_np.return_value = error
+                lib.qos_class_self.return_value = actual
+                with self.assertRaisesRegex(RuntimeError, 'scheduling failed'):
+                    schedule_probe_thread()
+
+    def test_cpu_scheduling_preserves_all_three_sockets(self):
+        channels = [Mock() for _ in range(3)]
+        for channel in channels:
+            channel.getsockopt.return_value = 0
+        check_default_channels(*channels)
+        for channel in channels:
+            channel.setsockopt.assert_not_called()
+            self.assertEqual(channel.getsockopt.call_count, 2)
+        for bad_read in ((5,), (0, 32)):
+            channels[1].getsockopt.side_effect = bad_read
+            with self.assertRaisesRegex(RuntimeError, 'unexpected default'):
+                check_default_channels(*channels)
+
     def test_oneway_window_uses_send_time(self):
         stats = summarize_oneway({0: 9, 1: 10, 2: 11, 3: 16.99, 4: 17},
                                  {0: 10.1, 1: 10.003, 3: 17.09, 4: 17.3},
@@ -166,6 +193,11 @@ class ProbeTimelineTests(unittest.TestCase):
         probe_service(udp, ping, None)
         for channel in (udp, ping):
             self.assertEqual(channel.mock_calls, [])
+            channel.getsockopt.return_value = 0
+        probe_service(udp, ping, 'default')
+        for channel in (udp, ping):
+            channel.setsockopt.assert_not_called()
+            channel.getsockopt.assert_called_once_with(socket.SOL_SOCKET, 0x1116)
         for name, value in (('best-effort', 0), ('responsive', 5), ('voice', 4)):
             for channel in (udp, ping):
                 channel.reset_mock()

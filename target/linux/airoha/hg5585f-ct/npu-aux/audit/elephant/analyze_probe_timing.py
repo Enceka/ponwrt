@@ -62,6 +62,10 @@ def align(timeline, events=None):
             if rtt is not None:
                 wait = row[proto + '_wait_ms']
                 sample.update(rtt_ms=rtt, wait_ms=wait, kernel_rx_ms=round(start + rtt - wait, 3))
+                if proto == 'icmp' or 'server_wait_ms' in sample:
+                    receive_wait = wait + sample.get('server_wait_ms', 0)
+                    sample['receive_wait_ms'] = round(receive_wait, 3)
+                    sample['rtt_minus_receive_wait_ms'] = round(rtt - receive_wait, 3)
             if index is not None:
                 pair = index.get((proto, seq), {})
                 if None in pair.values():
@@ -98,7 +102,8 @@ def summary(samples):
     replies = [sample for sample in samples if 'rtt_ms' in sample]
     result['lost'] = len(samples) - len(replies)
     result['slow_seq'] = [sample['seq'] for sample in replies if sample['rtt_ms'] >= 10]
-    for field in ('rtt_ms', 'request_ms', 'echo_from_send_ms', 'wait_ms', 'ap_ms', 'outside_ms',
+    for field in ('rtt_ms', 'request_ms', 'echo_from_send_ms', 'wait_ms', 'server_wait_ms',
+                  'receive_wait_ms', 'rtt_minus_receive_wait_ms', 'ap_ms', 'outside_ms',
                   'pre_ap_min_ms', 'post_ap_min_ms'):
         values = sorted(sample[field] for sample in samples if field in sample)
         if values:
