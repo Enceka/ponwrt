@@ -6,6 +6,9 @@ MT7916 RX-only configuration. Provide fault recovery, live control slots
 and bounded debugfs payload/shared-memory access without changing the
 stock firmware region or its active core boot addresses.
 
+Clear the reserved auxiliary shared memory before releasing the cores.
+Stale lock words otherwise block the first SQM reset on startup.
+
 ---
 --- a/drivers/net/ethernet/airoha/airoha_npu.c
 +++ b/drivers/net/ethernet/airoha/airoha_npu.c
@@ -391,7 +394,7 @@ stock firmware region or its active core boot addresses.
  	if (err)
  		return err;
  
-@@ -905,15 +1231,31 @@
+@@ -905,15 +1231,33 @@
  	regmap_write(npu->regmap, REG_CR_NPU_MIB(21), 1);
  	msleep(100);
  
@@ -400,6 +403,8 @@ stock firmware region or its active core boot addresses.
 +		npu->aux_mask = aux_cores_mask & (BIT(4) | BIT(5) | BIT(6));
 +		if (npu->aux_mask) {
 +			memset_io(npu->binary_base + NPU_AUX_STUB_OFFSET, 0, SZ_8K);
++			memset_io(npu->binary_base + NPU_AUX_SHM_OFFSET, 0,
++				  NPU_AUX_REGION_SIZE);
 +			memcpy_toio(npu->binary_base + NPU_AUX_STUB_OFFSET,
 +				    npu_aux_stub, sizeof(npu_aux_stub));
 +			dma_wmb();
@@ -424,7 +429,7 @@ stock firmware region or its active core boot addresses.
  
  	if (npu->mt7916_rx_only) {
  		dev_info(dev,
-@@ -930,7 +1272,7 @@
+@@ -930,7 +1274,7 @@
  
  	platform_set_drvdata(pdev, npu);
  
