@@ -214,8 +214,13 @@ airoha-npu-audit oaf-clear
 rules extend the database, with text metadata taking priority for an app ID;
 duplicate rules for the same app are merged. Missing or empty sources publish
 an empty database. Invalid files leave the live database unchanged. `oaf-clear`
-clears SHM only; it does not delete imported files. Add those files to
-`/etc/sysupgrade.conf` if they should survive a sysupgrade.
+clears SHM only; it does not delete imported files.
+
+Starting with 3-r36, sysupgrade with settings preserved backs up both default
+paths when present. The package ships no user rules. An upgrade **from** an
+older release uses the old system's backup list: add the two paths above to
+`/etc/sysupgrade.conf` before that upgrade and check `sysupgrade -l`. List
+any non-default rule paths in `/etc/sysupgrade.conf` as well.
 
 The compiler reads `#class` sections and OAF 3.0 application records, including
 continued app IDs, case-insensitive host suffixes and `*` wildcards, plaintext
