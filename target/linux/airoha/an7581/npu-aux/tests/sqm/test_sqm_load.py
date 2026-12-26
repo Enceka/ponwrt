@@ -55,12 +55,12 @@ def result(proc):
     return json.loads(text)
 
 
-def profile():
+def profile(dl_kbps=300000):
     state = status()
     check(state['ready'] and not any(state[k] for k in ('active', 'arming', 'isolated', 'failures')), state)
     s = json.loads(remote('airoha-npu-audit sqm-status --json'))['sqm']
     check((s['ul_kbps'], s['dl_kbps'], s['auto_demote_en'], s['auto_demote_sec'], s['mode_name'])
-          == (100000, 300000, True, 2, 'idle'), 'requires idle default CT profile')
+          == (100000, dl_kbps, True, 2, 'idle'), f'requires idle CT profile with {dl_kbps} kbps down')
     return state['epoch'], s['active_gen']
 
 

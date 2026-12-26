@@ -20,15 +20,16 @@ def sample(dest, load, generation, game):
     check(sqm['game_active'] == game and sqm['mode_name'] in modes, sqm['mode_name'])
     air = int(remote('cat /sys/module/nf_flow_table/parameters/wifi_ack_last_down_air'))
     print(json.dumps(dict(mode=sqm['mode_name'], air=air, rx=sqm['wan_rx_kbps'])), flush=True)
-    lower, upper = (0, 144) if game else (144, 240)
+    lower, upper = (0, 144) if game else (144, sqm['dl_kbps'] * 240 // 300000)
     check(lower * 1024 < air <= upper * 1024, ('unexpected air budget', air))
     return state
 
 
-def run(port, download_only=False):
+def run(port, download_only=False, dl_mbps=300):
     lan = client_address('en0')
     load, dest = port - 42000, port + 1000
-    before = profile()
+    before = profile(dl_mbps * 1000)
+    idle_floor = 750 if dl_mbps == 1000 else 250
     wait_for_idle_game_table(before[1])
     opts = ['-p', str(load)]
     policy = nullcontext() if download_only else classify(port, 2124, 1, server=dest, lan=lan)
@@ -74,7 +75,7 @@ def run(port, download_only=False):
         speed = report['end']['sum_received']['bits_per_second']/1e6
         print(json.dumps(dict(port=port, mbps=round(speed, 3),
                               retransmits=back['end']['sum_sent'].get('retransmits'))), flush=True)
-        check(speed >= 250, 'throughput missed')
+        check(speed >= idle_floor, 'throughput missed')
         return
     record = dict(port=port, mbps=[round(sum(rates[first:last])/(last-first), 3)
                                    for first, last in ((0, 6), (7, 13), (18, 24))])
@@ -86,12 +87,15 @@ def run(port, download_only=False):
     print(json.dumps(record), flush=True)
     check(all(129 <= record[kind]['sent'] <= 131 and not record[kind]['lost'] and
               record[kind]['ms']['p95'] < 10 for kind in ('udp', 'icmp')), 'game threshold missed')
-    check(all(rate >= limit for rate, limit in zip(record['mbps'], (250, 150, 250))), 'throughput missed')
+    check(all(rate >= limit for rate, limit in zip(record['mbps'], (idle_floor, 150, idle_floor))),
+          'throughput missed')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('port', type=int, choices=range(47600, 47680), metavar='47600..47679')
     parser.add_argument('--download-only', action='store_true', help='keep all four flows in download mode')
+    parser.add_argument('--dl-mbps', type=int, choices=(300, 1000), default=300,
+                        help='expected configured download rate; does not change SQM')
     args = parser.parse_args()
-    run(args.port, args.download_only)
+    run(args.port, args.download_only, args.dl_mbps)
