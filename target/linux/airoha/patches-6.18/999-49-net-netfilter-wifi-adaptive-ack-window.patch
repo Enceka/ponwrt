@@ -5,6 +5,12 @@ On Wi-Fi APs with hardware PPE/WED offload, unconstrained TCP
 senders build large wireless airtime queues that push concurrent latency-
 sensitive traffic (such as gaming UDP probes) to 150-290 ms p95.
 
+Leave both directions in hardware when SQM is off. For eligible 5 GHz
+downloads, scale the idle budget from the 300 Mbps reference rate and
+allow measured delivery rate times WAN RTT in addition to airtime.
+Once per full sampling window, give eligible idle downloads half a
+bucket to probe past a small ACK-limited delivery estimate. Keep the
+station cap and never use this probe during games or mixed traffic.
 Keep data directions in PPE hardware offload while routing reverse TCP
 ACKs for Wi-Fi stations through the software flowtable to bound
 in-flight bytes per station dynamically:
@@ -307,7 +313,7 @@ in-flight bytes per station dynamically:
  		goto err_flow_add;
 --- /dev/null
 +++ b/net/netfilter/nf_flow_table_wifi.c
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,660 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Adaptive Wi-Fi TCP ACK window control for netfilter flowtables. */
 +#include <linux/etherdevice.h>
@@ -330,6 +336,7 @@ in-flight bytes per station dynamically:
 +
 +#define WF_STA_MAX	64U
 +#define WF_BW_WIN	6U
++#define WF_SAMPLE_MS	64U
 +#define WF_BULK		32768U
 +#define WF_IDLE		150U
 +#define WF_DRAIN	300U
@@ -393,8 +400,8 @@ in-flight bytes per station dynamically:
 +	u8 mac[ETH_ALEN];
 +	bool used;
 +	bool band5;
-+	bool download_ready;
-+	u32 download_check;
++	bool sqm_enabled;
++	u32 sqm_check, idle_kbps;
 +	u32 refcnt;
 +	struct list_head flows;
 +	struct nf_wifi_rate rate[2]; /* 0: Wi-Fi upload, 1: Wi-Fi download */
@@ -432,9 +439,9 @@ in-flight bytes per station dynamically:
 +	rate->last = now;
 +	rate->bytes += min(delta, 4194304U);
 +	elapsed = now - rate->start;
-+	if (elapsed < 64)
++	if (elapsed < WF_SAMPLE_MS)
 +		return;
-+	measured = min(rate->bytes / elapsed, 37500U);
++	measured = min(rate->bytes / elapsed, 312500U);
 +	rate->hist[rate->idx] = measured;
 +	rate->idx = (rate->idx + 1) % WF_BW_WIN;
 +	if (rate->count < WF_BW_WIN)
@@ -446,7 +453,15 @@ in-flight bytes per station dynamically:
 +	rate->start = now;
 +}
 +
-+static u32 wf_air(const struct nf_wifi_sta *sta, unsigned int is_down, u32 now, u32 limit)
++static u32 wf_idle_limit(u32 kbps, u32 reference)
++{
++	u32 scaled = min(kbps, 2500000U) * min(reference, 256U);
++
++	return clamp(DIV_ROUND_UP(scaled, 300000U), 16U, 2048U);
++}
++
++static u32 wf_air(const struct nf_wifi_sta *sta, unsigned int is_down, u32 now,
++		  u32 limit, bool idle_download)
 +{
 +	const struct nf_wifi_rate *self = &sta->rate[is_down];
 +	const struct nf_wifi_rate *other = &sta->rate[!is_down];
@@ -493,6 +508,9 @@ in-flight bytes per station dynamically:
 +		u32 rate = own ? own : 10000U;
 +
 +		budget = max(12288U, rate * 15 / 2);
++		if (idle_download && self->count == WF_BW_WIN && !self->idx &&
++		    now - self->start < WF_SAMPLE_MS / 2)
++			budget = max(budget, 48U * 1024);
 +	}
 +	if (is_down && sta->band5)
 +		return min(budget, limit * 1024);
@@ -500,11 +518,11 @@ in-flight bytes per station dynamically:
 +}
 +
 +static u32 wf_credit(const struct nf_wifi_flow *wf, unsigned int target,
-+		     u32 air, u32 active, u32 now)
++		     u32 air, u32 active, u32 now, u32 idle_kbps)
 +{
 +	const struct nf_wifi_rate *down = &wf->sta->rate[1];
 +	u32 rate = wf->leg[target].rate.estimate;
-+	u32 share;
++	u32 share, cap = WF_WAN_CAP;
 +
 +	/* Probe for upload capacity once the mixed queue has drained.
 +	 * Four uploaders can otherwise get stuck at two segments each.
@@ -517,7 +535,12 @@ in-flight bytes per station dynamically:
 +
 +	if (wf->rtt && now - wf->changed < min(1000U, wf->rtt * 12U))
 +		rate = max(rate * 2, 10000U / active);
-+	return share + min(rate * wf->rtt, WF_WAN_CAP / active);
++	if (idle_kbps) {
++		u32 bdp = min(idle_kbps, 2500000U) / 8 * wf->rtt;
++
++		cap = clamp(bdp, WF_WAN_CAP, 8U * WF_WAN_CAP);
++	}
++	return share + min(rate * wf->rtt, cap / active);
 +}
 +
 +static u32 wf_window(struct nf_wifi_leg *leg, u32 ack, u32 bytes, u32 window, bool is_down)
@@ -733,6 +756,7 @@ in-flight bytes per station dynamically:
 +	struct nf_wifi_sta *sta;
 +	u8 fallback_mac[ETH_ALEN] = {};
 +	const u8 *sta_mac;
++	u32 idle_kbps;
 +
 +	if (!READ_ONCE(wifi_ack_en) || !nf_flowtable_hw_offload(flowtable) ||
 +	    t0->l4proto != IPPROTO_TCP ||
@@ -756,6 +780,12 @@ in-flight bytes per station dynamically:
 +	if (band && !READ_ONCE(wifi_ack_all_bands))
 +		return false;
 +
++#if IS_REACHABLE(CONFIG_NET_AIROHA)
++	if (!airoha_ppe_wifi_sqm(&idle_kbps))
++		return false;
++#else
++	return false;
++#endif
 +	sta_mac = orig_wifi ? mac0 : mac1;
 +	if (!sta_mac || is_zero_ether_addr(sta_mac)) {
 +		fallback_mac[0] = 0x02;
@@ -783,6 +813,9 @@ in-flight bytes per station dynamically:
 +	wf->wifi_dir = orig_wifi ? 0 : 1;
 +	wf->rtt = READ_ONCE(ct->proto.tcp.seen[0].wan_rtt_ms);
 +	wf->changed = (u32)(ktime_get_ns() / 1000000);
++	sta->sqm_enabled = true;
++	sta->sqm_check = wf->changed;
++	sta->idle_kbps = idle_kbps;
 +	wf->busy_at = wf->changed - 2;
 +	wf->leg[0].shift = shift0;
 +	wf->leg[1].shift = shift1;
@@ -839,7 +872,7 @@ in-flight bytes per station dynamically:
 +	struct tcphdr *tcph;
 +	unsigned int target = !dir, is_down, hdrlen, payload, active, air, bytes, limit;
 +	unsigned int next;
-+	u32 now, ack;
++	u32 now, ack, idle_kbps = 0;
 +	__be16 replacement;
 +
 +	if (!wf || !READ_ONCE(wifi_ack_en))
@@ -885,7 +918,13 @@ in-flight bytes per station dynamically:
 +	ack = ntohl(tcph->ack_seq);
 +
 +	spin_lock_bh(&nf_wifi_ack_lock);
-+	if (wf->mode == dir)
++#if IS_REACHABLE(CONFIG_NET_AIROHA)
++	if (now - wf->sta->sqm_check >= 4U) {
++		wf->sta->sqm_enabled = airoha_ppe_wifi_sqm(&wf->sta->idle_kbps);
++		wf->sta->sqm_check = now;
++	}
++#endif
++	if (!wf->sta->sqm_enabled || wf->mode == dir)
 +		goto out;
 +	wf_advance(wf, target, is_down, now, ack);
 +	wf_progress(&wf->leg[dir], now, ntohl(tcph->seq) + payload, payload);
@@ -907,22 +946,18 @@ in-flight bytes per station dynamically:
 +	if (wf->mode == dir)
 +		goto out;
 +	active = wf_active_count(wf, is_down, now);
-+#if IS_REACHABLE(CONFIG_NET_AIROHA)
 +	if (is_down && wf->sta->band5 && wf->mode != WF_MODE_DUPLEX) {
 +		struct nf_wifi_sta *sta = wf->sta;
-+		u32 idle_limit = READ_ONCE(wifi_ack_5g_idle_kib);
++		u32 reference = READ_ONCE(wifi_ack_5g_idle_kib);
 +
-+		if (now - sta->download_check >= 4U) {
-+			sta->download_ready = airoha_ppe_wifi_download_ready();
-+			sta->download_check = now;
++		if (sta->idle_kbps && reference &&
++		    (!sta->rate[0].valid || now - sta->rate[0].last >= WF_IDLE)) {
++			idle_kbps = sta->idle_kbps;
++			limit = wf_idle_limit(idle_kbps, reference);
 +		}
-+		if (sta->download_ready && idle_limit &&
-+		    (!sta->rate[0].valid || now - sta->rate[0].last >= WF_IDLE))
-+			limit = clamp(idle_limit, 16U, 256U);
 +	}
-+#endif
-+	air = wf_air(wf->sta, is_down, now, limit);
-+	bytes = wf_credit(wf, target, air, active, now);
++	air = wf_air(wf->sta, is_down, now, limit, idle_kbps != 0);
++	bytes = wf_credit(wf, target, air, active, now, idle_kbps);
 +	if (!is_down)
 +		wifi_ack_last_up_air = air;
 +	else

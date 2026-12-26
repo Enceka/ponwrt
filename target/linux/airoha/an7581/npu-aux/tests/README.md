@@ -7,7 +7,8 @@
 ```sh
 (cd sqm && python3 -B -m unittest test_sqm_datagrams_timing test_analyze_probe_timing \
     test_ap_be_radio test_ct_ack_checks test_sqm_wifi_rate_checks test_ifc_checks \
-    test_tdma_probe_checks test_ct_ptk_checks test_tdma_retry_accounting test_ptk0_m4 test_rebind)
+    test_tdma_probe_checks test_ct_ptk_checks test_tdma_retry_accounting test_ptk0_m4 test_rebind \
+    test_wifi_window)
 (cd wed-txs && python3 -B -m unittest test_analyze_txs test_rx_retry)
 ```
 
