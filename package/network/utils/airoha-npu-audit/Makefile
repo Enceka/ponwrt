@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airoha-npu-audit
 PKG_VERSION:=3
-PKG_RELEASE:=34
+PKG_RELEASE:=35
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Enceka <enceka@yeah.net>
 NPU_AUDIT_ABI:=$(TOPDIR)/target/linux/airoha/an7581/npu-aux/audit/npu_audit_abi.h

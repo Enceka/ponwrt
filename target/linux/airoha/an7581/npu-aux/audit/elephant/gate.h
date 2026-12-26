@@ -6,7 +6,8 @@
 static inline uint32_t sqm_wifi_download_gen(const struct npu_sqm_cfg *cfg, uint32_t mode,
 		uint32_t tx_kbps, uint32_t free0, uint32_t free1)
 {
-	if (!cfg->enabled || !cfg->auto_demote_en || cfg->wan_pse_port != 1U || cfg->wan_bank ||
+	if (!cfg->enabled || !cfg->auto_demote_en || cfg->wan_bank ||
+	    (cfg->wan_pse_port != 1U && (cfg->wan_pse_port != 9U || cfg->wan_gdm_idx != 3U)) ||
 	    cfg->bulk_pct_idle < 98U || !cfg->dl_kbps || !cfg->ul_kbps ||
 	    (mode != NPU_SQM_MODE_IDLE && mode != NPU_SQM_MODE_CONGESTION) ||
 	    tx_kbps >= cfg->ul_kbps - cfg->ul_kbps / 4U ||

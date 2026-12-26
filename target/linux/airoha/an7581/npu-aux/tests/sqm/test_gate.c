@@ -18,6 +18,16 @@ static void test_wifi_download(void)
 	cfg.bulk_pct_idle = 95;
 	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
 	cfg.bulk_pct_idle = 98;
+	cfg.wan_pse_port = 9;
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
+	cfg.wan_gdm_idx = 3;
+	assert(sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192) == 7);
+	assert(sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_CONGESTION, 74999, 512, 512) == 7);
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_GAME, 0, 8192, 8192));
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 75000, 8192, 8192));
+	cfg.wan_bank = 1;
+	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
+	cfg.wan_bank = 0;
 	cfg.auto_demote_en = 0;
 	assert(!sqm_wifi_download_gen(&cfg, NPU_SQM_MODE_IDLE, 0, 8192, 8192));
 	assert(sqm_wifi_download(0x20000000, 3, 9, NPU_SQM_CLASS_BULK, 0));
